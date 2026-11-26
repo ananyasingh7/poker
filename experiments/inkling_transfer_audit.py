@@ -98,14 +98,7 @@ def replay_questions():
             )
 
 
-def decide(question, scale):
-    options = ["win", "lose"] if question["kind"] == "hand" else ["bet", "check"]
-    schema = dict(
-        type="object",
-        properties={"action": dict(type="string", enum=options)},
-        required=["action"],
-        additionalProperties=False,
-    )
+def complete(question, scale, schema, max_tokens=64):
     messages = [
         dict(role="system", content=question["system"]),
         dict(role="user", content=canonical(question["view"])),
@@ -116,7 +109,7 @@ def decide(question, scale):
         messages=messages,
         temperature=0,
         seed=14001,
-        max_tokens=64,
+        max_tokens=max_tokens,
         lora=[dict(id=0, scale=scale)],
         response_format=dict(
             type="json_schema",
@@ -128,7 +121,18 @@ def decide(question, scale):
         json.dumps(payload).encode(),
         {"Content-Type": "application/json"},
     )
-    choice = json.load(urlopen(req, timeout=120))["choices"][0]
+    return json.load(urlopen(req, timeout=120))["choices"][0]
+
+
+def decide(question, scale):
+    options = ["win", "lose"] if question["kind"] == "hand" else ["bet", "check"]
+    schema = dict(
+        type="object",
+        properties={"action": dict(type="string", enum=options)},
+        required=["action"],
+        additionalProperties=False,
+    )
+    choice = complete(question, scale, schema)
     try:
         action = json.loads(choice["message"]["content"])["action"]
     except (ValueError, KeyError, TypeError):

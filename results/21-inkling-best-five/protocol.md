@@ -1,0 +1,7 @@
+# Does naming the best five cards help Inkling bet?
+
+Use step 140 as the primary model and the previously selected Session 004 copy 204002 as a secondary comparison. Freeze 20 new boards, two for each possible straight high card from five through ace. Each board comes with a made straight and a high-card near miss created by changing one hole card. Match the pot, fold chance and two prices across the pair. There are 40 distinct hands and 80 betting decisions per model.
+
+Use the same local four-bit base, scale-one adapter, greedy constrained decoding, cards and betting rules in both arms. The direct arm sees the usual observation. In the assisted arm the model first selects five cards and names the hand category, then sees its own uncorrected answer alongside the original observation. The card prompt contains no price or true hand label. The model can select the same card twice. Grade such selections as wrong. A truncated call or invalid action stops scoring.
+
+Primary outcome is the difference in mean expected big blinds forgone, direct minus assisted. Bootstrap the 20 whole boards with both deals and prices kept together. A positive lower 95% bound for step 140, fewer than 20 false straight calls and at least half the real straights identified with the correct five cards are required to recommend further testing of this prompt. Report exact card selections, category calls, missed value bets and unprofitable bluffs for each model. An improvement here would justify testing on a broader mix of hands.

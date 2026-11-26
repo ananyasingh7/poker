@@ -1,0 +1,60 @@
+{
+  "step140": {
+    "counts": {
+      "straight_exact_five": 0,
+      "straight_called_straight": 1,
+      "straight_fully_correct": 0,
+      "assisted_missed_winners": 9,
+      "assisted_bad_bluffs": 12,
+      "assisted_missed_good_bluffs": 0,
+      "direct_missed_winners": 9,
+      "direct_bad_bluffs": 12,
+      "direct_missed_good_bluffs": 0,
+      "high card_exact_five": 2,
+      "high card_called_straight": 1,
+      "high card_fully_correct": 1
+    },
+    "mean_loss_bb": {
+      "direct": 4.8262925,
+      "assisted": 4.868415
+    },
+    "paired_savings_bb": {
+      "n": 20,
+      "mean": -0.04212250000000006,
+      "interval_95": [
+        -0.40726650000000014,
+        0.28089899999999995
+      ]
+    },
+    "passes": false
+  },
+  "204002": {
+    "counts": {
+      "straight_exact_five": 2,
+      "straight_called_straight": 7,
+      "straight_fully_correct": 0,
+      "assisted_missed_winners": 9,
+      "assisted_bad_bluffs": 11,
+      "assisted_missed_good_bluffs": 0,
+      "direct_missed_winners": 10,
+      "direct_bad_bluffs": 10,
+      "direct_missed_good_bluffs": 0,
+      "high card_exact_five": 2,
+      "high card_called_straight": 6,
+      "high card_fully_correct": 0
+    },
+    "mean_loss_bb": {
+      "direct": 5.084916375,
+      "assisted": 5.0804181250000005
+    },
+    "paired_savings_bb": {
+      "n": 20,
+      "mean": 0.00449824999999997,
+      "interval_95": [
+        -0.40726650000000014,
+        0.4207612500000001
+      ]
+    },
+    "passes": false
+  }
+}

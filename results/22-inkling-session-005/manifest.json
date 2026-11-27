@@ -1,0 +1,11 @@
+{
+  "parent": "tinker://e70a1d2c-a779-5de0-ad50-db4344636389:train:0/weights/000140",
+  "branch": "hand",
+  "shuffle_seeds": [
+    225001,
+    225002,
+    225003
+  ],
+  "train_examples": 1280,
+  "train_sha256": "6a7fc42ee26edadbf38e8e0c74460b476fd5fc40f045512cb6b5fdbfed2eb703"
+}

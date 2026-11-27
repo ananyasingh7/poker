@@ -1,0 +1,12 @@
+{
+  "order_hashes": {
+    "225001": "01393ec8c9b0a406a6656d1d46b34a9faefdc6664d8b565abb3e6857d2c642b4",
+    "225002": "277aaa23c8e8af2d2edc71faaf6e04ab95551883cdd026a1db36d84b5ec6b39c",
+    "225003": "1fe1ad5d352637f562e895722c650790eafe8fc173588a7bdf47b34c966db33c"
+  },
+  "batches": 40,
+  "positions_per_run": 208096,
+  "max_positions": 214,
+  "price_assumption_usd_per_million": 0,
+  "estimated_three_runs_usd": 0.0
+}

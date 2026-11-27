@@ -1,0 +1,89 @@
+{
+  "225001": {
+    "checkpoint": {
+      "batch": 40,
+      "name": "final",
+      "state_path": "tinker://eb89200f-3433-5382-b8b3-b7a0d6436618:train:0/external_weights/final",
+      "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+    },
+    "training_tokens": 208096,
+    "checksums": {
+      "final.gguf": "43c7e2e05565317e4d7f67a0ec5f3a13eb70ae56b4c7e5a7a6fbc8c32c88ffc9",
+      "conversion-verification.json": "4d46d3cf1646713d6c04dc1d1e42d410b7d6cc7fa2863f9dce675874d819b9ee",
+      "checkpoints.jsonl": "b972219fac3257ab32d59b7b76d3cd8666509b135c3d02252524fe9d8fbfaf75",
+      "metrics.jsonl": "b3f11799b5e21eb40ecb97bbfee60b746855c41514f87b3b716a7e928745e05b",
+      "adapter_config.json": "57d0cf5c97642f8604766f3940adb82fa90441abbb6f622ef770d37dbcf9420c",
+      "adapter_model.safetensors": "940e9d1992af47f9187983ee697a8324b385069b0d118c654edb7849c5950498"
+    },
+    "conversion": {
+      "checks": 289,
+      "largest_relative_error": 0.0008568344637751579,
+      "worst_matrix": "blk.18.ffn_gate_up_exps/63",
+      "seed": 14001,
+      "experts_per_layer": [
+        0,
+        63,
+        127
+      ],
+      "layers": 24
+    }
+  },
+  "225002": {
+    "checkpoint": {
+      "batch": 40,
+      "name": "final",
+      "state_path": "tinker://95deb909-97de-5542-bd17-efc69ce4f091:train:0/external_weights/final",
+      "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+    },
+    "training_tokens": 208096,
+    "checksums": {
+      "final.gguf": "af285192a1de8188ac6a97b9deca866195c75bee1f2979c07a79a34e2dbb8787",
+      "conversion-verification.json": "44335743fae984bbc5e0f62ae3326993389f486dcff0a033a5f6a2beea65e62d",
+      "checkpoints.jsonl": "9cbb3026109af18723d8aa2660b1414c3a349c8d4430e2bf6a7d025f8189a1c6",
+      "metrics.jsonl": "7eecabd35eecf08e9e708c390d27ec6e70f2fc51af61bdcb1808ce5e2ed4a956",
+      "adapter_config.json": "57d0cf5c97642f8604766f3940adb82fa90441abbb6f622ef770d37dbcf9420c",
+      "adapter_model.safetensors": "a8198c13eb7d1394891269ae62d01958e17ba41a28ec54fa8585d78e18dbd587"
+    },
+    "conversion": {
+      "checks": 289,
+      "largest_relative_error": 0.0008501163683831692,
+      "worst_matrix": "blk.16.ffn_gate_up_exps/127",
+      "seed": 14001,
+      "experts_per_layer": [
+        0,
+        63,
+        127
+      ],
+      "layers": 24
+    }
+  },
+  "225003": {
+    "checkpoint": {
+      "batch": 40,
+      "name": "final",
+      "state_path": "tinker://f341d488-0917-5304-ae13-fa55508a71ad:train:0/external_weights/final",
+      "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+    },
+    "training_tokens": 208096,
+    "checksums": {
+      "final.gguf": "f319b1d792bf16e195d4121d6080110b9df1904afab2752b2d7178492a80beba",
+      "conversion-verification.json": "fec573b5344332518d805d13db89530ac299d2ca56ccb38e762089fc8b14a980",
+      "checkpoints.jsonl": "c8cd4a65f57e4009c4cd3420aa7b24f1f6e7682ad319f44469c8b12307519cb2",
+      "metrics.jsonl": "92880fba9ff0dae33fd9381aae11c1e28da9ca00fc17def330e8acb1d09d5dab",
+      "adapter_config.json": "57d0cf5c97642f8604766f3940adb82fa90441abbb6f622ef770d37dbcf9420c",
+      "adapter_model.safetensors": "dd58a99707b218d34bf35a0128f0f2d7819c272f42dea135ee4b4f39c4f4cc3a"
+    },
+    "conversion": {
+      "checks": 289,
+      "largest_relative_error": 0.0008200389565899968,
+      "worst_matrix": "blk.20.ffn_gate_up_exps/63",
+      "seed": 14001,
+      "experts_per_layer": [
+        0,
+        63,
+        127
+      ],
+      "layers": 24
+    }
+  }
+}

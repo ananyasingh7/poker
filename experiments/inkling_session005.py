@@ -13,7 +13,7 @@ from inkling_best_five import load as prior_deals
 from inkling_fresh_diagnosis import ARMS, evaluate, save
 from inkling_hand_reading import OUT as HAND, REVISION, SESSION003
 from inkling_overnight import best_action, canonical, interval, loss, payoff
-from inkling_session002 import PARENT
+from inkling_session002 import CARD_READ, PARENT, record
 from inkling_session003 import REFERENCES, group_rows
 from inkling_split_audit import views
 from prepare_inkling_tune import hand_wins
@@ -282,10 +282,59 @@ def compare(live, wait):
     )
 
 
+def read_control(live):
+    """Explain the selected copy's behavior after the betting comparison is locked."""
+    selection = json.loads((OUT / "results.json").read_text())
+    seed = str(selection["representative"])
+    questions = {}
+    for row in read("dev"):
+        obs = view(row)
+        key = row["group"], tuple(obs["hole"])
+        hand = {
+            "hole": obs["hole"],
+            "board": obs["board"],
+            "opponent_hand": "exactly one pair of the board's highest rank",
+        }
+        questions[key] = record(
+            row["group"], "hand", hand, CARD_READ, "win" if hand_wins(obs) else "lose"
+        )
+    rows = [questions[key] for key in sorted(questions)]
+    if len(rows) != 64:
+        raise ValueError("Incomplete card control")
+    counts = {}
+    for name, adapter in [
+        ("step140", ARMS["step140"]),
+        (seed, RUN / seed / "final.gguf"),
+    ]:
+        outputs = answers(name + "-cards", rows, adapter if live else None)
+        for row, output in zip(rows, outputs, strict=True):
+            if any(output[k] != v for k, v in row.items()) or output["answer"] not in (
+                "win",
+                "lose",
+            ):
+                raise ValueError("Invalid card control")
+        counts[name] = {
+            target: sum(
+                r["answer"] == target and r["target"] == target for r in outputs
+            )
+            for target in ("win", "lose")
+        }
+    report("card-control", counts)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "mode", choices=["prepare", "diagnose", "baseline", "train", "score", "rescore"]
+        "mode",
+        choices=[
+            "prepare",
+            "diagnose",
+            "baseline",
+            "train",
+            "score",
+            "rescore",
+            "cards",
+        ],
     )
     parser.add_argument("--wait", action="store_true")
     args = parser.parse_args()
@@ -303,7 +352,11 @@ if __name__ == "__main__":
         training(diagnose(False))
         render(False, out=OUT, run=RUN, seeds=SEEDS, session="005", price_per_million=0)
         train(OUT, RUN, OUT, "005", seeds=SEEDS, external_final_only=True)
+    elif args.mode == "cards":
+        read_control(True)
     else:
         if args.mode == "rescore":
             diagnose(False)
         compare(args.mode == "score", args.wait)
+        if args.mode == "rescore" and (OUT / "card-control.json").exists():
+            read_control(False)

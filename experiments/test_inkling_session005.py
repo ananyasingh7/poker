@@ -1,7 +1,11 @@
+import gzip
 import json
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 import unittest
 
-from inkling_session005 import category, measure, read, verified, view
+from inkling_session005 import category, measure, read, training, verified, view
 
 
 class VerifiedHandStudy(unittest.TestCase):
@@ -41,3 +45,36 @@ class VerifiedHandStudy(unittest.TestCase):
         self.assertGreater(measure(rows, rule="always_bet")["loss"], 0)
         with self.assertRaises(ValueError):
             measure(rows, list(reversed(perfect)))
+
+    def test_both_training_recipes_keep_direct_transfer_rows(self):
+        source = read("source")
+        for branch in ("pricing", "hand"):
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                patch("inkling_session005.OUT", Path(tmp)),
+                patch("inkling_session005.read", return_value=source),
+            ):
+                training(branch)
+                with gzip.open(Path(tmp) / "train.jsonl.gz", "rt") as stream:
+                    targets = [
+                        json.loads(json.loads(line)["messages"][-1]["content"])
+                        for line in stream
+                    ]
+            self.assertEqual(len(targets), 1280)
+            self.assertEqual(
+                sum(
+                    t == {"action": "bet"} or t == {"action": "check"} for t in targets
+                ),
+                640,
+            )
+            if branch == "pricing":
+                margins = [t for t in targets if "advantage_bb" in t]
+                self.assertEqual(len(margins), 640)
+                self.assertTrue(
+                    all(
+                        (t["advantage_bb"] >= 0) == (t["action"] == "bet")
+                        for t in margins
+                    )
+                )
+            else:
+                self.assertEqual(sum("category" in t for t in targets), 320)

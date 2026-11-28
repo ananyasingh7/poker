@@ -88,6 +88,47 @@ def write_benchmark(root, gate, name=None, **kwargs):
     return path
 
 
+def write_diagnostics(root, payload=None, name="diagnostics.json"):
+    """A legality/quality diagnostics JSON fixture (strict-mode input)."""
+    data = {"illegal_actions": 0, "fallback_rate": 0.0,
+            "hands_observed": 1200,
+            "straight": {"pass_rate": 0.97, "min_pass_rate": 0.9, "cases": 36},
+            "hand_reading": {"pass_rate": 0.92, "min_pass_rate": 0.85,
+                             "cases": 24}}
+    data.update(payload or {})
+    path = root / name
+    path.write_text(json.dumps(data))
+    return path
+
+
+def write_switching(root, status="complete", base=-4.0, tuned=-1.0, extra=None):
+    """A SwitchingBot adaptation-study fixture (advisory gate)."""
+    payload = {
+        "benchmark": pack.SWITCHING_GATE_ID,
+        "status": status,
+        "metric": "paired_luck_adjusted_bb_per_100",
+        "direction": "maximize",
+        "primary_condition": "raw",
+        "base": {"raw": base, "scaffolded": base - 1},
+        "tuned": {"raw": tuned, "scaffolded": tuned - 1},
+        "samples": 240,
+        "source": "synthetic-fixture",
+    }
+    if extra:
+        payload.update(extra)
+    path = root / f"{pack.SWITCHING_GATE_ID}.json"
+    path.write_text(json.dumps(payload))
+    return path
+
+
+def strict_rust_kwargs(**kwargs):
+    """Rust-gate payload kwargs that also satisfy the strict CI/threshold gate."""
+    kwargs.setdefault("extra", {})
+    kwargs["extra"] = dict(kwargs["extra"], luck_adjusted=True,
+                           delta_ci95=[0.8, 2.5], pass_threshold=2.0)
+    return kwargs
+
+
 def passing_benchmarks(root):
     """All three gates pass: rust/pokerbench minimize, slumbot maximize."""
     return {
@@ -573,7 +614,7 @@ class TestBundleAssembly(Base):
         self.assertIn("FAIL (PENDING)", readme)
         self.assertIn("FAIL (PARTIAL)", readme)
         self.assertIn("| Slumbot HUNL (mbb/hand) | mbb_per_hand (maximize) "
-                      "| n/a | n/a | n/a | n/a | FAIL (PENDING) |", readme)
+                      "| n/a | n/a | n/a | n/a | n/a | FAIL (PENDING) |", readme)
 
     def test_readme_gguf_free_bundle_does_not_claim_gguf_artifacts(self):
         paths = passing_benchmarks(self.tmp)
@@ -935,6 +976,545 @@ class TestCheckGatesCli(Base):
         self.assertEqual(
             pack.main(["--adapter", str(adapter),
                        "--output", str(self.tmp / "out")]), 1)
+
+
+class TestBenchmarkStrictFields(Base):
+    """delta_ci95 / pass_threshold / luck_adjusted schema validation."""
+
+    def load(self, extra):
+        payload = benchmark_payload("rust-6max-varied-switching")
+        payload.update(extra)
+        path = self.tmp / "rust.json"
+        path.write_text(json.dumps(payload))
+        return pack.load_benchmark(path, "rust-6max-varied-switching")
+
+    def test_delta_ci95_pair_accepted(self):
+        self.assertEqual(self.load({"delta_ci95": [0.5, 2.0]})["delta_ci95"],
+                         [0.5, 2.0])
+
+    def test_delta_ci95_per_condition_map_accepted(self):
+        data = self.load({"delta_ci95": {"raw": [0.5, 2.0],
+                                         "scaffolded": [0.1, 1.0]}})
+        self.assertEqual(data["delta_ci95"]["scaffolded"], [0.1, 1.0])
+
+    def test_delta_ci95_absent_is_none(self):
+        self.assertIsNone(self.load({})["delta_ci95"])
+
+    def test_delta_ci95_bad_shapes_rejected(self):
+        for bad in ([1], [1, 2, 3], [2.0, 1.0], [float("nan"), 1.0],
+                    ["x", 1.0], "wide", 1.5, {"raw": [1, 2, 3]}):
+            with self.assertRaises(pack.BenchmarkError, msg=repr(bad)):
+                self.load({"delta_ci95": bad})
+
+    def test_delta_ci95_unknown_condition_rejected(self):
+        with self.assertRaises(pack.BenchmarkError):
+            self.load({"delta_ci95": {"shiny": [0.5, 2.0]}})
+
+    def test_delta_ci95_empty_map_rejected(self):
+        with self.assertRaises(pack.BenchmarkError):
+            self.load({"delta_ci95": {}})
+
+    def test_pass_threshold_must_be_positive_finite(self):
+        for bad in (0, -1.0, "big", True, float("inf")):
+            with self.assertRaises(pack.BenchmarkError, msg=repr(bad)):
+                self.load({"pass_threshold": bad})
+        self.assertEqual(self.load({"pass_threshold": 1.5})["pass_threshold"], 1.5)
+
+    def test_pass_threshold_absent_is_none(self):
+        self.assertIsNone(self.load({})["pass_threshold"])
+
+    def test_luck_adjusted_inferred_from_metric_name(self):
+        payload = benchmark_payload("rust-6max-varied-switching",
+                                    metric="luck_adjusted_bb_per_100")
+        path = self.tmp / "luck.json"
+        path.write_text(json.dumps(payload))
+        self.assertTrue(
+            pack.load_benchmark(path, "rust-6max-varied-switching")["luck_adjusted"])
+
+    def test_luck_adjusted_flag_explicit(self):
+        self.assertTrue(self.load({"luck_adjusted": True})["luck_adjusted"])
+        self.assertFalse(self.load({"luck_adjusted": False})["luck_adjusted"])
+
+    def test_luck_adjusted_must_be_boolean(self):
+        with self.assertRaises(pack.BenchmarkError):
+            self.load({"luck_adjusted": "yes"})
+
+
+class TestDiagnostics(Base):
+    def write(self, payload):
+        path = self.tmp / "diag.json"
+        path.write_text(json.dumps(payload))
+        return pack.load_diagnostics(path)
+
+    def test_minimal_diagnostics_ok(self):
+        out = self.write({"illegal_actions": 0})
+        self.assertEqual(out["illegal_actions"], 0)
+        self.assertTrue(out["source"].endswith("diag.json"))
+        self.assertNotIn("fallback_rate", out)
+
+    def test_illegal_actions_validated(self):
+        for bad in ({}, {"illegal_actions": -1}, {"illegal_actions": True},
+                    {"illegal_actions": "0"}, {"illegal_actions": 1.5}):
+            with self.assertRaises(pack.ReleaseError, msg=repr(bad)):
+                self.write(bad)
+
+    def test_fallback_rate_validated(self):
+        out = self.write({"illegal_actions": 0, "fallback_rate": 0.5})
+        self.assertEqual(out["fallback_rate"], 0.5)
+        for bad in (1.5, -0.1, True, "low", float("nan")):
+            with self.assertRaises(pack.ReleaseError, msg=repr(bad)):
+                self.write({"illegal_actions": 0, "fallback_rate": bad})
+
+    def test_hands_observed_validated(self):
+        self.assertEqual(
+            self.write({"illegal_actions": 0, "hands_observed": 120})
+            ["hands_observed"], 120)
+        for bad in (-1, True, 1.5, "many"):
+            with self.assertRaises(pack.ReleaseError, msg=repr(bad)):
+                self.write({"illegal_actions": 0, "hands_observed": bad})
+
+    def test_sections_validated(self):
+        out = self.write({"illegal_actions": 0, "straight": {
+            "pass_rate": 0.8, "min_pass_rate": 0.7, "cases": 10}})
+        self.assertEqual(out["straight"],
+                         {"pass_rate": 0.8, "min_pass_rate": 0.7, "cases": 10})
+        for section_bad in (
+            {"pass_rate": 1.2}, {"pass_rate": -0.1},
+            {"min_pass_rate": 0}, {"min_pass_rate": 1.5},
+            {"cases": -1}, {"cases": True}, {"pass_rate": "high"},
+        ):
+            with self.assertRaises(pack.ReleaseError, msg=repr(section_bad)):
+                self.write({"illegal_actions": 0,
+                            "hand_reading": dict(section_bad)})
+
+    def test_non_object_section_rejected(self):
+        with self.assertRaises(pack.ReleaseError):
+            self.write({"illegal_actions": 0, "straight": [1, 2]})
+
+    def test_unreadable_and_missing_files_rejected(self):
+        bad = self.tmp / "bad.json"
+        bad.write_text("{oops")
+        with self.assertRaises(pack.ReleaseError):
+            pack.load_diagnostics(bad)
+        with self.assertRaises(pack.ReleaseError):
+            pack.load_diagnostics(self.tmp / "absent.json")
+
+    def test_non_object_rejected(self):
+        bad = self.tmp / "list.json"
+        bad.write_text("[1]")
+        with self.assertRaises(pack.ReleaseError):
+            pack.load_diagnostics(bad)
+
+
+class TestStrictPrechecks(Base):
+    def parsed(self, rust_extra=None, rust_status="complete"):
+        rust = benchmark_payload(
+            "rust-6max-varied-switching", status=rust_status,
+            base=12.0, tuned=9.5, extra=strict_rust_kwargs()["extra"])
+        if rust_extra:
+            rust.update(rust_extra)
+        return {
+            "rust-6max-varied-switching": rust,
+            "pokerbench-suite": benchmark_payload(
+                "pokerbench-suite", metric="decision_accuracy",
+                direction="maximize", base=0.55, tuned=0.71),
+            "slumbot-hunl": benchmark_payload(
+                "slumbot-hunl", metric="mbb_per_hand", direction="maximize",
+                base=-50.0, tuned=-21.0),
+        }
+
+    def diagnostics(self, **overrides):
+        payload = {"illegal_actions": 0, "fallback_rate": 0.0,
+                   "straight": {"pass_rate": 0.97, "min_pass_rate": 0.9},
+                   "hand_reading": {"pass_rate": 0.92, "min_pass_rate": 0.85}}
+        payload.update(overrides)
+        return payload
+
+    def manifest(self):
+        return {"dataset": "runs/inkling-sleep-v1",
+                "leakage_check": {"disjoint_from_benchmarks": True}}
+
+    def pre(self, parsed=None, diagnostics="auto", manifest="auto",
+            revision="47ab19d1" * 8, **kwargs):
+        if diagnostics == "auto":
+            diagnostics = self.diagnostics()
+        if manifest == "auto":
+            manifest = self.manifest()
+        checks = pack.strict_prechecks(
+            self.parsed() if parsed is None else parsed, {},
+            diagnostics=diagnostics, training_manifest_data=manifest,
+            base_revision=revision, **kwargs)
+        return {check["id"]: check for check in checks}
+
+    EXPECTED_IDS = {
+        "six_seat_luck_adjusted_delta", "illegal_actions", "fallback_rate",
+        "diagnostics_targets", "dataset_provenance", "base_model_revision",
+    }
+
+    def test_all_prechecks_pass(self):
+        checks = self.pre()
+        self.assertEqual(set(checks), self.EXPECTED_IDS)
+        self.assertTrue(all(check["passed"] for check in checks.values()),
+                        {k: c["reason"] for k, c in checks.items()})
+
+    def test_six_seat_ci_passes_and_negative_ci_fails(self):
+        self.assertTrue(self.pre()["six_seat_luck_adjusted_delta"]["passed"])
+        parsed = self.parsed(rust_extra={"delta_ci95": [-0.2, 1.0]})
+        self.assertFalse(self.pre(parsed)["six_seat_luck_adjusted_delta"]["passed"])
+
+    def test_missing_rust_gate_fails(self):
+        parsed = self.parsed()
+        del parsed["rust-6max-varied-switching"]
+        self.assertFalse(self.pre(parsed)["six_seat_luck_adjusted_delta"]["passed"])
+
+    def test_incomplete_rust_run_fails(self):
+        parsed = self.parsed(rust_status="partial")
+        self.assertFalse(self.pre(parsed)["six_seat_luck_adjusted_delta"]["passed"])
+
+    def test_not_luck_adjusted_fails(self):
+        parsed = self.parsed(rust_extra={"luck_adjusted": False})
+        report = self.pre(parsed)["six_seat_luck_adjusted_delta"]
+        self.assertFalse(report["passed"])
+        self.assertIn("luck", report["reason"])
+
+    def test_threshold_met_passes(self):
+        parsed = self.parsed(rust_extra={"delta_ci95": None,
+                                         "pass_threshold": 2.0})
+        # Re-load to re-normalize: simulate JSON without delta_ci95.
+        parsed["rust-6max-varied-switching"]["delta_ci95"] = None
+        self.assertTrue(self.pre(parsed)["six_seat_luck_adjusted_delta"]["passed"])
+
+    def test_threshold_missed_fails(self):
+        parsed = self.parsed(rust_extra={"delta_ci95": None,
+                                         "pass_threshold": 3.0})
+        parsed["rust-6max-varied-switching"]["delta_ci95"] = None
+        self.assertFalse(self.pre(parsed)["six_seat_luck_adjusted_delta"]["passed"])
+
+    def test_no_ci_and_no_threshold_fails(self):
+        parsed = self.parsed(rust_extra={"delta_ci95": None})
+        parsed["rust-6max-varied-switching"]["delta_ci95"] = None
+        parsed["rust-6max-varied-switching"]["pass_threshold"] = None
+        report = self.pre(parsed)["six_seat_luck_adjusted_delta"]
+        self.assertFalse(report["passed"])
+        self.assertIn("delta_ci95", report["reason"])
+
+    def test_illegal_actions_must_be_zero(self):
+        self.assertTrue(self.pre()["illegal_actions"]["passed"])
+        report = self.pre(diagnostics=self.diagnostics(illegal_actions=3))[
+            "illegal_actions"]
+        self.assertFalse(report["passed"])
+        self.assertIn("must be zero", report["reason"])
+
+    def test_missing_diagnostics_fails_illegal_actions(self):
+        self.assertFalse(self.pre(diagnostics=None)["illegal_actions"]["passed"])
+
+    def test_fallback_rate_threshold(self):
+        payload = self.diagnostics(fallback_rate=0.01)
+        self.assertFalse(
+            self.pre(diagnostics=payload)["fallback_rate"]["passed"])
+        self.assertTrue(
+            self.pre(diagnostics=payload, fallback_rate_max=0.02)
+            ["fallback_rate"]["passed"])
+
+    def test_min_pass_rate_miss_fails_diagnostics_targets(self):
+        payload = self.diagnostics(
+            straight={"pass_rate": 0.8, "min_pass_rate": 0.9})
+        self.assertFalse(self.pre(diagnostics=payload)["diagnostics_targets"]["passed"])
+
+    def test_provenance_requires_manifest_true_leakage_and_name(self):
+        self.assertTrue(self.pre()["dataset_provenance"]["passed"])
+        self.assertFalse(self.pre(manifest=None)["dataset_provenance"]["passed"])
+        self.assertFalse(
+            self.pre(manifest={"dataset": "x"})["dataset_provenance"]["passed"])
+        self.assertFalse(
+            self.pre(manifest={"dataset": "x",
+                               "leakage_check": {"disjoint_from_benchmarks": False}})
+            ["dataset_provenance"]["passed"])
+        self.assertFalse(
+            self.pre(manifest={"leakage_check": {"disjoint_from_benchmarks": True}})
+            ["dataset_provenance"]["passed"])
+
+    def test_base_revision_required(self):
+        self.assertTrue(self.pre()["base_model_revision"]["passed"])
+        self.assertFalse(self.pre(revision=None)["base_model_revision"]["passed"])
+        self.assertFalse(self.pre(revision="   ")["base_model_revision"]["passed"])
+
+
+class TestSwitchingAdvisory(Base):
+    def test_switching_recorded_as_advisory(self):
+        adapter = make_adapter(self.tmp)
+        switching = write_switching(self.tmp)
+        out = self.tmp / "stage"
+        summary = pack.assemble(
+            adapter, out, benchmark_paths={"switching-adaptation": switching})
+        records = json.loads((out / "release-metadata.json").read_text())["benchmarks"]
+        self.assertTrue(records["switching-adaptation"]["gate_passed"])
+        self.assertIn("(advisory)", summary["readme"])
+        self.assertFalse(json.loads(
+            (out / "release-metadata.json").read_text())["release_ready"])
+
+    def test_failing_switching_does_not_block_release(self):
+        root = self.tmp
+        paths = passing_benchmarks(root)
+        paths["switching-adaptation"] = write_switching(
+            root, base=-1.0, tuned=-2.0)  # worse tuned, advisory only
+        adapter = make_adapter(root)
+        out = root / "stage"
+        summary = pack.assemble(adapter, out, benchmark_paths=paths)
+        metadata = json.loads((out / "release-metadata.json").read_text())
+        self.assertTrue(metadata["release_ready"])
+        self.assertFalse(metadata["benchmarks"]["switching-adaptation"]["gate_passed"])
+        self.assertIn("advisory", summary["readme"])
+
+    def test_check_gates_cli_ignores_missing_and_failing_advisory(self):
+        import io
+        from contextlib import redirect_stdout
+        root = self.tmp / "inputs"
+        root.mkdir()
+        paths = passing_benchmarks(root)
+        argv = ["--check-gates",
+                "--benchmark-rust", str(paths["rust-6max-varied-switching"]),
+                "--benchmark-pokerbench", str(paths["pokerbench-suite"]),
+                "--benchmark-slumbot", str(paths["slumbot-hunl"])]
+        self.assertEqual(pack.main(argv), 0)
+        paths["switching-adaptation"] = write_switching(
+            root, base=-1.0, tuned=-5.0)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = pack.main(argv + ["--benchmark-switching",
+                                     str(paths["switching-adaptation"])])
+        self.assertEqual(code, 0)
+        self.assertIn("[ADVISORY]", buf.getvalue())
+
+
+class TestVerifyStagedBundle(Base):
+    def stage(self, **overrides):
+        root = self.tmp
+        adapter = make_adapter(root)
+        kwargs = dict(benchmark_paths=passing_benchmarks(root))
+        kwargs.update(overrides)
+        out = root / "stage"
+        summary = pack.assemble(adapter, out, **kwargs)
+        return out, summary
+
+    def test_fresh_bundle_passes(self):
+        out, _ = self.stage()
+        manifest = pack.verify_staged_bundle(out)
+        self.assertIn("adapter_model.safetensors", manifest)
+
+    def test_tampered_file_detected(self):
+        out, _ = self.stage()
+        (out / "benchmarks" / "slumbot-hunl.json").write_text("{}")
+        with self.assertRaises(pack.ReleaseError) as ctx:
+            pack.verify_staged_bundle(out)
+        self.assertIn("mismatch", str(ctx.exception))
+
+    def test_uncovered_file_detected(self):
+        out, _ = self.stage()
+        (out / "smuggled.txt").write_text("not in manifest")
+        with self.assertRaises(pack.ReleaseError) as ctx:
+            pack.verify_staged_bundle(out)
+        self.assertIn("cover the bundle", str(ctx.exception))
+
+    def test_missing_manifest_detected(self):
+        out, _ = self.stage()
+        (out / "SHA256SUMS.json").unlink()
+        with self.assertRaises(pack.ReleaseError) as ctx:
+            pack.verify_staged_bundle(out)
+        self.assertIn("missing", str(ctx.exception))
+
+    def test_broken_license_detected(self):
+        out, _ = self.stage()
+        (out / "LICENSE").write_text("MIT is fine too")
+        with self.assertRaises(pack.ReleaseError) as ctx:
+            pack.verify_staged_bundle(out)
+        self.assertIn("LICENSE", str(ctx.exception))
+
+    def test_notice_missing_base_model_detected(self):
+        out, _ = self.stage()
+        (out / "NOTICE").write_text("no attribution here")
+        with self.assertRaises(pack.ReleaseError) as ctx:
+            pack.verify_staged_bundle(out)
+        self.assertIn("NOTICE", str(ctx.exception))
+
+
+class TestStrictPackaging(Base):
+    def fixtures(self, rust_kwargs=None):
+        root = self.tmp
+        adapter = make_adapter(root)
+        gguf = make_gguf(root, "converted-lora.gguf")
+        verification = root / "conversion-verification.json"
+        verification.write_text(json.dumps(
+            {"checks": 289, "largest_relative_error": 0.0009, "layers": 24}))
+        paths = passing_benchmarks(root)
+        rust_path = root / "rust-strict.json"
+        rust_path.write_text(json.dumps(
+            benchmark_payload("rust-6max-varied-switching",
+                              base=12.0, tuned=9.5,
+                              extra=strict_rust_kwargs()["extra"])))
+        paths["rust-6max-varied-switching"] = rust_path
+        paths["switching-adaptation"] = write_switching(root)
+        diagnostics = write_diagnostics(root)
+        manifest = root / "training-manifest.json"
+        manifest.write_text(json.dumps({
+            "dataset": "runs/inkling-sleep-v1",
+            "leakage_check": {"disjoint_from_benchmarks": True}}))
+        base = [
+            "--adapter", str(adapter),
+            "--output", str(root / "stage"),
+            "--gguf", str(gguf),
+            "--conversion-verification", str(verification),
+            "--benchmark-rust", str(paths["rust-6max-varied-switching"]),
+            "--benchmark-pokerbench", str(paths["pokerbench-suite"]),
+            "--benchmark-slumbot", str(paths["slumbot-hunl"]),
+            "--benchmark-switching", str(paths["switching-adaptation"]),
+            "--diagnostics", str(diagnostics),
+            "--training-data-manifest", str(manifest),
+            "--base-model-revision", "47ab19d1" * 8,
+            "--base-gguf-sha256", "47ab19d1" * 8,
+        ]
+        return base, root / "stage"
+
+    def test_require_gates_cli_exit_zero(self):
+        import io
+        from contextlib import redirect_stdout
+        argv, out = self.fixtures()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = pack.main(argv + ["--require-gates"])
+        self.assertEqual(code, 0)
+        self.assertIn("release is ready to stage", buf.getvalue())
+        metadata = json.loads((out / "release-metadata.json").read_text())
+        self.assertTrue(metadata["strict_gates"]["required"])
+        self.assertTrue(metadata["strict_gates"]["passed"])
+        self.assertFalse(metadata["allow_unverified_dry_run"])
+        self.assertIsNone(metadata["watermark"])
+        readme = (out / "README.md").read_text()
+        self.assertIn("STATUS: RELEASE READY", readme)
+        self.assertIn("Strict promotion gates verified", readme)
+        self.assertIn("- [x] `six_seat_luck_adjusted_delta`", readme)
+        self.assertIn("- [x] `illegal_actions`", readme)
+        self.assertIn("(advisory) SwitchingBot adaptation study", readme)
+        self.assertIn("Base model revision: `47ab19d1" * 1, readme)
+        self.assertIn("## Reproduction", readme)
+        self.assertTrue((out / "diagnostics.json").is_file())
+
+    def test_require_gates_cli_exit_two_without_dry_run(self):
+        root = self.tmp
+        adapter = make_adapter(root)
+        # Rust gate without delta_ci95 or pass_threshold: strict check fails.
+        rust_path = root / "rust-plain.json"
+        rust_path.write_text(json.dumps(
+            benchmark_payload("rust-6max-varied-switching",
+                              base=12.0, tuned=9.5,
+                              extra={"luck_adjusted": True})))
+        paths = passing_benchmarks(root)
+        paths["rust-6max-varied-switching"] = rust_path
+        diagnostics = write_diagnostics(root)
+        manifest = root / "training-manifest.json"
+        manifest.write_text(json.dumps({
+            "dataset": "runs/inkling-sleep-v1",
+            "leakage_check": {"disjoint_from_benchmarks": True}}))
+        out = root / "stage"
+        code = pack.main([
+            "--adapter", str(adapter), "--output", str(out),
+            "--benchmark-rust", str(rust_path),
+            "--benchmark-pokerbench", str(paths["pokerbench-suite"]),
+            "--benchmark-slumbot", str(paths["slumbot-hunl"]),
+            "--diagnostics", str(diagnostics),
+            "--training-data-manifest", str(manifest),
+            "--base-model-revision", "47ab19d1" * 8,
+            "--require-gates",
+        ])
+        self.assertEqual(code, 2)
+        self.assertFalse(out.exists())
+
+    def test_dry_run_watermarks_failing_bundle(self):
+        root = self.tmp
+        adapter = make_adapter(root)
+        rust_path = root / "rust-plain.json"
+        rust_path.write_text(json.dumps(
+            benchmark_payload("rust-6max-varied-switching",
+                              base=12.0, tuned=9.5,
+                              extra={"luck_adjusted": True})))
+        paths = passing_benchmarks(root)
+        paths["rust-6max-varied-switching"] = rust_path
+        diagnostics = write_diagnostics(root)
+        manifest = root / "training-manifest.json"
+        manifest.write_text(json.dumps({
+            "dataset": "runs/inkling-sleep-v1",
+            "leakage_check": {"disjoint_from_benchmarks": True}}))
+        out = root / "stage"
+        code = pack.main([
+            "--adapter", str(adapter), "--output", str(out),
+            "--benchmark-rust", str(rust_path),
+            "--benchmark-pokerbench", str(paths["pokerbench-suite"]),
+            "--benchmark-slumbot", str(paths["slumbot-hunl"]),
+            "--diagnostics", str(diagnostics),
+            "--training-data-manifest", str(manifest),
+            "--base-model-revision", "47ab19d1" * 8,
+            "--require-gates", "--allow-unverified-dry-run",
+        ])
+        self.assertEqual(code, 0)
+        readme = (out / "README.md").read_text()
+        self.assertIn(pack.DRAFT_WATERMARK, readme)
+        self.assertNotIn("STATUS: RELEASE READY", readme)
+        self.assertIn("- draft", readme)
+        self.assertIn("- not-for-upload", readme)
+        metadata = json.loads((out / "release-metadata.json").read_text())
+        self.assertEqual(metadata["watermark"], pack.DRAFT_WATERMARK)
+        self.assertTrue(metadata["allow_unverified_dry_run"])
+        self.assertFalse(metadata["strict_gates"]["passed"])
+
+    def test_dry_run_watermarks_even_when_gates_pass(self):
+        argv, out = self.fixtures()
+        code = pack.main(argv + ["--require-gates", "--allow-unverified-dry-run"])
+        self.assertEqual(code, 0)
+        readme = (out / "README.md").read_text()
+        self.assertIn(pack.DRAFT_WATERMARK, readme)
+        self.assertNotIn("STATUS: RELEASE READY", readme)
+
+    def test_check_gates_with_require_gates_reports_checks(self):
+        import io
+        from contextlib import redirect_stdout
+        argv, out = self.fixtures()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = pack.main(["--check-gates", "--require-gates"] + argv)
+        self.assertEqual(code, 0)
+        self.assertIn("[PASS] six_seat_luck_adjusted_delta", buf.getvalue())
+        self.assertIn("[PASS] illegal_actions", buf.getvalue())
+
+    def test_check_gates_require_gates_exit_two_when_failing(self):
+        root = self.tmp
+        rust_path = root / "rust-plain.json"
+        rust_path.write_text(json.dumps(
+            benchmark_payload("rust-6max-varied-switching",
+                              base=12.0, tuned=9.5,
+                              extra={"luck_adjusted": True})))
+        paths = passing_benchmarks(root)
+        code = pack.main([
+            "--check-gates", "--require-gates",
+            "--benchmark-rust", str(rust_path),
+            "--benchmark-pokerbench", str(paths["pokerbench-suite"]),
+            "--benchmark-slumbot", str(paths["slumbot-hunl"]),
+            "--diagnostics", str(write_diagnostics(root)),
+        ])
+        self.assertEqual(code, 2)
+
+    def test_assemble_strict_post_verification_runs(self):
+        root = self.tmp
+        adapter = make_adapter(root)
+        out = root / "stage"
+        strict_checks = [{"id": "x", "passed": True, "reason": "ok"}]
+        summary = pack.assemble(
+            adapter, out, benchmark_paths=passing_benchmarks(root),
+            require_gates=True, strict_checks=strict_checks,
+            base_model_revision="47ab19d1" * 8)
+        metadata = json.loads((out / "release-metadata.json").read_text())
+        self.assertTrue(metadata["strict_gates"]["passed"])
+        self.assertEqual(metadata["base_model_revision"], "47ab19d1" * 8)
+        self.assertIn("target_modules", metadata["adapter"])
 
 
 if __name__ == "__main__":

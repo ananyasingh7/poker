@@ -784,5 +784,77 @@ class CliTests(unittest.TestCase):
             self.assertIn("Player6: raises $998.00 to $1000.00 and is all-in", text)
 
 
+class ExplicitHoleRecordTests(unittest.TestCase):
+    """Records without a seed (non-engine sources) carry explicit holes."""
+
+    @staticmethod
+    def _record(**overrides):
+        record = {
+            "version": 1,
+            "hand_id": 42,
+            "timestamp": "2026/03/04 09:10:11 ET",
+            "rules": {"small_blind": 50, "big_blind": 100},
+            "button": 0,
+            "initial_stacks": [10000, 10000],
+            "holes": [[12, 25], [0, 1]],
+            "events": [
+                {"event": "blind", "seat": 1, "amount": 50},
+                {"event": "blind", "seat": 0, "amount": 100},
+                {"event": "act", "seat": 1, "action": {"type": "call"}},
+                {"event": "act", "seat": 0, "action": {"type": "check"}},
+                {"event": "board", "street": "Flop", "cards": [4, 17, 30]},
+                {"event": "act", "seat": 0, "action": {"type": "check"}},
+                {"event": "act", "seat": 1, "action": {"type": "check"}},
+                {"event": "board", "street": "Turn", "cards": [4, 17, 30, 3]},
+                {"event": "act", "seat": 0, "action": {"type": "check"}},
+                {"event": "act", "seat": 1, "action": {"type": "check"}},
+                {"event": "board", "street": "River", "cards": [4, 17, 30, 3, 9]},
+                {"event": "act", "seat": 0, "action": {"type": "check"}},
+                {"event": "act", "seat": 1, "action": {"type": "check"}},
+                {"event": "reveal", "seat": 0, "cards": [12, 25]},
+                {"event": "reveal", "seat": 1, "cards": [0, 1]},
+                {"event": "award", "amount": 200, "eligible": [0, 1],
+                 "winners": [0], "shares": [200]},
+            ],
+        }
+        record.update(overrides)
+        return record
+
+    def test_explicit_holes_and_hand_id_render(self):
+        exporter = pse.Exporter(hero="hero", hero_seat=0,
+                                table="Test", seat_names=["hero", "Inkling"])
+        text = exporter.export([self._record()])
+        self.assertIn("PokerStars Hand #42: Hold'em No Limit", text)
+        self.assertIn("2026/03/04 09:10:11 ET", text)
+        self.assertIn("Seat 2: Inkling ($10000.00 in chips)", text)
+        self.assertIn("Dealt to hero [", text)
+        self.assertNotIn("Player", text)
+        self.assertIn("hero collected $200.00 from pot", text)
+
+    def test_seat_names_default_to_player_numbers(self):
+        exporter = pse.Exporter(hero="hero", hero_seat=0)
+        text = exporter.export([self._record()])
+        self.assertIn("Player2", text)
+
+    def test_hole_validation(self):
+        with self.assertRaises(pse.ExportError):
+            pse.reconstruct_holes(self._record(holes=[[1, 2]]))
+        with self.assertRaises(pse.ExportError):
+            pse.reconstruct_holes(self._record(holes=[[1, 2], [3, 99]]))
+        with self.assertRaises(pse.ExportError):
+            pse.reconstruct_holes(self._record(holes=[[1], [2, 3]]))
+
+    def test_missing_hand_id_and_seed_rejected(self):
+        record = self._record()
+        del record["hand_id"]
+        with self.assertRaises(pse.ExportError):
+            pse.Exporter().export([record])
+
+    def test_seeded_records_keep_their_header(self):
+        self.assertTrue(REAL_HEADS_UP)  # real fixture still exports as before
+        text = pse.Exporter().export([REAL_HEADS_UP])
+        self.assertIn(f"PokerStars Hand #{REAL_HEADS_UP['seed']}:", text)
+
+
 if __name__ == "__main__":
     unittest.main()

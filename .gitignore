@@ -4,3 +4,7 @@
 .env.*
 /runs/
 /.openrouter-api-key
+
+# Python bytecode
+__pycache__/
+*.py[cod]

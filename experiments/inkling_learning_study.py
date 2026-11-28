@@ -237,9 +237,12 @@ def bootstrap_seed(name: str) -> int:
 # ---------------------------------------------------------------------------
 
 def endpoint_port(url: str) -> tuple[str, int]:
-    """Validate a loopback-only endpoint and return (host, explicit port)."""
+    """Validate a loopback-only http endpoint; return (host, explicit port)."""
     host = require_local_endpoint(url)
-    port = urlsplit(url.strip()).port
+    parsed = urlsplit(url.strip())
+    if parsed.scheme != "http":
+        raise ValueError(f"Endpoint '{url}' must be a plain http:// loopback URL")
+    port = parsed.port
     if not port:
         raise ValueError(f"Endpoint '{url}' must carry an explicit port for the local server")
     return host, port
@@ -471,6 +474,8 @@ def target_notes(views_per_hand: list, start_hand: int = 1) -> list:
     """Seat 1's behaviour per hand, exactly as seat 0 could observe it."""
     rows = []
     for offset, views in enumerate(views_per_hand):
+        if not isinstance(views, list):
+            raise TypeError("views_per_hand must hold one list of views per hand")
         consumed = 0
         street = "preflop"
         actions, showed, folded = [], None, False
@@ -911,8 +916,12 @@ def read_probes(path: Path) -> list:
         return []
     rows = []
     for line in path.read_text().splitlines():
-        if line.strip():
+        if not line.strip():
+            continue
+        try:
             rows.append(json.loads(line))
+        except ValueError:
+            continue  # a torn final line is skipped, not fatal
     return rows
 
 
@@ -1000,6 +1009,29 @@ def contrast(records: dict, direction: str, arm: str, base: str, field: str,
     return result
 
 
+def cross_contrast(records: dict, direction: str, base_direction: str, arm: str,
+                   field: str, draws: int) -> dict:
+    """Whole-seed paired bootstrap across two directions for the same arm.
+
+    Used for the stationary-sham comparison: the same memory arm's metric in
+    the switching direction minus its metric in the sham direction, paired by
+    seed (same deals and personalities in both).
+    """
+    seeds = sorted(set(complete_seeds(records, direction, arm))
+                   & set(complete_seeds(records, base_direction, arm)))
+    diffs = []
+    for seed in seeds:
+        first = records[(direction, arm, seed)].get(field)
+        second = records[(base_direction, arm, seed)].get(field)
+        if first is None or second is None:
+            continue
+        diffs.append(first - second)
+    result = paired_bootstrap_ci(
+        diffs, draws, bootstrap_seed(f"{direction}/{base_direction}/{arm}/{field}"))
+    result.update({"field": field, "arm": arm, "base_direction": base_direction})
+    return result
+
+
 def analyze_runs(args) -> dict:
     """Three-layer analysis over completed sessions, written to the out dir."""
     validate_protocol()
@@ -1021,11 +1053,11 @@ def analyze_runs(args) -> dict:
                                                "belief_post_accuracy", draws),
                 "shift": ci_over_seeds(records, direction, arm, "belief_shift", draws),
             }
-            if complete_seeds(records, direction, sham):
-                belief[arm]["post_accuracy_minus_sham"] = contrast(
-                    records, direction, arm, sham, "belief_post_accuracy", draws)
-                belief[arm]["shift_minus_sham"] = contrast(
-                    records, direction, arm, sham, "belief_shift", draws)
+            if sham != direction and complete_seeds(records, sham, arm):
+                belief[arm]["post_accuracy_minus_sham"] = cross_contrast(
+                    records, direction, sham, arm, "belief_post_accuracy", draws)
+                belief[arm]["shift_minus_sham"] = cross_contrast(
+                    records, direction, sham, arm, "belief_shift", draws)
             sampled = [records[(direction, arm, seed)]["sampled_fraction_post"]
                        for seed in complete_seeds(records, direction, arm)
                        if records[(direction, arm, seed)].get("sampled_fraction_post") is not None]
@@ -1040,8 +1072,9 @@ def analyze_runs(args) -> dict:
                 if "frozen_notes_h40" in arms:
                     outcome[f"{arm}_minus_frozen_notes_h40__{field}"] = contrast(
                         records, direction, arm, "frozen_notes_h40", field, draws)
-                outcome[f"{arm}_minus_no_memory__{field}"] = contrast(
-                    records, direction, arm, "no_memory", field, draws)
+                if arm != "no_memory":
+                    outcome[f"{arm}_minus_no_memory__{field}"] = contrast(
+                        records, direction, arm, "no_memory", field, draws)
         analysis["layers"][direction] = {"belief": belief, "decision": decision,
                                          "outcome": outcome}
         analysis["coverage"][direction] = {
@@ -1121,6 +1154,8 @@ def seed_list(value: str) -> list:
         if last < first or last - first >= 10_000:
             raise argparse.ArgumentTypeError("Invalid seed range")
         seeds.extend(range(first, last + 1))
+    if len(set(seeds)) != len(seeds):
+        raise argparse.ArgumentTypeError("Seeds must be unique")
     return seeds
 
 

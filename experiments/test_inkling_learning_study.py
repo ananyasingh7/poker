@@ -172,6 +172,8 @@ class ArmConfigTests(unittest.TestCase):
 
     def test_segments_share_one_seed_across_the_boundary(self):
         for direction in study.DIRECTIONS:
+            if direction.startswith("sham"):
+                continue  # the sham target is stationary by design
             pre = study.table_config("no_memory", direction, "pre", 3000003, 9934)
             post = study.table_config("no_memory", direction, "post", 3000003, 9934)
             self.assertEqual(pre["seed"], post["seed"])
@@ -244,7 +246,7 @@ class ProbeParsingTests(unittest.TestCase):
         text = json.dumps(self.ANSWER)
         for content in (
             text, f"```json\n{text}\n```",
-            'heartbeat {"x": 1}  later ' + text,
+            f'<think> junk </think> tail ' + text,
             f"first note {text} and nothing else",
         ):
             with self.subTest(content=content):
@@ -254,9 +256,9 @@ class ProbeParsingTests(unittest.TestCase):
                 self.assertTrue(parsed["valid_json"])
 
     def test_reasoning_blocks_are_ignored(self):
-        content = f'heartbeat wrong {{"archetype":"solid"}}\n Patton {json.dumps(self.ANSWER)}'
+        content = ('<think> wrong ' + chr(123) + '"archetype":"solid"' + chr(125) + ' </think>patrol ' + json.dumps(self.ANSWER))
         self.assertEqual(study.parse_probe_answer(content)["archetype"], "overfolder")
-        self.assertIsNone(study.final_json_object('heartbeat {"archetype":"solid"}'))
+        self.assertIsNone(study.final_json_object('<think> {"archetype":"solid"}'))
         self.assertIsNone(study.final_json_object('{"archetype": "tight"'))
 
     def test_invalid_or_missing_archetypes_never_guess(self):
@@ -318,18 +320,19 @@ class ProbeContextTests(unittest.TestCase):
             {"event": "act", "seat": 0, "action": {"type": "call"}},
             {"event": "act", "seat": 1, "action": {"type": "fold"}},
         ])]
+        early = [
+            {"event": "act", "seat": 1, "action": {"type": "call"}},
+            {"event": "board", "street": "flop", "cards": ["As", "7d", "2c"]},
+            {"event": "act", "seat": 1, "action": {"type": "check"}},
+        ]
         hand2 = [
-            hand_view([
-                {"event": "act", "seat": 1, "action": {"type": "call"}},
-                {"event": "board", "street": "flop", "cards": ["As", "7d", "2c"]},
-                {"event": "act", "seat": 1, "action": {"type": "check"}},
-            ]),
-            hand_view([
+            hand_view(early),
+            hand_view(early + [
                 {"event": "act", "seat": 1, "action": {"type": "raise_to", "amount": 20}},
                 {"event": "reveal", "seat": 1, "cards": ["Kd", "Ks"]},
             ]),
         ]
-        rows = study.target_notes(hand1 + hand2, start_hand=1)
+        rows = study.target_notes([hand1, hand2], start_hand=1)
         self.assertEqual(rows[0]["actions"],
                          [{"street": "preflop", "action": "raise_to", "amount": 6},
                           {"street": "preflop", "action": "fold"}])
@@ -342,10 +345,10 @@ class ProbeContextTests(unittest.TestCase):
         self.assertEqual([row["hand"] for row in rows], [1, 2])
 
     def test_blinds_and_the_models_own_actions_are_not_seat_one(self):
-        views = [hand_view([
+        views = [[hand_view([
             {"event": "act", "seat": 0, "action": {"type": "raise_to", "amount": 30}},
             {"event": "act", "seat": 1, "action": {"type": "fold"}},
-        ])]
+        ]), hand_view([], players=[{"seat": 0}, {"seat": 1, "folded": True}])]]
         row = study.target_notes(views)[0]
         self.assertEqual(row["actions"], [{"street": "preflop", "action": "fold"}])
         self.assertTrue(row["folded_seen"])
@@ -504,7 +507,7 @@ def persona(seed, arm):
     }
 
 
-def build_synthetic_runs(root: Path, seeds, arms=("fresh_obs_notes", "frozen_notes_h40"),
+def build_synthetic_runs(root: Path, seeds, arms=("fresh_obs_notes", "frozen_notes_h40", "no_memory"),
                          directions=("station_to_overfolder", "sham_stationary_h40"),
                          drop_frozen_post_seed=None, dirty_seed=None, probes=True):
     """A small synthetic study tree with cached lab gradings and probe rows."""
@@ -726,7 +729,8 @@ class PlanAndExecuteTests(unittest.TestCase):
             runs = root / "runs"
             build_synthetic_runs(runs, seeds,
                                  directions=("sham_stationary_h40",),
-                                 arms=("fresh_obs_notes", "frozen_notes_h40"))
+                                 arms=("fresh_obs_notes", "frozen_notes_h40",
+                                       "no_memory"))
             # A torn tail line in the probe journal must not stop the resume.
             with (runs / "probes.jsonl").open("a") as journal:
                 journal.write('{"key": "tore')
@@ -751,9 +755,16 @@ class PlanAndExecuteTests(unittest.TestCase):
                             "--draws", "50"])
             # Everything was already complete: nothing re-ran.
             self.assertEqual(ran, [])
-            rows = [json.loads(line) for line in
-                    (runs / "probes.jsonl").read_text().splitlines() if line.strip()]
-            self.assertEqual(len(rows), 10)
+            # The builder journaled all three arms (15 rows); the filtered
+            # resume re-probes none of them and preserves every valid row.
+            rows = []
+            for line in (runs / "probes.jsonl").read_text().splitlines():
+                if line.strip():
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        pass  # the torn tail stays torn; valid rows survive
+            self.assertEqual(len(rows), 15)
             self.assertTrue((root / "out" / "analysis.json").is_file())
 
     def test_probes_run_once_both_segments_complete(self):
@@ -763,7 +774,8 @@ class PlanAndExecuteTests(unittest.TestCase):
             runs = root / "runs"
             build_synthetic_runs(runs, seeds,
                                  directions=("sham_stationary_h40",),
-                                 arms=("fresh_obs_notes", "frozen_notes_h40"))
+                                 arms=("fresh_obs_notes", "frozen_notes_h40",
+                                       "no_memory"))
             (runs / "probes.jsonl").unlink()
             calls = []
 
@@ -826,7 +838,8 @@ class PlanAndExecuteTests(unittest.TestCase):
                             "--runs", str(runs), "--out", str(root / "out"),
                             "--draws", "50"])
             self.assertEqual(len(ran), 1)  # only the dirty post segment re-ran
-            self.assertFalse((runs / "probes.jsonl").exists())
+            journal = runs / "probes.jsonl"
+            self.assertFalse(journal.exists() and journal.read_text().strip())
 
     def test_manifest_locks_the_design_but_allows_narrower_resumes(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,0 +1,2357 @@
+{
+  "arms": {
+    "base_low": {
+      "assisted": false,
+      "effort": "low",
+      "weights": "base"
+    },
+    "base_none": {
+      "assisted": false,
+      "effort": "none",
+      "weights": "base"
+    },
+    "step140_low": {
+      "assisted": false,
+      "effort": "low",
+      "weights": "step140"
+    },
+    "step140_none": {
+      "assisted": false,
+      "effort": "none",
+      "weights": "step140"
+    }
+  },
+  "base": {
+    "mtime_ns": 1795230583751063261,
+    "path": "/Volumes/FastSSD/inkling-pi-test/models/Inkling-2-Mini-IQ4_NL.gguf",
+    "size": 17627940768
+  },
+  "ctx_size": 8192,
+  "harness": "646468d0e664f9fe8ca532f3e082a9f7edc1c2edb774f9fc99ee102184e0381d",
+  "launcher": "d46d880cd3b5387eeef135cc93b2e80a7facdc2905e143fcfd21142eb917c13b",
+  "max_tokens": 2048,
+  "port": 9934,
+  "request_timeout_s": 120,
+  "server": {
+    "mtime_ns": 1795230610579516133,
+    "path": "/Volumes/FastSSD/inkling-pi-test/runtime/build/bin/llama-server",
+    "sha256": "e2bbe6032ae0e3dda6e223e344c84e7a937d4858d0c427f6d8cde88dec05b90b",
+    "size": 49984
+  },
+  "step140": {
+    "mtime_ns": 1795463167484550426,
+    "path": "/Users/ananyasingh/poker/runs/inkling-tuning/001-river/selected-adapter/poker.gguf",
+    "sha256": "47ab19d1d3a2c31d01a72b69a70778c1dbed07f8fa8712cc06e6cbc868357753",
+    "size": 1271805248
+  },
+  "work": [
+    {
+      "board": [
+        "Ts",
+        "Jd",
+        "2d",
+        "6c",
+        "Kh"
+      ],
+      "category": "straight",
+      "group": 18,
+      "hole": [
+        "9d",
+        "Qh"
+      ],
+      "rank": [
+        4,
+        13
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "5c",
+        "2d",
+        "8c",
+        "Qh",
+        "9c"
+      ],
+      "category": "high_card",
+      "group": 4,
+      "hole": [
+        "6c",
+        "Kd"
+      ],
+      "rank": [
+        0,
+        13,
+        12,
+        9,
+        8,
+        6
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Ac",
+        "9s",
+        "3s",
+        "Kc",
+        "2h"
+      ],
+      "category": "straight",
+      "group": 10,
+      "hole": [
+        "4d",
+        "5s"
+      ],
+      "rank": [
+        4,
+        5
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Qs",
+        "8c",
+        "2s",
+        "4s",
+        "Jc"
+      ],
+      "category": "high_card",
+      "group": 17,
+      "hole": [
+        "9h",
+        "6d"
+      ],
+      "rank": [
+        0,
+        12,
+        11,
+        9,
+        8,
+        6
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "7s",
+        "9h",
+        "As",
+        "8s",
+        "Td"
+      ],
+      "category": "high_card",
+      "group": 15,
+      "hole": [
+        "Qh",
+        "5d"
+      ],
+      "rank": [
+        0,
+        14,
+        12,
+        10,
+        9,
+        8
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Kd",
+        "5c",
+        "6h",
+        "Qs",
+        "7c"
+      ],
+      "category": "high_card",
+      "group": 2,
+      "hole": [
+        "3c",
+        "Tc"
+      ],
+      "rank": [
+        0,
+        13,
+        12,
+        10,
+        7,
+        6
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Ac",
+        "9s",
+        "3s",
+        "Kc",
+        "2h"
+      ],
+      "category": "high_card",
+      "group": 10,
+      "hole": [
+        "4d",
+        "Qs"
+      ],
+      "rank": [
+        0,
+        14,
+        13,
+        12,
+        9,
+        4
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "3d",
+        "4c",
+        "7h",
+        "8c",
+        "Td"
+      ],
+      "category": "high_card",
+      "group": 16,
+      "hole": [
+        "2d",
+        "9d"
+      ],
+      "rank": [
+        0,
+        10,
+        9,
+        8,
+        7,
+        4
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "8s",
+        "6h",
+        "7s",
+        "4d",
+        "3h"
+      ],
+      "category": "high_card",
+      "group": 3,
+      "hole": [
+        "Th",
+        "As"
+      ],
+      "rank": [
+        0,
+        14,
+        10,
+        8,
+        7,
+        6
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "3d",
+        "4c",
+        "7h",
+        "8c",
+        "Td"
+      ],
+      "category": "straight",
+      "group": 16,
+      "hole": [
+        "Jd",
+        "9d"
+      ],
+      "rank": [
+        4,
+        11
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "7s",
+        "9h",
+        "As",
+        "8s",
+        "Td"
+      ],
+      "category": "straight",
+      "group": 15,
+      "hole": [
+        "Qh",
+        "6d"
+      ],
+      "rank": [
+        4,
+        10
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Th",
+        "Qc",
+        "Jh",
+        "2d",
+        "Kc"
+      ],
+      "category": "straight",
+      "group": 8,
+      "hole": [
+        "7h",
+        "9d"
+      ],
+      "rank": [
+        4,
+        13
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "5c",
+        "9d",
+        "6d",
+        "2h",
+        "Kc"
+      ],
+      "category": "high_card",
+      "group": 14,
+      "hole": [
+        "8s",
+        "3s"
+      ],
+      "rank": [
+        0,
+        13,
+        9,
+        8,
+        6,
+        5
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "5s",
+        "9d",
+        "8h",
+        "Th",
+        "7s"
+      ],
+      "category": "straight",
+      "group": 6,
+      "hole": [
+        "Jh",
+        "3s"
+      ],
+      "rank": [
+        4,
+        11
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "2s",
+        "9c",
+        "Kd",
+        "Jc",
+        "As"
+      ],
+      "category": "high_card",
+      "group": 19,
+      "hole": [
+        "3d",
+        "Qd"
+      ],
+      "rank": [
+        0,
+        14,
+        13,
+        12,
+        11,
+        9
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Kc",
+        "4s",
+        "6s",
+        "Th",
+        "5s"
+      ],
+      "category": "straight",
+      "group": 11,
+      "hole": [
+        "2c",
+        "3h"
+      ],
+      "rank": [
+        4,
+        6
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "6h",
+        "5c",
+        "Qd",
+        "9c",
+        "3c"
+      ],
+      "category": "high_card",
+      "group": 1,
+      "hole": [
+        "Js",
+        "4h"
+      ],
+      "rank": [
+        0,
+        12,
+        11,
+        9,
+        6,
+        5
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "5c",
+        "4s",
+        "7d",
+        "Jh",
+        "6d"
+      ],
+      "category": "high_card",
+      "group": 12,
+      "hole": [
+        "9c",
+        "Kd"
+      ],
+      "rank": [
+        0,
+        13,
+        11,
+        9,
+        7,
+        6
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "7d",
+        "Tc",
+        "3c",
+        "Kc",
+        "8d"
+      ],
+      "category": "straight",
+      "group": 5,
+      "hole": [
+        "6s",
+        "9h"
+      ],
+      "rank": [
+        4,
+        10
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "5c",
+        "2d",
+        "8c",
+        "Qh",
+        "9c"
+      ],
+      "category": "straight",
+      "group": 4,
+      "hole": [
+        "6c",
+        "7d"
+      ],
+      "rank": [
+        4,
+        9
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Ts",
+        "Jd",
+        "2d",
+        "6c",
+        "Kh"
+      ],
+      "category": "high_card",
+      "group": 18,
+      "hole": [
+        "9d",
+        "8h"
+      ],
+      "rank": [
+        0,
+        13,
+        11,
+        10,
+        9,
+        8
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "2h",
+        "Qd",
+        "7c",
+        "Th",
+        "Jd"
+      ],
+      "category": "high_card",
+      "group": 7,
+      "hole": [
+        "8h",
+        "6s"
+      ],
+      "rank": [
+        0,
+        12,
+        11,
+        10,
+        8,
+        7
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Kd",
+        "5c",
+        "6h",
+        "Qs",
+        "7c"
+      ],
+      "category": "straight",
+      "group": 2,
+      "hole": [
+        "3c",
+        "4c"
+      ],
+      "rank": [
+        4,
+        7
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "7c",
+        "5c",
+        "Ad",
+        "Kd",
+        "4c"
+      ],
+      "category": "high_card",
+      "group": 0,
+      "hole": [
+        "8d",
+        "3c"
+      ],
+      "rank": [
+        0,
+        14,
+        13,
+        8,
+        7,
+        5
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Qd",
+        "7s",
+        "4d",
+        "Ah",
+        "Ks"
+      ],
+      "category": "high_card",
+      "group": 9,
+      "hole": [
+        "9s",
+        "Ts"
+      ],
+      "rank": [
+        0,
+        14,
+        13,
+        12,
+        10,
+        9
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "8s",
+        "6h",
+        "7s",
+        "4d",
+        "3h"
+      ],
+      "category": "straight",
+      "group": 3,
+      "hole": [
+        "Th",
+        "5s"
+      ],
+      "rank": [
+        4,
+        8
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "2s",
+        "9c",
+        "Kd",
+        "Jc",
+        "As"
+      ],
+      "category": "straight",
+      "group": 19,
+      "hole": [
+        "Td",
+        "Qd"
+      ],
+      "rank": [
+        4,
+        14
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "5c",
+        "4s",
+        "7d",
+        "Jh",
+        "6d"
+      ],
+      "category": "straight",
+      "group": 12,
+      "hole": [
+        "3c",
+        "Kd"
+      ],
+      "rank": [
+        4,
+        7
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "7c",
+        "5c",
+        "Ad",
+        "Kd",
+        "4c"
+      ],
+      "category": "straight",
+      "group": 0,
+      "hole": [
+        "2d",
+        "3c"
+      ],
+      "rank": [
+        4,
+        5
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Th",
+        "Qc",
+        "Jh",
+        "2d",
+        "Kc"
+      ],
+      "category": "high_card",
+      "group": 8,
+      "hole": [
+        "7h",
+        "3d"
+      ],
+      "rank": [
+        0,
+        13,
+        12,
+        11,
+        10,
+        7
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "5c",
+        "9d",
+        "6d",
+        "2h",
+        "Kc"
+      ],
+      "category": "straight",
+      "group": 14,
+      "hole": [
+        "8s",
+        "7s"
+      ],
+      "rank": [
+        4,
+        9
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "6h",
+        "4s",
+        "Td",
+        "8c",
+        "5h"
+      ],
+      "category": "high_card",
+      "group": 13,
+      "hole": [
+        "2s",
+        "Jd"
+      ],
+      "rank": [
+        0,
+        11,
+        10,
+        8,
+        6,
+        5
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Kc",
+        "4s",
+        "6s",
+        "Th",
+        "5s"
+      ],
+      "category": "high_card",
+      "group": 11,
+      "hole": [
+        "2c",
+        "Jh"
+      ],
+      "rank": [
+        0,
+        13,
+        11,
+        10,
+        6,
+        5
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "6h",
+        "5c",
+        "Qd",
+        "9c",
+        "3c"
+      ],
+      "category": "straight",
+      "group": 1,
+      "hole": [
+        "2s",
+        "4h"
+      ],
+      "rank": [
+        4,
+        6
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Qd",
+        "7s",
+        "4d",
+        "Ah",
+        "Ks"
+      ],
+      "category": "straight",
+      "group": 9,
+      "hole": [
+        "Js",
+        "Ts"
+      ],
+      "rank": [
+        4,
+        14
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "Qs",
+        "8c",
+        "2s",
+        "4s",
+        "Jc"
+      ],
+      "category": "straight",
+      "group": 17,
+      "hole": [
+        "9h",
+        "Td"
+      ],
+      "rank": [
+        4,
+        12
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "2h",
+        "Qd",
+        "7c",
+        "Th",
+        "Jd"
+      ],
+      "category": "straight",
+      "group": 7,
+      "hole": [
+        "8h",
+        "9s"
+      ],
+      "rank": [
+        4,
+        12
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "6h",
+        "4s",
+        "Td",
+        "8c",
+        "5h"
+      ],
+      "category": "straight",
+      "group": 13,
+      "hole": [
+        "7s",
+        "Jd"
+      ],
+      "rank": [
+        4,
+        8
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "7d",
+        "Tc",
+        "3c",
+        "Kc",
+        "8d"
+      ],
+      "category": "high_card",
+      "group": 5,
+      "hole": [
+        "As",
+        "9h"
+      ],
+      "rank": [
+        0,
+        14,
+        13,
+        10,
+        9,
+        8
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "5s",
+        "9d",
+        "8h",
+        "Th",
+        "7s"
+      ],
+      "category": "high_card",
+      "group": 6,
+      "hole": [
+        "2h",
+        "3s"
+      ],
+      "rank": [
+        0,
+        10,
+        9,
+        8,
+        7,
+        5
+      ],
+      "source": "best_five"
+    },
+    {
+      "board": [
+        "2d",
+        "Ts",
+        "3d",
+        "4c",
+        "7d"
+      ],
+      "category": "pair",
+      "group": 0,
+      "hole": [
+        "Qc",
+        "7h"
+      ],
+      "rank": [
+        1,
+        7,
+        12,
+        10,
+        4
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "2d",
+        "Ts",
+        "3d",
+        "4c",
+        "7d"
+      ],
+      "category": "trips",
+      "group": 0,
+      "hole": [
+        "7c",
+        "7h"
+      ],
+      "rank": [
+        3,
+        7,
+        10,
+        4
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "2c",
+        "Kd",
+        "Ad",
+        "Td",
+        "5h"
+      ],
+      "category": "high_card",
+      "group": 1,
+      "hole": [
+        "3h",
+        "Qh"
+      ],
+      "rank": [
+        0,
+        14,
+        13,
+        12,
+        10,
+        5
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "2c",
+        "Kd",
+        "Ad",
+        "Td",
+        "5h"
+      ],
+      "category": "straight",
+      "group": 1,
+      "hole": [
+        "Jd",
+        "Qh"
+      ],
+      "rank": [
+        4,
+        14
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "5d",
+        "Jc",
+        "7d",
+        "Ad",
+        "4c"
+      ],
+      "category": "pair",
+      "group": 2,
+      "hole": [
+        "7h",
+        "3s"
+      ],
+      "rank": [
+        1,
+        7,
+        14,
+        11,
+        5
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "5d",
+        "Jc",
+        "7d",
+        "Ad",
+        "4c"
+      ],
+      "category": "two_pair",
+      "group": 2,
+      "hole": [
+        "7h",
+        "Jh"
+      ],
+      "rank": [
+        2,
+        11,
+        7,
+        14
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "6c",
+        "As",
+        "5d",
+        "4d",
+        "Js"
+      ],
+      "category": "high_card",
+      "group": 3,
+      "hole": [
+        "Qc",
+        "8s"
+      ],
+      "rank": [
+        0,
+        14,
+        12,
+        11,
+        8,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "6c",
+        "As",
+        "5d",
+        "4d",
+        "Js"
+      ],
+      "category": "straight",
+      "group": 3,
+      "hole": [
+        "7s",
+        "8s"
+      ],
+      "rank": [
+        4,
+        8
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3c",
+        "Qc",
+        "Ts",
+        "4c",
+        "6s"
+      ],
+      "category": "pair",
+      "group": 4,
+      "hole": [
+        "4h",
+        "5d"
+      ],
+      "rank": [
+        1,
+        4,
+        12,
+        10,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3c",
+        "Qc",
+        "Ts",
+        "4c",
+        "6s"
+      ],
+      "category": "two_pair",
+      "group": 4,
+      "hole": [
+        "4h",
+        "Qs"
+      ],
+      "rank": [
+        2,
+        12,
+        4,
+        10
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "4c",
+        "5s",
+        "Jc",
+        "7h",
+        "6d"
+      ],
+      "category": "high_card",
+      "group": 5,
+      "hole": [
+        "Qs",
+        "Ad"
+      ],
+      "rank": [
+        0,
+        14,
+        12,
+        11,
+        7,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "4c",
+        "5s",
+        "Jc",
+        "7h",
+        "6d"
+      ],
+      "category": "straight",
+      "group": 5,
+      "hole": [
+        "Qs",
+        "8s"
+      ],
+      "rank": [
+        4,
+        8
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3c",
+        "7c",
+        "Kh",
+        "Qs",
+        "2s"
+      ],
+      "category": "pair",
+      "group": 6,
+      "hole": [
+        "6h",
+        "7h"
+      ],
+      "rank": [
+        1,
+        7,
+        13,
+        12,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3c",
+        "7c",
+        "Kh",
+        "Qs",
+        "2s"
+      ],
+      "category": "two_pair",
+      "group": 6,
+      "hole": [
+        "Qd",
+        "7h"
+      ],
+      "rank": [
+        2,
+        12,
+        7,
+        13
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "8h",
+        "6d",
+        "Kh",
+        "Js",
+        "9d"
+      ],
+      "category": "high_card",
+      "group": 7,
+      "hole": [
+        "2s",
+        "7d"
+      ],
+      "rank": [
+        0,
+        13,
+        11,
+        9,
+        8,
+        7
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "8h",
+        "6d",
+        "Kh",
+        "Js",
+        "9d"
+      ],
+      "category": "straight",
+      "group": 7,
+      "hole": [
+        "Ts",
+        "7d"
+      ],
+      "rank": [
+        4,
+        11
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "9c",
+        "3c",
+        "5h",
+        "Th",
+        "Kc"
+      ],
+      "category": "pair",
+      "group": 8,
+      "hole": [
+        "Tc",
+        "6d"
+      ],
+      "rank": [
+        1,
+        10,
+        13,
+        9,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "9c",
+        "3c",
+        "5h",
+        "Th",
+        "Kc"
+      ],
+      "category": "two_pair",
+      "group": 8,
+      "hole": [
+        "Tc",
+        "Ks"
+      ],
+      "rank": [
+        2,
+        13,
+        10,
+        9
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "4d",
+        "2h",
+        "5d",
+        "6c",
+        "Kh"
+      ],
+      "category": "high_card",
+      "group": 9,
+      "hole": [
+        "Qc",
+        "8h"
+      ],
+      "rank": [
+        0,
+        13,
+        12,
+        8,
+        6,
+        5
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "4d",
+        "2h",
+        "5d",
+        "6c",
+        "Kh"
+      ],
+      "category": "straight",
+      "group": 9,
+      "hole": [
+        "7s",
+        "8h"
+      ],
+      "rank": [
+        4,
+        8
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "4s",
+        "2c",
+        "9c",
+        "Kc",
+        "Jh"
+      ],
+      "category": "pair",
+      "group": 10,
+      "hole": [
+        "3h",
+        "Js"
+      ],
+      "rank": [
+        1,
+        11,
+        13,
+        9,
+        4
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "4s",
+        "2c",
+        "9c",
+        "Kc",
+        "Jh"
+      ],
+      "category": "two_pair",
+      "group": 10,
+      "hole": [
+        "Kh",
+        "Js"
+      ],
+      "rank": [
+        2,
+        13,
+        11,
+        9
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "6s",
+        "9c",
+        "5d",
+        "Jd",
+        "8s"
+      ],
+      "category": "high_card",
+      "group": 11,
+      "hole": [
+        "Ks",
+        "As"
+      ],
+      "rank": [
+        0,
+        14,
+        13,
+        11,
+        9,
+        8
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "6s",
+        "9c",
+        "5d",
+        "Jd",
+        "8s"
+      ],
+      "category": "straight",
+      "group": 11,
+      "hole": [
+        "7d",
+        "As"
+      ],
+      "rank": [
+        4,
+        9
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "Qs",
+        "4c",
+        "5h",
+        "2d",
+        "3c"
+      ],
+      "category": "pair",
+      "group": 12,
+      "hole": [
+        "9s",
+        "2s"
+      ],
+      "rank": [
+        1,
+        2,
+        12,
+        9,
+        5
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "Qs",
+        "4c",
+        "5h",
+        "2d",
+        "3c"
+      ],
+      "category": "two_pair",
+      "group": 12,
+      "hole": [
+        "5d",
+        "2s"
+      ],
+      "rank": [
+        2,
+        5,
+        2,
+        12
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "5c",
+        "2s",
+        "6s",
+        "8d",
+        "9c"
+      ],
+      "category": "high_card",
+      "group": 13,
+      "hole": [
+        "As",
+        "Qh"
+      ],
+      "rank": [
+        0,
+        14,
+        12,
+        9,
+        8,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "5c",
+        "2s",
+        "6s",
+        "8d",
+        "9c"
+      ],
+      "category": "straight",
+      "group": 13,
+      "hole": [
+        "7d",
+        "Qh"
+      ],
+      "rank": [
+        4,
+        9
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3c",
+        "2d",
+        "9h",
+        "7d",
+        "5c"
+      ],
+      "category": "pair",
+      "group": 14,
+      "hole": [
+        "5h",
+        "6s"
+      ],
+      "rank": [
+        1,
+        5,
+        9,
+        7,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3c",
+        "2d",
+        "9h",
+        "7d",
+        "5c"
+      ],
+      "category": "two_pair",
+      "group": 14,
+      "hole": [
+        "5h",
+        "2h"
+      ],
+      "rank": [
+        2,
+        5,
+        2,
+        9
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "2d",
+        "6h",
+        "7d",
+        "8h",
+        "Ah"
+      ],
+      "category": "high_card",
+      "group": 15,
+      "hole": [
+        "Kh",
+        "3c"
+      ],
+      "rank": [
+        0,
+        14,
+        13,
+        8,
+        7,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "2d",
+        "6h",
+        "7d",
+        "8h",
+        "Ah"
+      ],
+      "category": "flush",
+      "group": 15,
+      "hole": [
+        "Kh",
+        "5h"
+      ],
+      "rank": [
+        5,
+        14,
+        13,
+        8,
+        6,
+        5
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "4s",
+        "7d",
+        "2s",
+        "Jc",
+        "8h"
+      ],
+      "category": "pair",
+      "group": 16,
+      "hole": [
+        "4d",
+        "3c"
+      ],
+      "rank": [
+        1,
+        4,
+        11,
+        8,
+        7
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "4s",
+        "7d",
+        "2s",
+        "Jc",
+        "8h"
+      ],
+      "category": "two_pair",
+      "group": 16,
+      "hole": [
+        "4d",
+        "2c"
+      ],
+      "rank": [
+        2,
+        4,
+        2,
+        11
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3h",
+        "2h",
+        "Ks",
+        "Jd",
+        "Qh"
+      ],
+      "category": "high_card",
+      "group": 17,
+      "hole": [
+        "4c",
+        "Th"
+      ],
+      "rank": [
+        0,
+        13,
+        12,
+        11,
+        10,
+        4
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3h",
+        "2h",
+        "Ks",
+        "Jd",
+        "Qh"
+      ],
+      "category": "straight",
+      "group": 17,
+      "hole": [
+        "Ad",
+        "Th"
+      ],
+      "rank": [
+        4,
+        14
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3c",
+        "Tc",
+        "Qc",
+        "6h",
+        "4d"
+      ],
+      "category": "pair",
+      "group": 18,
+      "hole": [
+        "6c",
+        "9d"
+      ],
+      "rank": [
+        1,
+        6,
+        12,
+        10,
+        9
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3c",
+        "Tc",
+        "Qc",
+        "6h",
+        "4d"
+      ],
+      "category": "trips",
+      "group": 18,
+      "hole": [
+        "6c",
+        "6d"
+      ],
+      "rank": [
+        3,
+        6,
+        12,
+        10
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "8c",
+        "7c",
+        "5d",
+        "4d",
+        "Ts"
+      ],
+      "category": "high_card",
+      "group": 19,
+      "hole": [
+        "3c",
+        "Qc"
+      ],
+      "rank": [
+        0,
+        12,
+        10,
+        8,
+        7,
+        5
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "8c",
+        "7c",
+        "5d",
+        "4d",
+        "Ts"
+      ],
+      "category": "straight",
+      "group": 19,
+      "hole": [
+        "3c",
+        "6s"
+      ],
+      "rank": [
+        4,
+        8
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "Ad",
+        "8s",
+        "Qd",
+        "Ks",
+        "Jd"
+      ],
+      "category": "pair",
+      "group": 20,
+      "hole": [
+        "Kc",
+        "5c"
+      ],
+      "rank": [
+        1,
+        13,
+        14,
+        12,
+        11
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "Ad",
+        "8s",
+        "Qd",
+        "Ks",
+        "Jd"
+      ],
+      "category": "two_pair",
+      "group": 20,
+      "hole": [
+        "Kc",
+        "Ac"
+      ],
+      "rank": [
+        2,
+        14,
+        13,
+        12
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "7h",
+        "Tc",
+        "6d",
+        "Ad",
+        "2d"
+      ],
+      "category": "high_card",
+      "group": 21,
+      "hole": [
+        "Ks",
+        "8h"
+      ],
+      "rank": [
+        0,
+        14,
+        13,
+        10,
+        8,
+        7
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "7h",
+        "Tc",
+        "6d",
+        "Ad",
+        "2d"
+      ],
+      "category": "straight",
+      "group": 21,
+      "hole": [
+        "9h",
+        "8h"
+      ],
+      "rank": [
+        4,
+        10
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "6s",
+        "Qc",
+        "3d",
+        "2d",
+        "9s"
+      ],
+      "category": "pair",
+      "group": 22,
+      "hole": [
+        "9c",
+        "Ah"
+      ],
+      "rank": [
+        1,
+        9,
+        14,
+        12,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "6s",
+        "Qc",
+        "3d",
+        "2d",
+        "9s"
+      ],
+      "category": "two_pair",
+      "group": 22,
+      "hole": [
+        "9c",
+        "Qh"
+      ],
+      "rank": [
+        2,
+        12,
+        9,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3s",
+        "2c",
+        "Ac",
+        "9c",
+        "4d"
+      ],
+      "category": "high_card",
+      "group": 23,
+      "hole": [
+        "6s",
+        "8h"
+      ],
+      "rank": [
+        0,
+        14,
+        9,
+        8,
+        6,
+        4
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "3s",
+        "2c",
+        "Ac",
+        "9c",
+        "4d"
+      ],
+      "category": "straight",
+      "group": 23,
+      "hole": [
+        "5s",
+        "8h"
+      ],
+      "rank": [
+        4,
+        5
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "Kd",
+        "6s",
+        "Ts",
+        "Ad",
+        "Js"
+      ],
+      "category": "pair",
+      "group": 24,
+      "hole": [
+        "Jc",
+        "8c"
+      ],
+      "rank": [
+        1,
+        11,
+        14,
+        13,
+        10
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "Kd",
+        "6s",
+        "Ts",
+        "Ad",
+        "Js"
+      ],
+      "category": "two_pair",
+      "group": 24,
+      "hole": [
+        "Jc",
+        "Ah"
+      ],
+      "rank": [
+        2,
+        14,
+        11,
+        13
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "4h",
+        "8s",
+        "5d",
+        "6h",
+        "3c"
+      ],
+      "category": "high_card",
+      "group": 25,
+      "hole": [
+        "Qc",
+        "Th"
+      ],
+      "rank": [
+        0,
+        12,
+        10,
+        8,
+        6,
+        5
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "4h",
+        "8s",
+        "5d",
+        "6h",
+        "3c"
+      ],
+      "category": "straight",
+      "group": 25,
+      "hole": [
+        "Qc",
+        "7s"
+      ],
+      "rank": [
+        4,
+        8
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "8s",
+        "9c",
+        "5h",
+        "Qs",
+        "Ah"
+      ],
+      "category": "pair",
+      "group": 26,
+      "hole": [
+        "Qh",
+        "3c"
+      ],
+      "rank": [
+        1,
+        12,
+        14,
+        9,
+        8
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "8s",
+        "9c",
+        "5h",
+        "Qs",
+        "Ah"
+      ],
+      "category": "two_pair",
+      "group": 26,
+      "hole": [
+        "Qh",
+        "As"
+      ],
+      "rank": [
+        2,
+        14,
+        12,
+        9
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "Js",
+        "4s",
+        "7h",
+        "8s",
+        "5c"
+      ],
+      "category": "high_card",
+      "group": 27,
+      "hole": [
+        "2c",
+        "3s"
+      ],
+      "rank": [
+        0,
+        11,
+        8,
+        7,
+        5,
+        4
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "Js",
+        "4s",
+        "7h",
+        "8s",
+        "5c"
+      ],
+      "category": "straight",
+      "group": 27,
+      "hole": [
+        "6h",
+        "3s"
+      ],
+      "rank": [
+        4,
+        8
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "5d",
+        "2c",
+        "9s",
+        "4d",
+        "As"
+      ],
+      "category": "pair",
+      "group": 28,
+      "hole": [
+        "2d",
+        "Th"
+      ],
+      "rank": [
+        1,
+        2,
+        14,
+        10,
+        9
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "5d",
+        "2c",
+        "9s",
+        "4d",
+        "As"
+      ],
+      "category": "straight",
+      "group": 28,
+      "hole": [
+        "2d",
+        "3h"
+      ],
+      "rank": [
+        4,
+        5
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "Qh",
+        "Th",
+        "Ad",
+        "Jc",
+        "8s"
+      ],
+      "category": "high_card",
+      "group": 29,
+      "hole": [
+        "4d",
+        "7s"
+      ],
+      "rank": [
+        0,
+        14,
+        12,
+        11,
+        10,
+        8
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "Qh",
+        "Th",
+        "Ad",
+        "Jc",
+        "8s"
+      ],
+      "category": "straight",
+      "group": 29,
+      "hole": [
+        "4d",
+        "9c"
+      ],
+      "rank": [
+        4,
+        12
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "5d",
+        "9h",
+        "Qs",
+        "6h",
+        "Kh"
+      ],
+      "category": "pair",
+      "group": 30,
+      "hole": [
+        "Qh",
+        "Jc"
+      ],
+      "rank": [
+        1,
+        12,
+        13,
+        11,
+        9
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "5d",
+        "9h",
+        "Qs",
+        "6h",
+        "Kh"
+      ],
+      "category": "flush",
+      "group": 30,
+      "hole": [
+        "Qh",
+        "8h"
+      ],
+      "rank": [
+        5,
+        13,
+        12,
+        9,
+        8,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "As",
+        "5h",
+        "Qc",
+        "3d",
+        "6c"
+      ],
+      "category": "high_card",
+      "group": 31,
+      "hole": [
+        "7s",
+        "Js"
+      ],
+      "rank": [
+        0,
+        14,
+        12,
+        11,
+        7,
+        6
+      ],
+      "source": "session004_dev"
+    },
+    {
+      "board": [
+        "As",
+        "5h",
+        "Qc",
+        "3d",
+        "6c"
+      ],
+      "category": "straight",
+      "group": 31,
+      "hole": [
+        "7s",
+        "4s"
+      ],
+      "rank": [
+        4,
+        7
+      ],
+      "source": "session004_dev"
+    }
+  ]
+}

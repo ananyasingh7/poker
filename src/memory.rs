@@ -62,48 +62,130 @@ impl SeatStats {
         self.folded_to_river_bets += other.folded_to_river_bets;
     }
 }
-/// Per-seat counts for only the last `size` hands, so a player who changes style is seen
-/// quickly instead of being averaged into the whole session.
-#[derive(Clone, Debug)]
-pub struct HudWindow {
-    size: usize,
-    /// One bounded queue per seat; each entry is one hand's counts for that seat.
-    hands: Vec<VecDeque<SeatStats>>,
+/// Postflop and river counts that `SeatStats` does not split out. They live here, not in
+/// `SeatStats`, so the legacy stats JSON keeps its shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct HudCounts {
+    /// Postflop bets: `RaiseTo` made with no bet to face (an opening bet).
+    pub postflop_bets: u64,
+    /// Postflop raises: `RaiseTo` made while facing a bet.
+    pub postflop_raises: u64,
+    /// River decisions with no bet to face. Denominator of `river_bet_rate`.
+    pub river_bet_opportunities: u64,
+    /// River bets: `RaiseTo` made with no bet to face on the river.
+    pub river_bets: u64,
+    /// River decisions facing a bet. Denominator of `fold_to_river_bet_rate`.
+    pub river_faced_bets: u64,
+    /// River folds made while facing a bet.
+    pub river_folds_to_bets: u64,
 }
-impl HudWindow {
-    /// A window of `size` hands; zero is clamped to one so the window always holds a hand.
+impl HudCounts {
+    pub fn absorb(&mut self, other: &HudCounts) {
+        self.postflop_bets += other.postflop_bets;
+        self.postflop_raises += other.postflop_raises;
+        self.river_bet_opportunities += other.river_bet_opportunities;
+        self.river_bets += other.river_bets;
+        self.river_faced_bets += other.river_faced_bets;
+        self.river_folds_to_bets += other.river_folds_to_bets;
+    }
+    /// River bets over river decisions with no bet to face; `None` when the seat never had one.
+    pub fn river_bet_rate(&self) -> Option<f64> {
+        ratio(self.river_bets, self.river_bet_opportunities)
+    }
+    /// River folds over river decisions facing a bet; `None` when the seat never faced one.
+    pub fn fold_to_river_bet_rate(&self) -> Option<f64> {
+        ratio(self.river_folds_to_bets, self.river_faced_bets)
+    }
+}
+fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
+    (denominator > 0).then(|| numerator as f64 / denominator as f64)
+}
+/// One completed hand's counts for one seat.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HandRecord {
+    pub stats: SeatStats,
+    pub hud: HudCounts,
+}
+impl HandRecord {
+    pub fn absorb(&mut self, other: &HandRecord) {
+        self.stats.absorb(&other.stats);
+        self.hud.absorb(&other.hud);
+    }
+}
+/// Session totals and a sliding window of the last `size` hands for every seat. It is kept
+/// beside `Memory` (not inside it) so `Memory`'s public shape is unchanged.
+#[derive(Clone, Debug)]
+pub struct HudTracker {
+    size: usize,
+    session: Vec<HandRecord>,
+    /// One bounded queue per seat; each entry is one hand.
+    recent: Vec<VecDeque<HandRecord>>,
+}
+impl HudTracker {
+    /// A tracker whose window covers `size` hands; zero is clamped to one.
     pub fn new(size: usize) -> Self {
         Self {
             size: size.max(1),
-            hands: Vec::new(),
+            session: Vec::new(),
+            recent: Vec::new(),
         }
     }
     pub fn size(&self) -> usize {
         self.size
     }
-    /// Records one completed hand (one entry per seat), evicting the oldest hand past `size`.
-    pub fn record_hand(&mut self, hand: &[SeatStats]) {
-        self.hands.resize_with(hand.len(), VecDeque::new);
-        for (seat_hands, delta) in self.hands.iter_mut().zip(hand) {
-            seat_hands.push_back(delta.clone());
-            if seat_hands.len() > self.size {
-                seat_hands.pop_front();
+    /// Records one completed hand, evicting each seat's oldest hand past the window size.
+    pub fn observe(&mut self, v: &PlayerView) {
+        let hand = hand_records(v);
+        self.session.resize_with(hand.len(), HandRecord::default);
+        self.recent.resize_with(hand.len(), VecDeque::new);
+        for (seat, delta) in hand.iter().enumerate() {
+            self.session[seat].absorb(delta);
+            let queue = &mut self.recent[seat];
+            queue.push_back(delta.clone());
+            if queue.len() > self.size {
+                queue.pop_front();
             }
         }
     }
-    /// The seat's counts over the hands currently in the window.
-    pub fn summary(&self, seat: usize) -> SeatStats {
-        let mut total = SeatStats::default();
-        for hand in self.hands.get(seat).into_iter().flatten() {
+    /// Cumulative counts for the whole session.
+    pub fn session_summary(&self, seat: usize) -> HandRecord {
+        self.session.get(seat).cloned().unwrap_or_default()
+    }
+    /// Counts over the hands currently in the window.
+    pub fn recent_summary(&self, seat: usize) -> HandRecord {
+        let mut total = HandRecord::default();
+        for hand in self.recent.get(seat).into_iter().flatten() {
             total.absorb(hand);
         }
         total
     }
+    /// Per-seat view in seat order: `{"session_total": ..., "recent_<size>": ...}`.
+    pub fn tracker_json(&self) -> serde_json::Value {
+        let label = format!("recent_{}", self.size);
+        serde_json::Value::Array(
+            (0..self.session.len())
+                .map(|seat| {
+                    serde_json::json!({
+                        "session_total": summary_json(&self.session_summary(seat)),
+                        (label.as_str()): summary_json(&self.recent_summary(seat)),
+                    })
+                })
+                .collect(),
+        )
+    }
 }
-impl Default for HudWindow {
+impl Default for HudTracker {
     fn default() -> Self {
         Self::new(DEFAULT_HUD_WINDOW)
     }
+}
+fn summary_json(record: &HandRecord) -> serde_json::Value {
+    serde_json::json!({
+        "stats": record.stats,
+        "hud": record.hud,
+        "river_bet_rate": record.hud.river_bet_rate(),
+        "fold_to_river_bet_rate": record.hud.fold_to_river_bet_rate(),
+    })
 }
 #[derive(Default)]
 pub struct Memory {
@@ -112,43 +194,8 @@ pub struct Memory {
     pub stats: Vec<SeatStats>,
     /// Per-opponent profiles for the structured notebook; `notebook` is rendered from them.
     pub profiles: std::collections::BTreeMap<usize, String>,
-    recent: HudWindow,
 }
 impl Memory {
-    /// Memory whose recent-window HUD covers the last `size` hands instead of the default.
-    pub fn with_hud_window(size: usize) -> Self {
-        Self {
-            recent: HudWindow::new(size),
-            ..Self::default()
-        }
-    }
-    pub fn recent(&self) -> &HudWindow {
-        &self.recent
-    }
-    /// Cumulative counts for the whole session (the existing `stats` entry for the seat).
-    pub fn session_summary(&self, seat: usize) -> SeatStats {
-        self.stats.get(seat).cloned().unwrap_or_default()
-    }
-    /// Counts for the seat over the recent window only.
-    pub fn recent_summary(&self, seat: usize) -> SeatStats {
-        self.recent.summary(seat)
-    }
-    /// Per-seat tracker view, labelled so a player can tell the two spans apart:
-    /// `{"session_total": ..., "recent_<size>": ...}` for each seat in seat order.
-    pub fn tracker_json(&self) -> serde_json::Value {
-        let label = format!("recent_{}", self.recent.size());
-        serde_json::Value::Array(
-            (0..self.stats.len())
-                .map(|seat| {
-                    serde_json::json!({
-                        "session_total": self.session_summary(seat),
-                        (label.as_str()): self.recent_summary(seat),
-                    })
-                })
-                .collect(),
-        )
-    }
-
     /// Applies per-seat profile edits. A profile longer than `per_seat` characters, or for a
     /// seat that is not a listed opponent, is ignored and that seat keeps its old profile; an
     /// empty profile deletes the seat's entry. Returns how many edits were ignored.
@@ -181,12 +228,11 @@ impl Memory {
         ignored
     }
     pub fn observe(&mut self, v: &PlayerView) {
-        let hand = hand_stats(v);
+        let hand = hand_records(v);
         self.stats.resize_with(hand.len(), SeatStats::default);
         for (total, delta) in self.stats.iter_mut().zip(&hand) {
-            total.absorb(delta);
+            total.absorb(&delta.stats);
         }
-        self.recent.record_hand(&hand);
     }
     pub fn update(&mut self, operation: &str, text: &str, cap: usize) -> Result<(), String> {
         match operation {
@@ -201,9 +247,9 @@ impl Memory {
         }
     }
 }
-/// One completed hand's counts, one entry per seat (`dealt` is 1 for every seat).
-fn hand_stats(v: &PlayerView) -> Vec<SeatStats> {
-    let mut hand = vec![SeatStats::default(); v.players.len()];
+/// One completed hand's counts per seat; `dealt` is 1 for every seat.
+fn hand_records(v: &PlayerView) -> Vec<HandRecord> {
+    let mut hand = vec![HandRecord::default(); v.players.len()];
     let mut opportunity = vec![false; v.players.len()];
     let mut vpip = opportunity.clone();
     let mut pfr = opportunity.clone();
@@ -220,16 +266,31 @@ fn hand_stats(v: &PlayerView) -> Vec<SeatStats> {
                 bettor = None;
             }
             Event::Act { seat, action } if !preflop => {
-                let s = &mut hand[*seat];
+                let record = &mut hand[*seat];
+                let (s, h) = (&mut record.stats, &mut record.hud);
                 let facing = bettor.is_some_and(|b| b != *seat);
                 let folded = *action == Action::Fold;
                 s.faced_postflop_bets += u64::from(facing);
                 s.folded_to_postflop_bets += u64::from(facing && folded);
                 s.faced_river_bets += u64::from(facing && river);
                 s.folded_to_river_bets += u64::from(facing && river && folded);
+                if river && facing {
+                    h.river_faced_bets += 1;
+                    h.river_folds_to_bets += u64::from(folded);
+                } else if river {
+                    h.river_bet_opportunities += 1;
+                }
                 match action {
                     Action::RaiseTo(_) => {
                         s.postflop_bets_raises += 1;
+                        if facing {
+                            h.postflop_raises += 1;
+                        } else {
+                            h.postflop_bets += 1;
+                        }
+                        if river && !facing {
+                            h.river_bets += 1;
+                        }
                         bettor = Some(*seat);
                     }
                     Action::Call => s.postflop_calls += 1,
@@ -249,12 +310,12 @@ fn hand_stats(v: &PlayerView) -> Vec<SeatStats> {
             _ => {}
         }
     }
-    for (i, s) in hand.iter_mut().enumerate() {
-        s.dealt = 1;
-        s.preflop_opportunities = u64::from(opportunity[i]);
-        s.vpip = u64::from(vpip[i]);
-        s.pfr = u64::from(pfr[i]);
-        s.showdowns = u64::from(revealed[i]);
+    for (i, record) in hand.iter_mut().enumerate() {
+        record.stats.dealt = 1;
+        record.stats.preflop_opportunities = u64::from(opportunity[i]);
+        record.stats.vpip = u64::from(vpip[i]);
+        record.stats.pfr = u64::from(pfr[i]);
+        record.stats.showdowns = u64::from(revealed[i]);
     }
     hand
 }

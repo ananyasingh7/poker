@@ -44,7 +44,7 @@ RANK_NAMES = {
     14: "Ace",
 }
 STREET_ORDER = {"Preflop": 0, "Flop": 1, "Turn": 2, "River": 3}
-STREET_LABEL = {0: "before the Flop", 1: "on the Flop", 2: "on the Turn", 3: "on the River"}
+STREET_LABEL = {0: "before Flop", 1: "on the Flop", 2: "on the Turn", 3: "on the River"}
 
 _MASK64 = (1 << 64) - 1
 
@@ -345,6 +345,7 @@ class Exporter:
     def _body(self, record: dict, seats: int, holes: dict[int, list[int]]) -> list[str]:
         lines: list[str] = []
         stacks = [int(s) for s in record["initial_stacks"]]
+        committed = [0] * seats  # total chips each seat has put in the pot
         street_committed = [0] * seats
         current = int(record["rules"]["big_blind"])  # the engine opens at the big blind
         street = 0
@@ -353,6 +354,17 @@ class Exporter:
         hole_shown = False
         settled: list[dict] | None = None
         blind_count = 0
+        events = record.get("events", [])
+        # The engine settles refunds after the runout, but PokerStars expects the
+        # "Uncalled bet" line right after the final betting action of the street,
+        # before any later board cards. Refunds only ever trail the last action.
+        refund_lines = self._refund_lines(
+            [e for e in events if e.get("event") == "refund"], record
+        )
+        last_act = max(
+            (i for i, e in enumerate(events) if e.get("event") == "act"), default=None
+        )
+        refunds_emitted = False
 
         def emit_holes() -> None:
             nonlocal hole_shown
@@ -363,16 +375,18 @@ class Exporter:
             if self.hero_seat in holes and all(c is not None for c in holes[self.hero_seat]):
                 lines.append(f"Dealt to {self.hero} [{cards_str(holes[self.hero_seat])}]")
 
-        events = record.get("events", [])
         for position, event in enumerate(events):
             kind = event.get("event")
-            if settled is None and kind in ("reveal", "refund", "award"):
-                settled = events[position:]
+            if kind == "refund":
+                continue  # already rendered inline after the final betting action
+            if settled is None and kind in ("reveal", "award"):
+                settled = [e for e in events[position:] if e.get("event") != "refund"]
                 break
             if kind == "blind":
                 seat, amount = int(event["seat"]), int(event["amount"])
                 stacks[seat] -= amount
                 street_committed[seat] += amount
+                committed[seat] += amount
                 suffix = " and is all-in" if stacks[seat] == 0 else ""
                 role = "small blind" if blind_count == 0 else "big blind"
                 blind_count += 1
@@ -394,6 +408,7 @@ class Exporter:
                     paid = max(0, min(owed, stacks[seat]))
                     stacks[seat] -= paid
                     street_committed[seat] += paid
+                    committed[seat] += paid
                     suffix = " and is all-in" if stacks[seat] == 0 and paid > 0 else ""
                     lines.append(
                         f"{self._name(seat)}: calls {self._money(paid, record)}{suffix}"
@@ -403,6 +418,7 @@ class Exporter:
                     paid = to - street_committed[seat]
                     stacks[seat] -= paid
                     street_committed[seat] += paid
+                    committed[seat] += paid
                     suffix = " and is all-in" if stacks[seat] == 0 else ""
                     if current == 0:
                         lines.append(f"{self._name(seat)}: bets {self._money(paid, record)}{suffix}")
@@ -414,6 +430,9 @@ class Exporter:
                     current = to
                 else:
                     raise ExportError(f"unknown action {atype!r}")
+                if position == last_act and refund_lines:
+                    lines.extend(refund_lines)
+                    refunds_emitted = True
             elif kind == "board":
                 emit_holes()
                 label = event.get("street")
@@ -434,9 +453,94 @@ class Exporter:
             else:
                 raise ExportError(f"unknown event {kind!r}")
         emit_holes()
+        if refund_lines and not refunds_emitted:
+            lines.extend(refund_lines)
         if settled is None:
             settled = []
-        return lines + self._settlement(record, settled, holes, board, folder_street, street)
+        return lines + self._settlement(
+            record, settled, holes, board, folder_street, street, committed
+        )
+
+    def _refund_lines(self, refunds: list[dict], record: dict) -> list[str]:
+        """One merged 'Uncalled bet' line per seat, in first-appearance order."""
+        totals: dict[int, int] = {}
+        for refund in refunds:
+            seat, amount = int(refund["seat"]), int(refund["amount"])
+            totals[seat] = totals.get(seat, 0) + amount
+        return [
+            f"Uncalled bet ({self._money(amount, record)}) returned to {self._name(seat)}"
+            for seat, amount in totals.items()
+        ]
+
+    @staticmethod
+    def _merge_awards(awards: list[dict]) -> list[dict]:
+        """Merge consecutive award tiers with the same eligible set.
+
+        The engine cuts a tier at every distinct committed total, including
+        folded seats' blinds, so one logical pot can arrive as several awards
+        whose eligible (live) players are identical. True side pots differ in
+        who is eligible. Returns pots as {"amount", "winners", "shares"} in
+        ascending level order (main pot first).
+        """
+        pots: list[dict] = []
+        for award in awards:
+            eligible = tuple(award.get("eligible", []))
+            if pots and pots[-1]["eligible"] == eligible:
+                pot = pots[-1]
+                pot["amount"] += int(award.get("amount", 0))
+                for seat, share in zip(award.get("winners", []), award.get("shares", [])):
+                    pot["shares"][int(seat)] = pot["shares"].get(int(seat), 0) + int(share)
+                if int(award.get("winners", [])[0]) not in pot["winners"]:
+                    pot["winners"].extend(int(w) for w in award.get("winners", []))
+            else:
+                pots.append(
+                    {
+                        "eligible": eligible,
+                        "amount": int(award.get("amount", 0)),
+                        "winners": [int(w) for w in award.get("winners", [])],
+                        "shares": {
+                            int(seat): int(share)
+                            for seat, share in zip(
+                                award.get("winners", []), award.get("shares", [])
+                            )
+                        },
+                    }
+                )
+        return pots
+
+    @staticmethod
+    def _pot_label(index: int, count: int) -> str:
+        if count == 1:
+            return "pot"
+        if index == 0:
+            return "main pot"
+        if count == 2:
+            return "side pot"
+        return f"side pot-{index}"
+
+    @staticmethod
+    def _summary_pot_label(index: int, count: int) -> str:
+        if index == 0:
+            return "Main pot"
+        if count == 2:
+            return "Side pot"
+        return f"Side pot-{index}"
+
+    @staticmethod
+    def _position_tags(seat: int, button: int, seats: int) -> str:
+        """PokerStars summary tags, e.g. '(button) (small blind)' heads-up."""
+        small = button if seats == 2 else (button + 1) % seats
+        big = (small + 1) % seats
+        roles = []
+        if seat == button:
+            roles.append("button")
+        if seat == small:
+            roles.append("small blind")
+        if seat == big:
+            roles.append("big blind")
+        if not roles:
+            return ""
+        return " ".join(f"({role})" for role in roles) + " "
 
     def _settlement(
         self,
@@ -446,88 +550,84 @@ class Exporter:
         board: list[int],
         folder_street: dict[int, int],
         street: int,
+        committed: list[int],
     ) -> list[str]:
         lines: list[str] = []
         reveals: list[dict] = []
-        refunds: list[dict] = []
         awards: list[dict] = []
         for event in settled:
             kind = event.get("event")
             if kind == "reveal":
                 reveals.append(event)
-            elif kind == "refund":
-                refunds.append(event)
             elif kind == "award":
                 awards.append(event)
             else:
                 raise ExportError(f"unknown settlement event {kind!r}")
-        for refund in refunds:
-            lines.append(
-                f"Uncalled bet ({self._money(int(refund['amount']), record)}) "
-                f"returned to {self._name(int(refund['seat']))}"
-            )
+        pots = self._merge_awards(awards)
         won: dict[int, int] = {}
-        for award in awards:
-            for seat, share in zip(award.get("winners", []), award.get("shares", [])):
-                won[int(seat)] = won.get(int(seat), 0) + int(share)
+        for pot in pots:
+            for seat, share in pot["shares"].items():
+                won[seat] = won.get(seat, 0) + share
         if reveals:
             lines.append("*** SHOW DOWN ***")
             for reveal in reveals:
                 seat = int(reveal["seat"])
                 cards = [int(c) for c in reveal.get("cards", [])]
-                if seat == self.hero_seat or not self.redact:
+                # Redaction keeps showdown winners' cards (they are public in
+                # PokerStars) and hides only losing non-hero hands.
+                if seat == self.hero_seat or not self.redact or seat in won:
                     known = cards or holes.get(seat, [])
                     score = rank_seven([*known, *board]) if board else rank_seven(known)
                     lines.append(
                         f"{self._name(seat)}: shows [{cards_str(known)}] ({describe_score(score)})"
                     )
                 else:
-                    lines.append(f"{self._name(seat)}: has mucked")
-        if awards:
-            total = sum(int(a.get("amount", 0)) for a in awards)
-            if not reveals and len(won) <= 1:
-                for seat, share in sorted(won.items()):
-                    lines.append(
-                        f"{self._name(int(seat))} collected {self._money(share, record)} from pot"
-                    )
-            else:
-                for award in reversed(awards):
-                    for seat, share in zip(award["winners"], award["shares"]):
-                        label = self._pot_label(award, awards)
-                        lines.append(
-                            f"{self._name(int(seat))} collected "
-                            f"{self._money(int(share), record)} from {label}"
-                        )
-        lines += self._summary(record, reveals, won, board, folder_street, street, holes)
+                    lines.append(f"{self._name(seat)}: mucks hand")
+        for index in reversed(range(len(pots))):
+            label = self._pot_label(index, len(pots))
+            for seat in pots[index]["winners"]:
+                share = pots[index]["shares"].get(seat, 0)
+                lines.append(
+                    f"{self._name(seat)} collected {self._money(share, record)} from {label}"
+                )
+        lines += self._summary(
+            record, pots, won, reveals, board, folder_street, committed, holes
+        )
         return lines
-
-    @staticmethod
-    def _pot_label(award: dict, awards: list[dict]) -> str:
-        if len(awards) == 1:
-            return "pot"
-        return "main pot" if award is awards[0] else "side pot"
 
     def _summary(
         self,
         record: dict,
-        reveals: list[dict],
+        pots: list[dict],
         won: dict[int, int],
+        reveals: list[dict],
         board: list[int],
         folder_street: dict[int, int],
-        street: int,
+        committed: list[int],
         holes: dict[int, list[int]],
     ) -> list[str]:
-        lines = ["*** SUMMARY ***", f"Total pot {self._money(self._pot_total(record), record)} | Rake $0.00"]
+        total = sum(pot["amount"] for pot in pots)
+        pot_line = f"Total pot {self._money(total, record)}"
+        if len(pots) > 1:
+            breakdown = " ".join(
+                f"{self._summary_pot_label(index, len(pots))} "
+                f"{self._money(pot['amount'], record)}."
+                for index, pot in enumerate(pots)
+            )
+            pot_line = f"{pot_line} {breakdown}"
+        lines = ["*** SUMMARY ***", f"{pot_line} | Rake $0.00"]
         if board:
             lines.append(f"Board [{cards_str(board)}]")
         revealed = {int(r["seat"]): [int(c) for c in r.get("cards", [])] for r in reveals}
         seats = len(record["initial_stacks"])
+        button = int(record["button"])
         for seat in range(seats):
-            name = self._name(seat)
+            tags = self._position_tags(seat, button, seats)
+            name = f"{self._name(seat)} {tags}".rstrip()
             share = won.get(seat, 0)
             if seat in revealed:
                 cards = revealed[seat] or holes.get(seat, [])
-                visible = seat == self.hero_seat or not self.redact
+                visible = seat == self.hero_seat or not self.redact or share
                 if visible:
                     known = cards or holes.get(seat, [])
                     score = rank_seven([*known, *board]) if board else rank_seven(known)
@@ -538,18 +638,15 @@ class Exporter:
                         else f"lost with {describe_score(score)}"
                     )
                 else:
-                    detail = (
-                        f"mucked and won ({self._money(share, record)})"
-                        if share
-                        else "mucked and lost"
-                    )
+                    detail = "mucked"
                 lines.append(f"Seat {seat + 1}: {name} {detail}")
             elif share:
                 lines.append(f"Seat {seat + 1}: {name} collected ({self._money(share, record)})")
             elif seat in folder_street:
-                lines.append(
-                    f"Seat {seat + 1}: {name} folded {STREET_LABEL[folder_street[seat]]}"
-                )
+                line = f"Seat {seat + 1}: {name} folded {STREET_LABEL[folder_street[seat]]}"
+                if committed[seat] == 0:
+                    line += " (didn't bet)"
+                lines.append(line)
             else:
                 lines.append(f"Seat {seat + 1}: {name} mucked")
         return lines

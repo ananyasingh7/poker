@@ -124,9 +124,9 @@ def multistreet_record() -> dict:
             {"event": "reveal", "seat": 0, "cards": [25, 38]},
             {"event": "reveal", "seat": 1, "cards": [19, 44]},
             {"event": "award", "amount": 6, "eligible": [0, 1], "winners": [0], "shares": [6]},
-            {"event": "award", "amount": 394, "eligible": [0, 1], "winners": [0], "shares": [394]},
+            {"event": "award", "amount": 396, "eligible": [0, 1], "winners": [0], "shares": [396]},
         ],
-        "final_stacks": [400, 0, 198],
+        "final_stacks": [402, 0, 198],
     }
 
 
@@ -149,10 +149,77 @@ def uncalled_record() -> dict:
             {"event": "act", "seat": 0, "action": {"type": "raise_to", "amount": 58}},
             {"event": "act", "seat": 1, "action": {"type": "fold"}},
             {"event": "award", "amount": 20, "eligible": [0, 1], "winners": [0], "shares": [20]},
-            {"event": "refund", "seat": 0, "amount": 1},
-            {"event": "refund", "seat": 0, "amount": 58},
+            {"event": "refund", "seat": 0, "amount": 59},
         ],
         "final_stacks": [210, 190],
+    }
+
+
+def side_pot_record() -> dict:
+    """Three seats; a real two-pot showdown (short all-in on the flop), an
+    uncalled excess refunded mid-runout, and a folded-blind-free pot split."""
+    return {
+        "version": 1,
+        "rules": {"small_blind": 1, "big_blind": 2},
+        "seed": 11,
+        "button": 0,
+        "initial_stacks": [250, 300, 100],
+        "decisions": [],
+        "events": [
+            {"event": "blind", "seat": 1, "amount": 1},
+            {"event": "blind", "seat": 2, "amount": 2},
+            {"event": "act", "seat": 0, "action": {"type": "raise_to", "amount": 100}},
+            {"event": "act", "seat": 1, "action": {"type": "call"}},
+            {"event": "act", "seat": 2, "action": {"type": "call"}},
+            {"event": "board", "street": "Flop", "cards": [19, 32, 50]},
+            {"event": "act", "seat": 1, "action": {"type": "check"}},
+            {"event": "act", "seat": 0, "action": {"type": "raise_to", "amount": 100}},
+            {"event": "act", "seat": 1, "action": {"type": "raise_to", "amount": 300}},
+            {"event": "act", "seat": 0, "action": {"type": "call"}},
+            {"event": "board", "street": "Turn", "cards": [19, 32, 50, 3]},
+            {"event": "board", "street": "River", "cards": [19, 32, 50, 3, 13]},
+            {"event": "reveal", "seat": 0, "cards": [38, 24]},
+            {"event": "reveal", "seat": 1, "cards": [36, 9]},
+            {"event": "reveal", "seat": 2, "cards": [6, 45]},
+            {"event": "award", "amount": 300, "eligible": [0, 1, 2], "winners": [2], "shares": [300]},
+            {"event": "award", "amount": 300, "eligible": [0, 1], "winners": [0], "shares": [300]},
+            {"event": "refund", "seat": 1, "amount": 50},
+        ],
+        "final_stacks": [300, 50, 300],
+    }
+
+
+def triple_pot_record() -> dict:
+    """Four seats; a preflop all-in cascade producing main pot, side pot-1 and
+    side pot-2 with no refunds."""
+    return {
+        "version": 1,
+        "rules": {"small_blind": 1, "big_blind": 2},
+        "seed": 13,
+        "button": 0,
+        "initial_stacks": [100, 200, 300, 300],
+        "decisions": [],
+        "events": [
+            {"event": "blind", "seat": 1, "amount": 1},
+            {"event": "blind", "seat": 2, "amount": 2},
+            {"event": "act", "seat": 0, "action": {"type": "raise_to", "amount": 100}},
+            {"event": "act", "seat": 1, "action": {"type": "call"}},
+            {"event": "act", "seat": 2, "action": {"type": "call"}},
+            {"event": "act", "seat": 3, "action": {"type": "raise_to", "amount": 300}},
+            {"event": "act", "seat": 1, "action": {"type": "call"}},
+            {"event": "act", "seat": 2, "action": {"type": "call"}},
+            {"event": "board", "street": "Flop", "cards": [33, 7, 15]},
+            {"event": "board", "street": "Turn", "cards": [33, 7, 15, 45]},
+            {"event": "board", "street": "River", "cards": [33, 7, 15, 45, 14]},
+            {"event": "reveal", "seat": 0, "cards": [28, 2]},
+            {"event": "reveal", "seat": 1, "cards": [36, 22]},
+            {"event": "reveal", "seat": 2, "cards": [38, 10]},
+            {"event": "reveal", "seat": 3, "cards": [38, 24]},
+            {"event": "award", "amount": 400, "eligible": [0, 1, 2, 3], "winners": [0], "shares": [400]},
+            {"event": "award", "amount": 300, "eligible": [1, 2, 3], "winners": [3], "shares": [300]},
+            {"event": "award", "amount": 200, "eligible": [2, 3], "winners": [3], "shares": [200]},
+        ],
+        "final_stacks": [400, 0, 0, 500],
     }
 
 
@@ -327,9 +394,10 @@ class FoldAroundTests(unittest.TestCase):
         self.assertIn("*** SUMMARY ***", text)
         self.assertIn("Total pot $2.00 | Rake $0.00", text)
         self.assertNotIn("Board [", text)
-        self.assertIn("Seat 1: Hero folded before the Flop", text)
-        self.assertIn("Seat 2: Player2 folded before the Flop", text)
-        self.assertIn("Seat 3: Player3 collected ($2.00)", text)
+        self.assertNotIn("Main pot", text)  # one logical pot despite the tiered awards
+        self.assertIn("Seat 1: Hero (button) folded before Flop (didn't bet)", text)
+        self.assertIn("Seat 2: Player2 (small blind) folded before Flop", text)
+        self.assertIn("Seat 3: Player3 (big blind) collected ($2.00)", text)
 
     def test_default_blinds_are_chip_values(self):
         text = export_text(fold_around_record())
@@ -349,7 +417,7 @@ class FoldAroundTests(unittest.TestCase):
         text = export_text(fold_around_record(), hero_seat=2, hero="Inkling")
         self.assertIn("Dealt to Inkling [", text)
         self.assertNotIn("Dealt to Player3 [", text)
-        self.assertIn("Seat 3: Inkling collected ($2.00)", text)
+        self.assertIn("Seat 3: Inkling (big blind) collected ($2.00)", text)
         self.assertIn("Inkling: posts big blind $2.00", text)
 
 
@@ -370,29 +438,65 @@ class MultiStreetTests(unittest.TestCase):
         self.assertIn("*** SHOW DOWN ***", text)
         self.assertIn("Hero: shows [Ad Ah] (a full house, Aces full of Sixes)", text)
         self.assertIn("Player2: shows [8d 7s] (a pair of Sixes)", text)
-        self.assertIn("Hero collected $394.00 from side pot", text)
-        self.assertIn("Hero collected $6.00 from main pot", text)
-        self.assertIn("Total pot $400.00 | Rake $0.00", text)
+        self.assertIn("Total pot $402.00 | Rake $0.00", text)
         self.assertIn("Board [6d 9h 6c Ks Ac]", text)
-        self.assertIn("Seat 1: Hero showed [Ad Ah] and won ($400.00) with a full house, Aces full of Sixes", text)
-        self.assertIn("Seat 2: Player2 showed [8d 7s] and lost with a pair of Sixes", text)
-        self.assertIn("Seat 3: Player3 folded before the Flop", text)
+        self.assertIn("Seat 1: Hero (button) showed [Ad Ah] and won ($402.00) with a full house, Aces full of Sixes", text)
+        self.assertIn("Seat 2: Player2 (small blind) showed [8d 7s] and lost with a pair of Sixes", text)
+        self.assertIn("Seat 3: Player3 (big blind) folded before Flop", text)
 
-    def test_showdown_won_amounts_equal_award_shares(self):
+    def test_folded_blind_tiers_merge_into_one_pot(self):
+        """A folded big blind splits the award stream into two tiers with the
+        same eligible players; that is ONE pot, never a side pot."""
         text = export_text(multistreet_record())
-        self.assertIn("won ($400.00)", text)
+        self.assertIn("Hero collected $402.00 from pot", text)
+        self.assertNotIn("from main pot", text)
+        self.assertNotIn("from side pot", text)
+        self.assertNotIn("Main pot", text)
+        self.assertNotIn("Side pot", text)
+        self.assertIn("won ($402.00)", text)
 
     def test_postflop_folder_names_the_street(self):
-        record = uncalled_record()
-        text = export_text(record)
-        self.assertIn("Player2 folded on the Flop", text)
+        text = export_text(uncalled_record())
+        self.assertIn("Player2 (big blind) folded on the Flop", text)
+
+
+class SidePotTests(unittest.TestCase):
+    def test_two_pot_showdown_with_mid_runout_refund(self):
+        text = export_text(side_pot_record())
+        # Betting ended on the flop; the uncalled excess returns before the turn.
+        lines = lines_of(text)
+        call_index = next(i for i, l in enumerate(lines) if "Hero: calls $50.00 and is all-in" in l)
+        refund_index = next(i for i, l in enumerate(lines) if l.startswith("Uncalled bet"))
+        turn_index = next(i for i, l in enumerate(lines) if l.startswith("*** TURN ***"))
+        self.assertGreater(refund_index, call_index)
+        self.assertGreater(turn_index, refund_index)
+        self.assertIn("Uncalled bet ($50.00) returned to Player2", text)
+        self.assertIn("Hero collected $300.00 from side pot", text)
+        self.assertIn("Player3 collected $300.00 from main pot", text)
+        self.assertIn("Total pot $600.00 Main pot $300.00. Side pot $300.00. | Rake $0.00", text)
+        self.assertIn("Seat 1: Hero (button) showed [Ah Kd] and won ($300.00) with two pair, Kings and Eights", text)
+        self.assertIn("Seat 2: Player2 (small blind) showed [Qh Jc] and lost with a pair of Eights", text)
+        self.assertIn("Seat 3: Player3 (big blind) showed [8c 8s] and won ($300.00) with four of a kind, Eights", text)
+
+    def test_three_pots_use_numbered_side_pots(self):
+        text = export_text(triple_pot_record())
+        self.assertIn("Player4 collected $200.00 from side pot-2", text)
+        self.assertIn("Player4 collected $300.00 from side pot-1", text)
+        self.assertIn("Hero collected $400.00 from main pot", text)
+        self.assertIn(
+            "Total pot $900.00 Main pot $400.00. Side pot-1 $300.00. Side pot-2 $200.00. | Rake $0.00",
+            text,
+        )
+        self.assertIn("Seat 1: Hero (button) showed [4h 4c] and won ($400.00) with a full house, Fours full of Nines", text)
+        self.assertIn("Seat 2: Player2 (small blind) showed [Qh Jd] and lost with a pair of Nines", text)
+        self.assertIn("Seat 3: Player3 (big blind) showed [Ah Qc] and lost with a pair of Nines", text)
+        self.assertIn("Seat 4: Player4 showed [Ah Kd] and won ($500.00) with a pair of Nines", text)
 
 
 class UncalledBetTests(unittest.TestCase):
     def test_uncalled_bets_are_returned_before_collection(self):
         text = export_text(uncalled_record())
-        self.assertIn("Uncalled bet ($1.00) returned to Hero", text)
-        self.assertIn("Uncalled bet ($58.00) returned to Hero", text)
+        self.assertIn("Uncalled bet ($59.00) returned to Hero", text)
         self.assertIn("Hero collected $20.00 from pot", text)
         self.assertIn("Total pot $20.00 | Rake $0.00", text)
         lines = lines_of(text)
@@ -423,13 +527,21 @@ class RedactionTests(unittest.TestCase):
         self.assertIn("Dealt to Hero [Kd Qs]", text)
         self.assertEqual(text.count(": shows ["), 6)
 
-    def test_redact_hides_non_hero_showdown_cards(self):
+    def test_redact_hides_only_losing_non_hero_showdown_hands(self):
         text = export_text(REAL_SIX_MAX, redact=True)
-        self.assertEqual(text.count(": shows ["), 1)
-        self.assertIn("Player2: has mucked", text)
-        self.assertIn("Seat 2: Player2 mucked and lost", text)
+        # Winners always show at showdown, even when redacted.
+        self.assertEqual(text.count(": shows ["), 2)
+        self.assertIn("Hero: shows [Kd Qs] (a pair of Queens)", text)
+        self.assertIn("Player4: shows [Ah Kc] (high card, Ace)", text)
+        self.assertIn("Player2: mucks hand", text)
+        self.assertIn("Player6: mucks hand", text)
+        self.assertNotIn("has mucked", text)
+        self.assertNotIn("mucked and lost", text)
+        self.assertNotIn("mucked and won", text)
+        self.assertIn("Seat 2: Player2 mucked", text)
+        self.assertIn("Seat 6: Player6 mucked", text)
         self.assertIn("Seat 1: Hero showed [Kd Qs] and won ($1200.00)", text)
-        self.assertNotIn("Player4: shows [", text)
+        self.assertIn("Seat 4: Player4 (small blind) showed [Ah Kc] and won ($1200.00)", text)
 
 
 class RealFixtureRoundTripTests(unittest.TestCase):
@@ -450,7 +562,7 @@ class RealFixtureRoundTripTests(unittest.TestCase):
             if line.startswith("Uncalled bet ($"):
                 returned += int(round(float(line.split("($")[1].split(")")[0]) * 100))
             if line.startswith("Total pot $"):
-                total_pot = int(round(float(line.split("Total pot $")[1].split(" |")[0]) * 100))
+                total_pot = int(round(float(line.split("Total pot $")[1].split(" ")[0]) * 100))
         awards = sum(e["amount"] for e in record["events"] if e["event"] == "award")
         refunds = sum(e["amount"] for e in record["events"] if e["event"] == "refund")
         return {
@@ -477,8 +589,8 @@ class RealFixtureRoundTripTests(unittest.TestCase):
         self.assertIn("Hero: shows [8h 3d] (a pair of Threes)", data["text"])
         self.assertIn("Player2: shows [Td 3h] (two pair, Tens and Threes)", data["text"])
         self.assertIn("Player2 collected $400.00 from pot", data["text"])
-        self.assertIn("Seat 1: Hero showed [8h 3d] and lost with a pair of Threes", data["text"])
-        self.assertIn("Seat 2: Player2 showed [Td 3h] and won ($400.00) with two pair, Tens and Threes", data["text"])
+        self.assertIn("Seat 1: Hero (button) (small blind) showed [8h 3d] and lost with a pair of Threes", data["text"])
+        self.assertIn("Seat 2: Player2 (big blind) showed [Td 3h] and won ($400.00) with two pair, Tens and Threes", data["text"])
 
     def test_six_way_all_in_side_pot_round_trip(self):
         record = REAL_SIX_MAX
@@ -500,7 +612,21 @@ class RealFixtureRoundTripTests(unittest.TestCase):
         self.assertIn("Hero collected $1200.00 from main pot", data["text"])
         self.assertEqual(data["text"].count(": shows ["), 6)
         self.assertIn("Seat 1: Hero showed [Kd Qs] and won ($1200.00)", data["text"])
-        self.assertIn("Total pot $2400.00 | Rake $0.00", data["text"])
+        self.assertIn(
+            "Total pot $2400.00 Main pot $1200.00. Side pot $1200.00. | Rake $0.00",
+            data["text"],
+        )
+
+    def test_preflop_uncalled_refund_precedes_the_runout(self):
+        """The engine settles refunds after the runout, but PokerStars parsers
+        require the Uncalled bet line before the next street's board header."""
+        text = export_text(REAL_SIX_MAX)
+        lines = lines_of(text)
+        refund_index = next(i for i, line in enumerate(lines) if line.startswith("Uncalled bet"))
+        flop_index = next(i for i, line in enumerate(lines) if line.startswith("*** FLOP ***"))
+        last_call_index = max(i for i, line in enumerate(lines) if ": calls $" in line)
+        self.assertLess(refund_index, flop_index)
+        self.assertGreater(refund_index, last_call_index)
 
     def test_exported_actions_match_record_decision_count(self):
         for record in (REAL_HEADS_UP, REAL_SIX_MAX):

@@ -235,6 +235,8 @@ def main():
             if set(answer) != {"action"} or answer["action"] not in ("bet", "check"):
                 schema_failures["cards_only_answer"] += 1
             number_types[("pot_bb", type(view["pot_bb"]).__name__)] += 1
+            if type(view["pot_bb"]) is not int:
+                schema_failures["pot_bb_not_integer"] += 1
             number_types[("bet_bb", type(view["bet_bb"]).__name__)] += 1
         kinds_seen[kind] += 1
         key = deal_key(view)

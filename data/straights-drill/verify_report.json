@@ -9,7 +9,7 @@
   "distinct_top_board_ranks": 8,
   "generated_number_types": {
     "bet_bb:float": 1200,
-    "pot_bb:float": 1200
+    "pot_bb:int": 1200
   },
   "hand_read_category_label_counts": {
     "high_card/lose": 400,
@@ -40,8 +40,8 @@
   },
   "overlap_with_held_out_union": 0,
   "pricing_action_by_hand_result": {
-    "lose/bet": 504,
-    "lose/check": 296,
+    "lose/bet": 505,
+    "lose/check": 295,
     "win/bet": 400
   },
   "row_kinds": {
@@ -66,13 +66,13 @@
   },
   "top_board_rank_counts": {
     "7": 162,
-    "8": 174,
-    "9": 141,
-    "A": 123,
-    "J": 151,
-    "K": 135,
-    "Q": 139,
-    "T": 175
+    "8": 180,
+    "9": 151,
+    "A": 131,
+    "J": 167,
+    "K": 122,
+    "Q": 125,
+    "T": 162
   },
   "top_board_ranks_feasible_for_unpaired_straight_free_board": [
     "7",

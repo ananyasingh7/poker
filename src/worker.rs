@@ -89,6 +89,8 @@ fn model(settings: ModelSettings) -> Result<OpenRouterAgent, String> {
         repair_illegal: settings.repair_illegal,
         reask_truncated: settings.reask_truncated,
         notebook_every: settings.notebook_every,
+        freeze_notes_at_hand: settings.freeze_notes_at_hand,
+        hud_window: settings.hud_window,
         notes_thinking_off: settings.notes_thinking_off,
         sizing_hint: settings.sizing_hint,
         sharp_sizing: settings.sharp_sizing,
@@ -122,11 +124,15 @@ pub fn scripted(policy: &Policy) -> Option<Box<dyn Agent>> {
         Policy::Overfolder => Style::Overfolder.agent(),
         Policy::Solid => Style::Solid.agent(),
         Policy::Adaptive => Style::Adaptive.agent(),
+        Policy::SeatSpec(spec) => spec.agent(),
         Policy::OpenRouter(_) => return None,
     })
 }
 
 fn brain(policy: Policy) -> Result<Brain, String> {
+    if let Policy::SeatSpec(spec) = &policy {
+        spec.validate()?;
+    }
     Ok(match scripted(&policy) {
         Some(agent) => Brain::Scripted(agent),
         None => match policy {
@@ -552,6 +558,8 @@ mod tests {
             repair_illegal: false,
             reask_truncated: false,
             notebook_every: 1,
+            freeze_notes_at_hand: None,
+            hud_window: crate::memory::DEFAULT_HUD_WINDOW,
             notes_thinking_off: false,
             sizing_hint: false,
             sharp_sizing: false,

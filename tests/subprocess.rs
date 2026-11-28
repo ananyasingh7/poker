@@ -4,11 +4,12 @@ use poker_lab::{
     analyze,
     arena::{Agent, PlayedHand, Record, Session, replay},
     bench,
-    engine::Event,
+    cards::Rng,
+    engine::{Event, PlayerView},
     experiment::Batch,
     memory::Mode,
     openrouter::{Config, Execution, Format, NotebookStyle, Opponents, Stats},
-    opponents::Style,
+    opponents::{SeatSpec, Style},
     participant::{ModelSettings, Policy},
     runner,
     supervisor::{Deadlines, Launch, Options, Supervisor},
@@ -466,6 +467,12 @@ fn interrupt_kills_worker_processes() {
 type Responder = dyn Fn(&Value) -> (u16, Value) + Send + Sync;
 /// A minimal HTTP server that records every request body and answers with `responder`.
 fn provider(responder: Arc<Responder>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    mock_provider(responder, true)
+}
+fn mock_provider(
+    responder: Arc<Responder>,
+    authenticated: bool,
+) -> (String, Arc<Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(vec![]));
@@ -484,7 +491,11 @@ fn provider(responder: Arc<Responder>) -> (String, Arc<Mutex<Vec<Value>>>) {
                 assert!(n > 0);
             };
             let headers = String::from_utf8_lossy(&bytes[..header_end]).to_lowercase();
-            assert!(headers.contains(&format!("authorization: bearer {}", KEY.to_lowercase())));
+            if authenticated {
+                assert!(headers.contains(&format!("authorization: bearer {}", KEY.to_lowercase())));
+            } else {
+                assert!(!headers.contains("authorization:"));
+            }
             let length: usize = headers
                 .lines()
                 .find_map(|l| l.strip_prefix("content-length:"))
@@ -560,6 +571,8 @@ fn settings(endpoint: &str, memory: Mode) -> ModelSettings {
         repair_illegal: false,
         reask_truncated: false,
         notebook_every: 1,
+        freeze_notes_at_hand: None,
+        hud_window: poker_lab::memory::DEFAULT_HUD_WINDOW,
         notes_thinking_off: false,
         sizing_hint: false,
         sharp_sizing: false,
@@ -991,6 +1004,226 @@ fn passive_action(request: &Value) -> String {
         "call"
     };
     json!({"action":passive,"amount":null}).to_string()
+}
+
+#[test]
+fn switching_study_runs_120_continuous_hands_with_frozen_notes_and_live_hud() {
+    let mut previous = None;
+    for execution in [Execution::InProcess, Execution::Subprocess] {
+        let mut config: Config = serde_json::from_value(json!({
+            "model": "test/model", "seats": 6, "model_seat": 3, "hands": 120, "seed": 777,
+            "opponents": "mixed", "memory": "both", "hud_window": 7,
+            "freeze_notes_at_hand": 40, "max_requests": 2000, "max_attempts": 1,
+            "seat_specs": {
+                "1": {"mode": "switching", "spec": {
+                    "first": {"kind": "style", "config": "station"},
+                    "second": {"kind": "style", "config": "overfolder"},
+                    "config": {"switch_hand": 40, "seed": 7}
+                }},
+                "2": {"mode": "static", "spec": {"kind": "style", "config": "loose"}},
+                "5": {"mode": "switching", "spec": {
+                    "first": {"kind": "style", "config": "tight"},
+                    "second": {"kind": "style", "config": "aggressive"},
+                    "config": {"switch_hand": 60, "transition_hands": 20, "seed": 9001}
+                }}
+            }
+        }))
+        .unwrap();
+        config.execution = execution;
+        let mut revision = 0;
+        let (url, _) = provider(Arc::new({
+            let revisions = Mutex::new(0);
+            move |request| {
+                let content = if is_notebook(request) {
+                    let mut count = revisions.lock().unwrap();
+                    *count += 1;
+                    json!({"operation": "replace", "notebook": format!("Observation {}", *count)})
+                        .to_string()
+                } else {
+                    passive_action(request)
+                };
+                let mut body = completion(&content);
+                body["usage"]["cost"] = json!(0);
+                (200, body)
+            }
+        }));
+        let dir = temp_dir("switching-study").join("run");
+        let summary = runner::session(config.clone(), &dir, &env(&url)).unwrap();
+        assert_eq!(summary["completed_hands"], 120);
+        assert_eq!(summary["clean"], true, "{summary}");
+        assert_eq!(summary["stats"]["memory_requests"], 40);
+        assert_eq!(summary["stats"]["reported_cost_usd"], 0.0);
+        assert_eq!(summary["seat_labels"][1], "station->overfolder@40");
+        assert_eq!(summary["seat_labels"][2], "loose");
+        assert_eq!(summary["seat_labels"][5], "tight->aggressive@60+20");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["config"]["seat_specs"], json!(config.seat_specs));
+        assert_eq!(manifest["condition"], "both-freeze40-hud7");
+
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let records: Vec<Record> = read("evaluator.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let mut rng = Rng(config.seed);
+        let mut stacks = vec![200; config.seats];
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(record.seed, rng.next_u64());
+            assert_eq!(record.button, index % config.seats);
+            assert_eq!(record.initial_stacks, stacks);
+            replay(record).unwrap();
+            stacks = record
+                .final_stacks
+                .iter()
+                .map(|&stack| if stack == 0 { 200 } else { stack })
+                .collect();
+        }
+        assert_eq!(records.len(), 120);
+
+        for seat in [1, 2, 5] {
+            let mut informative = [0; 2];
+            for (index, (line, record)) in read(&format!("seat-{seat}.jsonl"))
+                .lines()
+                .zip(&records)
+                .enumerate()
+            {
+                let views: Vec<PlayerView> = serde_json::from_str(line).unwrap();
+                let decisions = record.decisions.iter().filter(|d| d.seat == seat);
+                assert_eq!(views.len(), decisions.clone().count() + 1);
+                for (view, decision) in views.iter().zip(decisions) {
+                    match config.seat_specs[&seat] {
+                        SeatSpec::Static(archetype) => {
+                            assert_eq!(decision.proposed, archetype.agent().decide(view));
+                        }
+                        SeatSpec::Switching(spec) => {
+                            let second = spec.config.selects_second(index);
+                            let first_action = spec.first.agent().decide(view);
+                            let second_action = spec.second.agent().decide(view);
+                            if first_action != second_action {
+                                informative[usize::from(second)] += 1;
+                            }
+                            assert_eq!(
+                                decision.proposed,
+                                if second { second_action } else { first_action },
+                                "seat {seat}, hand {}",
+                                index + 1
+                            );
+                        }
+                    }
+                }
+            }
+            if seat != 2 {
+                assert!(
+                    informative.iter().all(|&count| count > 0),
+                    "{informative:?}"
+                );
+            }
+        }
+
+        let trace = match execution {
+            Execution::InProcess => read("model-private.jsonl"),
+            Execution::Subprocess => read("workers/seat-3/model-private.jsonl"),
+        };
+        let mut seen_hands = [false; 120];
+        for entry in trace
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        {
+            if entry["kind"] != "request" {
+                continue;
+            }
+            let hand = entry["id"]["hand"].as_u64().unwrap() as usize;
+            if entry["purpose"] == "notebook" {
+                revision += 1;
+                assert_eq!(hand, revision);
+                assert!(hand <= 40);
+                continue;
+            }
+            seen_hands[hand - 1] = true;
+            let view = observation(&entry["body"]);
+            let expected = if hand == 1 {
+                String::new()
+            } else {
+                format!("Observation {}", (hand - 1).min(40))
+            };
+            assert_eq!(view["private_notebook"], expected);
+            assert!(view.get("seat_specs").is_none());
+            assert!(view.get("freeze_notes_at_hand").is_none());
+            let hud = view["hud_stats"].as_array().unwrap();
+            if hand == 1 {
+                assert!(hud.is_empty());
+            } else {
+                assert_eq!(hud.len(), 6);
+                assert_eq!(hud[1]["session_total"]["stats"]["dealt"], hand - 1);
+                assert_eq!(hud[1]["recent_7"]["stats"]["dealt"], (hand - 1).min(7));
+                assert_eq!(
+                    hud[1]["session_total"]["stats"],
+                    view["completed_hand_stats"][1]
+                );
+                assert!(hud[1]["recent_7"].get("river_bet_rate").is_some());
+            }
+        }
+        assert_eq!(revision, 40);
+        assert!(seen_hands.iter().all(|&seen| seen));
+        if let Some(previous) = previous.as_ref() {
+            assert_eq!(&records, previous);
+        }
+        previous = Some(records);
+    }
+}
+
+#[test]
+fn openrouter_cli_flag_overrides_the_json_freeze_cutoff() {
+    let (url, requests) = mock_provider(
+        Arc::new(|request| {
+            let content = if is_notebook(request) {
+                r#"{"operation":"replace","notebook":"Retained CLI note"}"#.to_owned()
+            } else {
+                passive_action(request)
+            };
+            (200, completion(&content))
+        }),
+        false,
+    );
+    let tmp = temp_dir("freeze-cli");
+    let config = tmp.join("config.json");
+    std::fs::write(
+        &config,
+        json!({
+            "model": "test/model", "local_port": url.rsplit_once(':').unwrap().1.parse::<u16>().unwrap(),
+            "seats": 2, "hands": 3, "opponents": "mixed", "memory": "notes",
+            "freeze_notes_at_hand": 2
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_poker-lab"))
+        .arg("openrouter")
+        .arg(&config)
+        .arg(tmp.join("run"))
+        .args(["--freeze-notes-at-hand", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| is_notebook(request))
+            .count(),
+        1
+    );
+    let last_action = requests.last().unwrap();
+    assert_eq!(
+        observation(last_action)["private_notebook"],
+        "Retained CLI note"
+    );
+    assert!(observation(last_action).get("hud_stats").is_none());
 }
 /// Like `calling_provider`, but request number `fail_at` (1-based) is answered without any
 /// usage or cost, so its cost is unknown (a strict halt, unlike a retryable 503).

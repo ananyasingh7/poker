@@ -3,8 +3,8 @@ use crate::{
     arena::Agent,
     cards::Card,
     engine::{Action, PlayerView},
-    memory::{HudTracker, Memory, Mode},
-    opponents::Style,
+    memory::{DEFAULT_HUD_WINDOW, HudTracker, Memory, Mode},
+    opponents::{SeatSpec, Style},
     scaffold::Scaffold,
 };
 use reqwest::blocking::Client;
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     io::{Read, Write},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -49,6 +50,9 @@ pub struct Config {
     /// with an opponent cheat sheet deliberated past 12,288 tokens on 5.4% of decisions.
     pub reasoning_effort: Option<Effort>,
     pub memory: Mode,
+    /// Recent completed hands shown in the HUD for stats and both memory modes.
+    #[serde(skip_serializing_if = "is_default_hud_window")]
+    pub hud_window: usize,
     pub notebook_chars: usize,
     pub opponents: Opponents,
     pub opponent_offset: usize,
@@ -59,6 +63,10 @@ pub struct Config {
     pub model_offset: usize,
     /// Scripted field for `opponents: "mixed"`; empty means the original five-style field.
     pub opponent_field: Vec<Style>,
+    /// Explicit scripted policies keyed by absolute, zero-based table seat. Other seats keep
+    /// the regular field or random policy. The model's seat cannot be overridden.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub seat_specs: BTreeMap<usize, SeatSpec>,
     /// Opt-in: less predictable bots (per-session personalities, per-decision mixing, a randomly
     /// drawn field), all drawn from `seed`. Default: the fixed bots of every earlier run.
     pub opponent_variation: crate::opponents::Variation,
@@ -88,6 +96,10 @@ pub struct Config {
     /// hands since the last update together (`earlier_hands`). 1, the default, is the original
     /// per-hand update; larger values cut the cost of the notes condition about N-fold.
     pub notebook_every: u32,
+    /// Keep the last notebook unchanged after this 1-based completed hand (0 skips all updates).
+    /// The update cadence through this hand is the same as in an unfrozen session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freeze_notes_at_hand: Option<usize>,
     /// Opt-in: write notebook updates with thinking off (and a 1,024-token limit) even when
     /// actions think. Notes are the expensive part of the notes condition with thinking on.
     pub notes_thinking_off: bool,
@@ -316,6 +328,10 @@ pub enum Format {
     JsonSchema,
     JsonObject,
 }
+pub(crate) fn is_default_hud_window(size: &usize) -> bool {
+    *size == DEFAULT_HUD_WINDOW
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -336,6 +352,7 @@ impl Default for Config {
             reasoning_enabled: None,
             reasoning_effort: None,
             memory: Mode::None,
+            hud_window: DEFAULT_HUD_WINDOW,
             notebook_chars: 4000,
             opponents: Opponents::Random,
             opponent_offset: 0,
@@ -343,6 +360,7 @@ impl Default for Config {
             models: vec![],
             model_offset: 0,
             opponent_field: vec![],
+            seat_specs: BTreeMap::new(),
             opponent_variation: Default::default(),
             reset_stacks: false,
             notebook_style: NotebookStyle::Journal,
@@ -355,6 +373,7 @@ impl Default for Config {
             repair_illegal: false,
             reask_truncated: false,
             notebook_every: 1,
+            freeze_notes_at_hand: None,
             notes_thinking_off: false,
             sizing_hint: false,
             sharp_sizing: false,
@@ -396,7 +415,8 @@ impl Config {
             .collect()
     }
     /// Each scripted seat's bot as built for this session, with its drawn personality and
-    /// mixing (`opponent_variation`); plain bots when no variation is set.
+    /// mixing (`opponent_variation`); plain bots when no variation is set. Explicit seat
+    /// specs are represented separately in `seat_specs`.
     pub fn seat_bots(&self) -> Vec<Option<crate::opponents::SeatBot>> {
         if self.all_models || !matches!(self.opponents, Opponents::Mixed) {
             return vec![None; self.seats];
@@ -406,16 +426,22 @@ impl Config {
         } else {
             self.field()
         };
-        crate::opponents::seat_bots(
+        let mut bots = crate::opponents::seat_bots(
             self.seats,
             self.model_seat,
             self.opponent_offset,
             field,
             &self.opponent_variation,
             self.seed,
-        )
+        );
+        for &seat in self.seat_specs.keys() {
+            if let Some(bot) = bots.get_mut(seat) {
+                *bot = None;
+            }
+        }
+        bots
     }
-    /// One label per seat for reports and analysis: a model ID, a style name, or "random".
+    /// One label per seat for reports and analysis.
     pub fn seat_labels(&self) -> Vec<String> {
         let llm = self.llm_seats();
         self.seat_styles()
@@ -424,7 +450,10 @@ impl Config {
             .map(|(seat, style)| match style {
                 _ if llm.contains(&seat) => self.model_for(seat).to_owned(),
                 Some(style) => style.policy().name().to_owned(),
-                None => "random".to_owned(),
+                None => self
+                    .seat_specs
+                    .get(&seat)
+                    .map_or_else(|| "random".to_owned(), SeatSpec::label),
             })
             .collect()
     }
@@ -432,11 +461,22 @@ impl Config {
     pub fn oracle_notes(&self) -> String {
         let mut text = String::from(if self.opponent_variation.is_active() {
             "Opponent profiles supplied by the experimenter (each opponent's type is accurate, but this session's version varies its exact thresholds and sometimes deviates from its usual play):"
-        } else {
+        } else if self.seat_specs.is_empty() {
             "Opponent profiles supplied by the experimenter (accurate descriptions of fixed policies):"
+        } else {
+            "Opponent profiles supplied by the experimenter (accurate descriptions of scripted policies):"
         });
         for (seat, style) in self.seat_styles().into_iter().enumerate() {
-            if let Some(style) = style {
+            if let Some(spec) = self.seat_specs.get(&seat) {
+                match spec {
+                    SeatSpec::Static(archetype) => {
+                        text.push_str(&format!("\nSeat {seat}: {}", archetype.describe()));
+                    }
+                    SeatSpec::Switching(switch) => {
+                        text.push_str(&format!("\nSeat {seat}: {}", switch.describe()));
+                    }
+                }
+            } else if let Some(style) = style {
                 text.push_str(&format!("\nSeat {seat}: {}", style.describe()));
             }
         }
@@ -451,6 +491,12 @@ impl Config {
         }
         if self.memory.updates() && self.notes_thinking_off {
             memory.push_str("-quick");
+        }
+        if let Some(hand) = self.freeze_notes_at_hand.filter(|_| self.memory.updates()) {
+            memory.push_str(&format!("-freeze{hand}"));
+        }
+        if self.memory.stats() && self.hud_window != DEFAULT_HUD_WINDOW {
+            memory.push_str(&format!("-hud{}", self.hud_window));
         }
         let mut label = match self.scaffold {
             Scaffold::None => memory,
@@ -480,6 +526,8 @@ impl Config {
             repair_illegal: self.repair_illegal,
             reask_truncated: self.reask_truncated,
             notebook_every: self.notebook_every,
+            freeze_notes_at_hand: self.freeze_notes_at_hand,
+            hud_window: self.hud_window,
             notes_thinking_off: self.notes_thinking_off,
             sizing_hint: self.sizing_hint,
             sharp_sizing: self.sharp_sizing,
@@ -517,6 +565,18 @@ impl Config {
         }
         if !(2..=6).contains(&self.seats) || self.model_seat >= self.seats || self.hands == 0 {
             return Err("invalid seats, model seat, or hand count".into());
+        }
+        for (&seat, spec) in &self.seat_specs {
+            if seat >= self.seats || seat == self.model_seat || self.all_models {
+                return Err(format!(
+                    "seat_specs seat {seat} must be a scripted table seat"
+                ));
+            }
+            spec.validate()
+                .map_err(|error| format!("seat_specs seat {seat}: {error}"))?;
+        }
+        if self.hud_window == 0 {
+            return Err("hud_window must be at least 1".into());
         }
         if !(1..=20).contains(&self.max_attempts)
             || self.retry_backoff_ms == 0
@@ -898,6 +958,7 @@ impl OpenRouterAgent {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "could not build HTTP client")?;
+        let hud = HudTracker::new(config.hud_window);
         Ok(Self {
             config,
             key,
@@ -911,7 +972,7 @@ impl OpenRouterAgent {
             hand: 0,
             decision: 0,
             memory: Memory::default(),
-            hud: HudTracker::default(),
+            hud,
             pending: vec![],
         })
     }
@@ -1360,6 +1421,14 @@ impl Agent for OpenRouterAgent {
         if self.config.memory.stats() {
             self.memory.observe(view);
             self.hud.observe(view);
+        }
+        if self
+            .config
+            .freeze_notes_at_hand
+            .is_some_and(|hand| self.hand > hand)
+        {
+            self.pending.clear();
+            return Ok(());
         }
         if !self.config.memory.updates()
             || self.halt.is_some()
@@ -2631,7 +2700,71 @@ mod tests {
                 serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
             assert_eq!(context.get("private_notebook").is_some(), mode.notes());
             assert_eq!(context.get("completed_hand_stats").is_some(), mode.stats());
+            assert_eq!(context.get("hud_stats").is_some(), mode.stats());
         }
+    }
+
+    #[test]
+    fn freeze_keeps_the_last_scheduled_structured_update() {
+        let (url, seen) = scripted_server(vec![(
+            200,
+            response(r#"{"operation":"replace","profiles":[{"seat":1,"profile":"Calls often"}]}"#)
+                .to_string(),
+            Duration::ZERO,
+        )]);
+        let mut cfg = config();
+        cfg.memory = Mode::Notes;
+        cfg.notebook_style = NotebookStyle::StructuredProfiles;
+        cfg.notebook_every = 3;
+        cfg.freeze_notes_at_hand = Some(4);
+        let (mut agent, _) = agent_for(cfg, url);
+        let played = play(
+            Rules::default(),
+            vec![200; 2],
+            0,
+            42,
+            &mut [Box::new(Scripted::Folder), Box::new(Scripted::Caller)],
+        )
+        .unwrap();
+        for hand in 1..=8 {
+            agent.start_hand(hand).unwrap();
+            agent
+                .finish_hand(played.private_views[0].last().unwrap())
+                .unwrap();
+            assert_eq!(agent.notebook_revision(), u64::from(hand >= 3));
+            if hand > 4 {
+                assert!(agent.pending.is_empty());
+                assert_eq!(agent.memory.notebook, "Seat 1: Calls often");
+            }
+        }
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(agent.stats.borrow().memory_requests, 1);
+    }
+
+    #[test]
+    fn validates_explicit_seat_specs_and_hud_window() {
+        use crate::opponents::SwitchingSpec;
+        let mut cfg = config();
+        let spec = SeatSpec::Switching(SwitchingSpec::station_to_overfolder(40, 7));
+        cfg.seat_specs.insert(cfg.model_seat, spec);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .contains("must be a scripted table seat")
+        );
+        cfg.seat_specs.clear();
+        cfg.seat_specs.insert(cfg.seats, spec);
+        assert!(cfg.validate().is_err());
+        cfg.seat_specs.clear();
+        cfg.seat_specs.insert(1, spec);
+        cfg.all_models = true;
+        assert!(cfg.validate().is_err());
+        cfg.all_models = false;
+        cfg.hud_window = 0;
+        assert_eq!(cfg.validate().unwrap_err(), "hud_window must be at least 1");
+        cfg.hud_window = 2;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

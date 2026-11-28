@@ -737,7 +737,7 @@ impl SwitchConfig {
         if self.transition_hands == 0 || step >= self.transition_hands {
             1.0
         } else {
-            (step + 1) as f64 / (self.transition_hands + 1) as f64
+            (step + 1) as f64 / (self.transition_hands as f64 + 1.0)
         }
     }
     /// Deterministic regime choice for `(self.seed, hand_index)`.

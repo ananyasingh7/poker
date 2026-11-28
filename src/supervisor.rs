@@ -462,6 +462,7 @@ struct Seat {
     policy: &'static str,
     is_model: bool,
     notes: bool,
+    freeze_notes_at_hand: Option<usize>,
     operation_deadline: Duration,
     /// Provider attempts one operation may use (the retry budget the host grants).
     attempts: u32,
@@ -846,7 +847,11 @@ impl Shared {
             return Err(format!("participant_dead:{reason}"));
         }
         let (wants_note, deadline, wanted) = (
-            state.is_model && state.notes,
+            state.is_model
+                && state.notes
+                && state
+                    .freeze_notes_at_hand
+                    .is_none_or(|cutoff| state.hand.is_some_and(|hand| hand <= cutoff)),
             state.operation_deadline,
             state.attempts,
         );
@@ -970,6 +975,7 @@ impl Supervisor {
         let mut env = vec![];
         let mut operation_deadline = shared.deadlines.operation_grace;
         let mut notes = false;
+        let mut freeze_notes_at_hand = None;
         let mut attempts = 0;
         if let Policy::OpenRouter(settings) = &policy {
             if settings.local_port.is_none() {
@@ -991,6 +997,7 @@ impl Supervisor {
             ));
             attempts = settings.max_attempts.max(1);
             notes = settings.memory.updates();
+            freeze_notes_at_hand = settings.freeze_notes_at_hand;
         }
         let started = Instant::now();
         let executable = launch.program.display().to_string();
@@ -1011,6 +1018,7 @@ impl Supervisor {
                 is_model: policy.is_model(),
                 local_model: matches!(&policy, Policy::OpenRouter(settings) if settings.local_port.is_some()),
                 notes,
+                freeze_notes_at_hand,
                 operation_deadline,
                 attempts,
                 pid,

@@ -1,0 +1,824 @@
+#!/usr/bin/env python3
+# ABOUTME: Offline unit and Rust-referee regression tests for Stage 2C GRPO trainer.
+# ABOUTME: Verifies reward shaping, GRPO/KL math, PFSP, Tinker SDK wiring, 05:30 cutoff, zero-cost guards, and resume.
+"""Comprehensive offline tests for experiments/train_inkling_grpo_free.py.
+
+All Tinker interactions are mocked via injectable ``service_factory`` and
+``clock``; zero network or paid API calls are ever made. When the local Rust
+``poker-lab`` binary is built, real loopback referee rollouts exercise all four
+PFSP opponent modes (``varied``, ``switching``, ``adaptive``, ``self_play``).
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import random
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import train_inkling_grpo_free as grpo  # noqa: E402
+
+OPEN = datetime(2026, 11, 28, 23, 30, 0)
+MIDNIGHT = datetime(2026, 11, 29, 1, 15, 0)
+CLOSE = datetime(2026, 11, 29, 5, 30, 0)
+NOON = datetime(2026, 11, 28, 12, 0, 0)
+
+SAMPLE_DECISION = grpo.Decision(
+    text='<think>Pot odds favorable; check back.</think>\n{"action":"check","amount":null}',
+    prompt=[11, 12],
+    tokens=[13, 14],
+    logprobs=[-0.1, -0.2],
+    reference=[-0.3, -0.2],
+    valid=True,
+    cot="Pot odds favorable; check back.",
+)
+
+
+# ---------------------------------------------------------------------------
+# High-level & low-level Tinker fakes (zero network calls)
+# ---------------------------------------------------------------------------
+
+
+class HighLevelBackend:
+    """Lightweight backend fake recording trainer lifecycle and checkpoints."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.loaded: list[tuple[str | None, str | None]] = []
+        self.batches: list[list[dict[str, Any]]] = []
+        self.saves: list[int] = []
+        self.deleted: list[str] = []
+        self.snapshot_requests: list[str | None] = []
+
+    def open(
+        self,
+        path: str | None,
+        guard: Any,
+        *,
+        anchor_path: str | None = None,
+    ) -> None:
+        guard()
+        self.loaded.append((path, anchor_path))
+
+    def policy(self, guard: Any) -> Any:
+        guard()
+        return ("learner_policy", len(self.saves))
+
+    def snapshot_policy(self, snapshot_path: str | None, guard: Any) -> Any:
+        guard()
+        self.snapshot_requests.append(snapshot_path)
+        return ("snapshot_policy", snapshot_path)
+
+    def backward(self, payloads: list[dict[str, Any]]) -> None:
+        self.batches.append(list(payloads))
+
+    def step(self, lr: float | None = None) -> None:
+        self.calls.append(f"step:{lr}")
+
+    def save(self, step: int) -> str:
+        self.saves.append(step)
+        return f"tinker://external/grpo-{step:06d}"
+
+    def delete(self, path: str) -> None:
+        self.deleted.append(path)
+
+    def close(self) -> None:
+        self.calls.append("close")
+
+
+class _FakeFuture:
+    def __init__(self, value: Any) -> None:
+        self._value = value
+
+    def result(self) -> Any:
+        return self._value
+
+
+@dataclass
+class _FakeTensorData:
+    data: list[Any]
+    dtype: str
+    shape: list[int]
+
+
+@dataclass
+class _FakeDatum:
+    model_input: Any
+    loss_fn_inputs: dict[str, _FakeTensorData]
+
+
+class _FakeSDK:
+    TensorData = _FakeTensorData
+    Datum = _FakeDatum
+
+    class ModelInput:
+        def __init__(self, tokens: list[int]) -> None:
+            self.tokens = list(tokens)
+            self.length = len(tokens)
+
+        @classmethod
+        def from_ints(cls, tokens: list[int]) -> "_FakeSDK.ModelInput":
+            return cls(tokens)
+
+        def to_ints(self) -> list[int]:
+            return list(self.tokens)
+
+    @dataclass
+    class SamplingParams:
+        max_tokens: int
+        temperature: float
+        seed: int
+        stop: list[int]
+
+    @dataclass
+    class AdamParams:
+        learning_rate: float
+        beta1: float = 0.9
+        beta2: float = 0.95
+        eps: float = 1e-8
+
+
+class _FakeTokenizer:
+    SPECIAL = {
+        900: "<|message_model|>",
+        901: "<|content_text|>",
+        902: "<|end_message|>",
+    }
+
+    def encode(self, text: str) -> list[int]:
+        return [ord(ch) for ch in text]
+
+    def decode(self, tokens: list[int]) -> str:
+        out: list[str] = []
+        for tok in tokens:
+            if tok in self.SPECIAL:
+                out.append(self.SPECIAL[tok])
+            else:
+                out.append(chr(tok))
+        return "".join(out)
+
+
+class _FakeRenderer:
+    def __init__(self, tokenizer: _FakeTokenizer) -> None:
+        self.tokenizer = tokenizer
+
+    def build_generation_prompt(self, messages: list[dict[str, str]]) -> _FakeSDK.ModelInput:
+        joined = "\n".join(f"{m['role']}:{m['content']}" for m in messages)
+        return _FakeSDK.ModelInput.from_ints(self.tokenizer.encode(joined))
+
+    def build_supervised_examples(
+        self, messages: list[dict[str, str]]
+    ) -> tuple[list[_FakeSDK.ModelInput], list[float]]:
+        prompt_ids = self.build_generation_prompt(messages[:-1]).to_ints()
+        answer_ids = self.tokenizer.encode(messages[-1]["content"])
+        full = prompt_ids + [900, 901] + answer_ids + [902]
+        return ([_FakeSDK.ModelInput.from_ints(full)], [1.0])
+
+    def get_stop_sequences(self) -> list[int]:
+        return [902]
+
+
+class _FakeSamplingClient:
+    def __init__(
+        self,
+        tag: str,
+        reply_text: str = '<think>Check safely.</think>\n{"action":"check","amount":null}',
+        stop_reason: str = "stop",
+    ) -> None:
+        self.tag = tag
+        self.reply_text = reply_text
+        self.stop_reason = stop_reason
+        self.sample_calls: list[Any] = []
+        self.logprob_calls: list[list[int]] = []
+
+    def sample(self, *, prompt: Any, num_samples: int, sampling_params: Any) -> _FakeFuture:
+        self.sample_calls.append((prompt.to_ints(), num_samples, sampling_params))
+        toks = [ord(c) for c in self.reply_text] + [902]
+        lps = [-0.15 for _ in toks]
+        seq = SimpleNamespace(tokens=toks, logprobs=lps, stop_reason=self.stop_reason)
+        return _FakeFuture(SimpleNamespace(sequences=[seq]))
+
+    def compute_logprobs(self, model_input: Any) -> _FakeFuture:
+        ids = model_input.to_ints()
+        self.logprob_calls.append(ids)
+        return _FakeFuture([-0.25 for _ in ids])
+
+
+class _FakeTrainingClient:
+    def __init__(self, model: str, rank: int, loaded_from: str | None = None) -> None:
+        self.model = model
+        self.rank = rank
+        self.loaded_from = loaded_from
+        self.fb_calls: list[tuple[list[_FakeDatum], str]] = []
+        self.optim_calls: list[Any] = []
+        self.saved_external: list[str] = []
+        self.sampler = _FakeSamplingClient("learner")
+
+    def get_info(self) -> Any:
+        return SimpleNamespace(
+            model_data=SimpleNamespace(model_name=self.model),
+            lora_rank=self.rank,
+        )
+
+    def get_tokenizer(self) -> _FakeTokenizer:
+        return _FakeTokenizer()
+
+    def save_weights_and_get_sampling_client(self) -> _FakeFuture:
+        return _FakeFuture(self.sampler)
+
+    def forward_backward(self, batch: list[_FakeDatum], loss_fn: str) -> _FakeFuture:
+        self.fb_calls.append((list(batch), loss_fn))
+        return _FakeFuture(None)
+
+    def optim_step(self, params: Any) -> _FakeFuture:
+        self.optim_calls.append(params)
+        return _FakeFuture(None)
+
+    def save_weights_external(self, name: str) -> _FakeFuture:
+        uri = f"tinker://run/external_weights/{name}"
+        self.saved_external.append(uri)
+        return _FakeFuture(SimpleNamespace(path=uri))
+
+
+class _FakeTinkerService:
+    def __init__(self, override_rank: int | None = None) -> None:
+        self.override_rank = override_rank
+        self.training_clients: list[_FakeTrainingClient] = []
+        self.sampling_specs: list[dict[str, Any]] = []
+        self.deleted_paths: list[str] = []
+        self.closed = False
+
+    def create_lora_training_client(self, *, base_model: str, rank: int) -> _FakeFuture:
+        tc = _FakeTrainingClient(base_model, self.override_rank or rank, None)
+        self.training_clients.append(tc)
+        return _FakeFuture(tc)
+
+    def create_training_client_from_state(
+        self, path: str, *, base_model: str
+    ) -> _FakeFuture:
+        tc = _FakeTrainingClient(base_model, self.override_rank or 16, path)
+        self.training_clients.append(tc)
+        return _FakeFuture(tc)
+
+    def create_sampling_client(self, **kwargs: Any) -> _FakeFuture:
+        self.sampling_specs.append(dict(kwargs))
+        tag = kwargs.get("model_path") or kwargs.get("base_model") or "unknown"
+        return _FakeFuture(_FakeSamplingClient(str(tag)))
+
+    def create_rest_client(self) -> Any:
+        outer = self
+
+        class _Rest:
+            def delete_checkpoint_from_tinker_path(self, path: str) -> _FakeFuture:
+                outer.deleted_paths.append(path)
+                return _FakeFuture(None)
+
+        return _Rest()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+# ---------------------------------------------------------------------------
+# Test Suite
+# ---------------------------------------------------------------------------
+
+
+class TrainerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.backend = HighLevelBackend()
+        self.now = OPEN
+        self.rollout_calls: list[tuple[str, int, Any, int]] = []
+
+    def rollout(
+        self,
+        policy: Any,
+        opponent: str,
+        deal: int,
+        hands: int,
+        rng: random.Random,
+        guard: Any,
+        *,
+        opponent_policy: Any = None,
+        seats: int = 2,
+    ) -> list[grpo.Hand]:
+        guard()
+        self.rollout_calls.append((opponent, deal, opponent_policy, seats))
+        return [
+            grpo.Hand(
+                decisions=[SAMPLE_DECISION],
+                adjusted_bb=rng.choice([-4.0, 6.0]),
+                river_regret=rng.choice([0.0, 1.5]),
+                turn_regret=rng.choice([0.0, 0.5]),
+                invalid=0,
+                seats=seats,
+            )
+            for _ in range(hands)
+        ]
+
+    def run_trainer(self, **overrides: Any) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "iterations": 2,
+            "group_size": 3,
+            "hands": 2,
+            "seed": 2_600_001,
+            "service_factory": lambda _: self.backend,
+            "rollout_runner": self.rollout,
+            "clock": lambda: self.now,
+        }
+        kwargs.update(overrides)
+        return grpo.run_training(self.directory, **kwargs)
+
+    def test_reward_shaping_and_validation(self) -> None:
+        # 2-seat default penalty = 201bb; 9 - 1 - 2 - 201*1 = -195
+        self.assertEqual(grpo.Hand([], 9.0, 1.0, 2.0, 1, seats=2).reward(), -195.0)
+        # 6-seat default penalty = 601bb; 10 - 2 - 3 - 601*1 = -596
+        self.assertEqual(grpo.Hand([], 10.0, 2.0, 3.0, 1, seats=6).reward(), -596.0)
+        # Large missed value bet (125bb river regret) dominates small 3bb bluff regret
+        big_mistake = grpo.Hand([], 0.0, 125.0, 0.0, 0).reward()
+        small_mistake = grpo.Hand([], 0.0, 3.0, 0.0, 0).reward()
+        self.assertLess(big_mistake, small_mistake - 120.0)
+
+        for bad in (
+            grpo.Hand([], float("nan")),
+            grpo.Hand([], float("inf")),
+            grpo.Hand([], 5.0, -0.1, 0.0),
+            grpo.Hand([], 5.0, 0.0, -0.1),
+            grpo.Hand([], 5.0, 0.0, 0.0, -1),
+        ):
+            with self.assertRaises(ValueError):
+                bad.reward()
+
+    def test_grpo_advantages_and_kl_datum(self) -> None:
+        self.assertEqual(grpo.advantages([4.0, 4.0, 4.0]), [0.0, 0.0, 0.0])
+        advs = grpo.advantages([-125.0, -3.0, 2.0, 6.0])
+        self.assertAlmostEqual(sum(advs), 0.0)
+        self.assertAlmostEqual(sum(x * x for x in advs) / len(advs), 1.0)
+        # 125bb error gets strongly negative advantage compared to 3bb error
+        self.assertLess(advs[0], -1.5)
+        self.assertGreater(advs[1], 0.0)
+
+        payload = grpo.datum(SAMPLE_DECISION, 1.0, 0.5)
+        self.assertEqual(payload["tokens"], [11, 12, 13])
+        self.assertEqual(payload["target_tokens"], [12, 13, 14])
+        self.assertEqual(payload["logprobs"], [0.0, -0.1, -0.2])
+        # old - ref = [0.2, 0.0] -> 1.0 - 0.5 * [0.2, 0.0] = [0.9, 1.0]
+        self.assertAlmostEqual(payload["advantages"][0], 0.0)
+        self.assertAlmostEqual(payload["advantages"][1], 0.9)
+        self.assertAlmostEqual(payload["advantages"][2], 1.0)
+
+        # All-fail zero-variance group still penalizes invalid decisions
+        bad_dec = grpo.Decision("garbage", [11, 12], [13], [-0.2], [-0.2], valid=False)
+        bad_payload = grpo.datum(bad_dec, 0.0, 0.02)
+        self.assertLess(bad_payload["advantages"][-1], -0.99)
+
+        for malformed in (
+            grpo.Decision("", [1], [2], [], []),
+            grpo.Decision("", [], [2], [-0.1], [-0.1]),
+            grpo.Decision("", [1], [2], [0.1], [-0.1]),
+            grpo.Decision("", [1], [2], [float("nan")], [-0.1]),
+        ):
+            with self.assertRaises(ValueError):
+                grpo.datum(malformed, 1.0, 0.02)
+
+    def test_policy_v1_prompt_and_strict_cot_action_parser(self) -> None:
+        view = {
+            "protocol": 2,
+            "seat": 0,
+            "button": 1,
+            "street": "River",
+            "hole": ["Ah", "Kd"],
+            "board": ["Qh", "Jh", "Tc", "2c", "5d"],
+            "pot": 40,
+            "players": [
+                {"seat": 0, "stack": 160, "committed": 40, "street_committed": 0, "folded": False},
+                {"seat": 1, "stack": 160, "committed": 40, "street_committed": 20, "folded": False},
+            ],
+            "history": [],
+            "legal": {
+                "fold": True,
+                "check": False,
+                "call": 20,
+                "min_raise_to": 40,
+                "max_raise_to": 160,
+                "short_all_in_to": None,
+            },
+            "decision_aids": {
+                "made_hand": "straight",
+                "pricing_and_stacks": {"call_price_bb": 10.0},
+            },
+            "hud_stats": [
+                {"session_total": {"stats": {"dealt": 8}}, "recent_20": {"stats": {"dealt": 8}}},
+                {
+                    "session_total": {"stats": {"dealt": 8}, "fold_to_river_bet_rate": 0.1},
+                    "recent_20": {"stats": {"dealt": 8}, "fold_to_river_bet_rate": 0.0},
+                },
+            ],
+            "private_notebook": "Opponent profiles supplied by the experimenter: Seat 1 station",
+        }
+        rendered = json.loads(grpo.render_policy_v1_prompt(view))
+        self.assertEqual(rendered["schema"], "policy.v1")
+        self.assertEqual(rendered["game_state"]["street"], "river")
+        self.assertEqual(rendered["facts"]["hand_category"], "straight")
+        self.assertAlmostEqual(rendered["facts"]["pot_odds"], 20 / 60, places=4)
+        self.assertIn("seat_1", rendered["hud"])
+        self.assertNotIn("seat_0", rendered["hud"])
+        self.assertEqual(rendered["hud"]["seat_1"]["window"], 20)
+        self.assertIn("recent_20", rendered["hud"]["seat_1"])
+        # Oracle cheat-sheet text must never leak into prompts
+        self.assertNotIn("observations", rendered)
+
+        legal = {
+            "check": False,
+            "fold": True,
+            "call": 2,
+            "short_all_in_to": 3,
+            "min_raise_to": 6,
+            "max_raise_to": 20,
+        }
+        for rejected in (
+            "",
+            "{}",
+            '{"action":"check","amount":null}',
+            '{"action":"call","amount":2}',
+            '{"action":"fold","amount":null,"extra":1}',
+            '{"action":"fold","amount":null} trailing',
+            '{"action":"call","action":"fold","amount":null}',
+            '{"action":"raise_to","amount":true}',
+            '{"action":"raise_to","amount":4}',
+            '{"action":"raise_to","amount":21}',
+            '<think>unclosed\n{"action":"fold","amount":null}',
+            'stray</think>\n{"action":"fold","amount":null}',
+            '<think>a</think><think>b</think>\n{"action":"fold","amount":null}',
+            '```json\n{"action":"fold","amount":null}\n```',
+        ):
+            self.assertIsNone(grpo.action(rejected, legal), msg=rejected)
+
+        cot, shove = grpo.parse_cot_and_action(
+            '<think>Short stack jam with nut blocker.</think>\n{"action":"raise_to","amount":3}',
+            legal,
+        )
+        self.assertEqual(cot, "Short stack jam with nut blocker.")
+        self.assertEqual(shove, {"action": "raise_to", "amount": 3})
+        self.assertEqual(
+            grpo.action('Pot odds good.\n{"action":"call","amount":null}', legal),
+            {"action": "call", "amount": None},
+        )
+
+    def test_pfsp_opponent_and_snapshot_sampling(self) -> None:
+        stats = {
+            "varied": [0, 200],
+            "switching": [50, 200],
+            "adaptive": [100, 200],
+            "self_play": [200, 200],
+        }
+        rng = random.Random(12)
+        draws = [grpo.pfsp(stats, rng) for _ in range(6000)]
+        self.assertEqual(set(draws), set(grpo.POOL))
+        self.assertGreater(draws.count("varied"), draws.count("self_play") * 8)
+        self.assertGreater(draws.count("switching"), draws.count("adaptive"))
+
+        snap_stats = {"anchor": [180, 200], "tinker://snap1": [10, 200]}
+        snap_draws = [
+            grpo.pfsp(snap_stats, rng, ["anchor", "tinker://snap1"]) for _ in range(1000)
+        ]
+        self.assertGreater(snap_draws.count("tinker://snap1"), snap_draws.count("anchor") * 5)
+
+    def test_safety_guards_fence_before_service(self) -> None:
+        for bad_kwargs in (
+            {"base_model": "other:free"},
+            {"base_model": "thinkingmachines/Inkling-2-Mini"},
+            {"base_model": grpo.BASE_MODEL + " "},
+            {"estimated_usd": 0.000101},
+            {"estimated_usd": float("nan")},
+            {"estimated_usd": -0.01},
+            {"clock": lambda: CLOSE},
+            {"clock": lambda: NOON},
+            {"seed": 42},          # sealed 41..80
+            {"seed": 901},         # sealed smoke seed
+            {"seed": 1_140_010},   # sealed overnight seed
+            {"seats": 1},
+            {"seats": 7},
+            {"max_external_checkpoints": 0},
+        ):
+            with self.assertRaises((RuntimeError, ValueError), msg=str(bad_kwargs)):
+                self.run_trainer(
+                    service_factory=lambda _: self.fail("service opened past guard"),
+                    **bad_kwargs,
+                )
+
+        # CLI refuses sealed seed or outside-window start with exit code 2 and no traceback
+        for cli_args, fake_clock in (
+            (["--run-dir", str(self.directory / "cli1"), "--iterations", "1", "--seed", "42"], OPEN),
+            (["--run-dir", str(self.directory / "cli2"), "--iterations", "1"], NOON),
+        ):
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            fake_dt = SimpleNamespace(now=lambda _t=fake_clock: _t)
+            orig_dt = grpo.datetime
+            grpo.datetime = fake_dt  # type: ignore[assignment]
+            try:
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc = grpo.main(cli_args)
+                self.assertEqual(rc, 2)
+                self.assertIn("REFUSED", err_buf.getvalue())
+                if fake_clock == NOON:
+                    # Proves the injected clock (not the real wall clock) drove the refusal.
+                    self.assertIn("Training-window guard", err_buf.getvalue())
+                    self.assertIn("Current local time is 2026-11-28 12:00:00", err_buf.getvalue())
+            finally:
+                grpo.datetime = orig_dt
+
+    def test_tinker_backend_sdk_wiring_and_sft_kl_anchor(self) -> None:
+        # 1. Starting from a Stage 2A/2B CoT SFT checkpoint (multi-line checkpoints.jsonl)
+        sft_dir = self.directory / "sft_2b"
+        sft_dir.mkdir()
+        (sft_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "trainer": "train_inkling_cot_free",
+                    "base_model": grpo.BASE_MODEL,
+                    "lora_rank": 16,
+                }
+            )
+        )
+        (sft_dir / "checkpoints.jsonl").write_text(
+            json.dumps({"step": 10, "model": grpo.BASE_MODEL, "state_path": "tinker://sft/resume"})
+            + "\n"
+            + json.dumps({"step": 40, "model": grpo.BASE_MODEL, "state_path": "tinker://sft/final"})
+            + "\n"
+        )
+
+        fake_service = _FakeTinkerService()
+
+        def factory(model: str) -> grpo.TinkerBackend:
+            return grpo.TinkerBackend(
+                model,
+                service=fake_service,
+                sdk=_FakeSDK,
+                renderer_factory=lambda _name, tok: _FakeRenderer(tok),
+            )
+
+        def sdk_rollout(
+            policy: Any,
+            opponent: str,
+            deal: int,
+            hands: int,
+            rng: random.Random,
+            guard: Any,
+            *,
+            opponent_policy: Any = None,
+            seats: int = 2,
+        ) -> list[grpo.Hand]:
+            dec = policy('{"schema":"policy.v1"}', rng.randrange(1000), True)
+            if opponent == "self_play" and opponent_policy is not None:
+                opp_dec = opponent_policy('{"schema":"policy.v1"}', 7, False)
+                self.assertEqual(opp_dec.reference, [])
+            return [
+                grpo.Hand([dec], adjusted_bb=float(rng.choice([-2.0, 5.0])), seats=seats)
+                for _ in range(hands)
+            ]
+
+        res = self.run_trainer(
+            iterations=1,
+            sft_run=sft_dir,
+            service_factory=factory,
+            rollout_runner=sdk_rollout,
+        )
+        self.assertEqual(res["stopped"], "complete")
+        tc = fake_service.training_clients[0]
+        self.assertEqual(tc.loaded_from, "tinker://sft/final")
+        # KL reference MUST anchor to the SFT parent checkpoint, NOT raw base model!
+        self.assertEqual(fake_service.sampling_specs[0], {"model_path": "tinker://sft/final"})
+        batch, loss_fn = tc.fb_calls[0]
+        self.assertEqual(loss_fn, "importance_sampling")
+        self.assertTrue(all(isinstance(d, _FakeDatum) for d in batch))
+        self.assertEqual(
+            set(batch[0].loss_fn_inputs.keys()),
+            {"target_tokens", "logprobs", "advantages"},
+        )
+        self.assertEqual(batch[0].loss_fn_inputs["target_tokens"].dtype, "int64")
+        self.assertEqual(batch[0].loss_fn_inputs["advantages"].dtype, "float32")
+        self.assertTrue(fake_service.closed)
+
+        # Reject shortcut-poisoned Session 001 Step 140 checkpoint
+        (sft_dir / "checkpoints.jsonl").write_text(
+            json.dumps(
+                {
+                    "model": grpo.BASE_MODEL,
+                    "state_path": "tinker://e70a1d2c-1234/weights/000140",
+                }
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "Step 140"):
+            grpo.parent_checkpoint(sft_dir)
+
+        # Reject mismatched LoRA rank from server get_info()
+        bad_rank_service = _FakeTinkerService(override_rank=32)
+        with self.assertRaisesRegex(RuntimeError, "rank"):
+            grpo.run_training(
+                self.directory / "bad_rank",
+                iterations=1,
+                service_factory=lambda m: grpo.TinkerBackend(
+                    m,
+                    service=bad_rank_service,
+                    sdk=_FakeSDK,
+                    renderer_factory=lambda _n, tok: _FakeRenderer(tok),
+                ),
+                rollout_runner=sdk_rollout,
+                clock=lambda: OPEN,
+            )
+
+    def test_rolling_external_checkpoint_cap_and_self_play_snapshots(self) -> None:
+        summary = self.run_trainer(
+            iterations=5,
+            group_size=2,
+            hands=2,
+            seed=2_600_099,
+            max_external_checkpoints=2,
+        )
+        self.assertEqual(summary["step"], 5)
+        self.assertEqual(self.backend.saves, [1, 2, 3, 4, 5])
+        # With cap=2, checkpoints 1, 2, 3 are retired & deleted; only 4 and 5 remain
+        self.assertEqual(
+            self.backend.deleted,
+            [
+                "tinker://external/grpo-000001",
+                "tinker://external/grpo-000002",
+                "tinker://external/grpo-000003",
+            ],
+        )
+        ledger = [
+            json.loads(line)
+            for line in (self.directory / "checkpoints.jsonl").read_text().splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(ledger), 2)
+        self.assertEqual(ledger[-1]["name"], "final")
+        self.assertTrue(all(row["external"] for row in ledger))
+
+        # Idempotent re-run when already complete
+        again = self.run_trainer(
+            iterations=5,
+            group_size=2,
+            hands=2,
+            seed=2_600_099,
+            max_external_checkpoints=2,
+            service_factory=lambda _: self.fail("should not open service when complete"),
+        )
+        self.assertEqual(again["stopped"], "already_complete")
+
+        # Recipe change on resume is refused
+        with self.assertRaisesRegex(ValueError, "recipe"):
+            self.run_trainer(iterations=6, seed=2_600_100)
+
+        # Verify self-play passes frozen historical snapshot policy and crash-safe retire flushes
+        state_path = self.directory / "grpo-checkpoint.json"
+        saved_state = json.loads(state_path.read_text())
+        saved_state["retire"] = ["tinker://external/orphan-crash-ckpt"]
+        saved_state["pool"] = {
+            "varied": [100, 100],
+            "switching": [100, 100],
+            "adaptive": [100, 100],
+            "self_play": [0, 100],
+        }
+        state_path.write_text(json.dumps(saved_state))
+        resumed = self.run_trainer(
+            iterations=6,
+            group_size=2,
+            hands=2,
+            seed=2_600_099,
+            max_external_checkpoints=2,
+        )
+        self.assertEqual(resumed["step"], 6)
+        self.assertIn("tinker://external/orphan-crash-ckpt", self.backend.deleted)
+        self.assertTrue(
+            any(
+                opp == "self_play" and isinstance(opp_pol, tuple) and opp_pol[0] == "snapshot_policy"
+                for opp, _deal, opp_pol, _s in self.rollout_calls
+            )
+        )
+
+    def test_0530_cutoff_clean_exit_and_resume(self) -> None:
+        def cutoff_on_fourth_rollout(*args: Any, **kwargs: Any) -> list[grpo.Hand]:
+            tr = self.rollout(*args, **kwargs)
+            if len(self.rollout_calls) == 4:
+                self.now = CLOSE
+            return tr
+
+        first = self.run_trainer(rollout_runner=cutoff_on_fourth_rollout)
+        self.assertEqual(
+            first,
+            {
+                "exit_code": 0,
+                "stopped": "outside_training_window",
+                "step": 1,
+                "steps_run": 1,
+            },
+        )
+        self.assertEqual(len(self.backend.batches), 1)
+        interrupted_pair = self.rollout_calls[-1][:2]
+
+        metrics_rows = [
+            json.loads(line)
+            for line in (self.directory / "metrics.jsonl").read_text().splitlines()
+        ]
+        self.assertEqual(metrics_rows[-1]["event"], "window_closed")
+        self.assertEqual(metrics_rows[-1]["next_step"], 1)
+
+        # Next night at 23:30: resumes from external checkpoint 1 while keeping base KL anchor (None)
+        self.now = MIDNIGHT
+        second = self.run_trainer()
+        self.assertEqual(second["stopped"], "complete")
+        self.assertEqual(second["step"], 2)
+        self.assertEqual(second["steps_run"], 1)
+        self.assertEqual(
+            self.backend.loaded,
+            [(None, None), ("tinker://external/grpo-000001", None)],
+        )
+        self.assertEqual(self.rollout_calls[4][:2], interrupted_pair)
+
+        state = json.loads((self.directory / "grpo-checkpoint.json").read_text())
+        self.assertEqual(sum(v[1] for v in state["pool"].values()), 12)
+
+    def test_cutoff_after_gradient_discards_unapplied_step(self) -> None:
+        self.backend.backward = lambda _payloads: setattr(self, "now", CLOSE)  # type: ignore[method-assign]
+        summary = self.run_trainer()
+        self.assertEqual(summary["exit_code"], 0)
+        self.assertEqual(summary["stopped"], "outside_training_window")
+        self.assertEqual(summary["step"], 0)
+        self.assertEqual(self.backend.saves, [])
+        self.assertEqual(self.backend.calls, ["close"])
+
+    @unittest.skipUnless(grpo.BINARY.is_file(), "build poker-lab to exercise the real referee")
+    def test_real_rust_rollout_all_four_opponent_modes(self) -> None:
+        seen_streets: set[str] = set()
+
+        def passive_cot_policy(prompt_json: str, _seed: int, is_hero: bool) -> grpo.Decision:
+            payload = json.loads(prompt_json)
+            self.assertEqual(payload["schema"], "policy.v1")
+            self.assertIn("pricing_and_stacks", payload["facts"])
+            opp_key = "seat_1" if is_hero else "seat_0"
+            self.assertIn(opp_key, payload["hud"])
+            self.assertNotIn("seat_0" if is_hero else "seat_1", payload["hud"])
+            self.assertIn("recent_20", payload["hud"][opp_key])
+            state = payload["game_state"]
+            if is_hero:
+                seen_streets.add(state["street"])
+            legal = state["legal"]
+            act_name = "check" if legal["check"] else "call"
+            reply = f'<think>Play {act_name} using HUD.</think>\n{{"action":"{act_name}","amount":null}}'
+            return grpo.Decision(reply, [1, 2], [3, 4], [-0.1, -0.1], [-0.1, -0.1])
+
+        for idx, mode in enumerate(grpo.POOL):
+            hands = grpo.rust_rollout(
+                passive_cot_policy,
+                mode,
+                2_610_000 + idx,
+                2,
+                random.Random(idx),
+                lambda: None,
+                seats=2,
+            )
+            self.assertEqual(len(hands), 2, msg=mode)
+            for h in hands:
+                self.assertEqual(h.invalid, 0, msg=mode)
+                self.assertTrue(isinstance(h.reward(), float), msg=mode)
+                self.assertGreaterEqual(h.river_regret, 0.0, msg=mode)
+                self.assertGreaterEqual(h.turn_regret, 0.0, msg=mode)
+
+        self.assertEqual(seen_streets, {"preflop", "flop", "turn", "river"})
+
+        # Verify invalid output triggers Rust legal fallback and severe negative reward
+        def faulty_hero(prompt_json: str, _seed: int, is_hero: bool) -> grpo.Decision:
+            payload = json.loads(prompt_json)
+            legal = payload["game_state"]["legal"]
+            if is_hero and payload["hud"]["seat_1"]["session_total"]["stats"]["dealt"] == 1:
+                return grpo.Decision("not-json", [1], [2], [-0.5], [-0.5])
+            act_name = "check" if legal["check"] else "call"
+            return grpo.Decision(
+                f'{{"action":"{act_name}","amount":null}}', [1], [2], [-0.1], [-0.1]
+            )
+
+        fault_hands = grpo.rust_rollout(
+            faulty_hero, "self_play", 2_610_099, 2, random.Random(9), lambda: None
+        )
+        self.assertEqual(fault_hands[0].invalid, 0)
+        self.assertGreater(fault_hands[1].invalid, 0)
+        self.assertLess(fault_hands[1].reward(), -100.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

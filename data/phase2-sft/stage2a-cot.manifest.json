@@ -1,0 +1,29 @@
+{
+  "file": "data/phase2-sft/stage2a-cot.jsonl",
+  "input": "data/phase2-sft/pokerbench-train-sample.jsonl",
+  "max_class_share": 0.55,
+  "schema": "policy.v1",
+  "sha256": "11a98945d94bf55ce4b99b8ceac2b51379278473f1ab063fbb4385fb51df8598",
+  "stage": "stage2a",
+  "stats": {
+    "by_action": {
+      "call": 820,
+      "check": 946,
+      "fold": 816,
+      "raise_to": 1742
+    },
+    "by_source": {
+      "pokerbench_train": 4324
+    },
+    "by_street": {
+      "river": 2500,
+      "turn": 1824
+    },
+    "rejected": {
+      "board size 0 does not match street turn": 363,
+      "board size 3 does not match street turn": 312,
+      "duplicates": 1
+    },
+    "total": 4324
+  }
+}

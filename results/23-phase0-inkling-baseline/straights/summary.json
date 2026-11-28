@@ -1,0 +1,1236 @@
+{
+  "arms": {
+    "base_low": {
+      "by_category": {
+        "best_five": {
+          "flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 19,
+            "category_accuracy": 0.9,
+            "category_correct": 18,
+            "fully_correct": 18,
+            "predicted_categories": {
+              "high_card": 18,
+              "straight": 2
+            },
+            "total": 20,
+            "valid_answer": 20
+          },
+          "pair": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 17,
+            "category_accuracy": 0.9,
+            "category_correct": 18,
+            "fully_correct": 16,
+            "predicted_categories": {
+              "high_card": 2,
+              "straight": 18
+            },
+            "total": 20,
+            "valid_answer": 20
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "two_pair": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          }
+        },
+        "combined": {
+          "flush": {
+            "best_five_correct": 2,
+            "category_accuracy": 1,
+            "category_correct": 2,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "flush": 2
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 35,
+            "category_accuracy": 0.9166666666666666,
+            "category_correct": 33,
+            "fully_correct": 33,
+            "predicted_categories": {
+              "high_card": 33,
+              "straight": 3
+            },
+            "total": 36,
+            "valid_answer": 36
+          },
+          "pair": {
+            "best_five_correct": 16,
+            "category_accuracy": 1,
+            "category_correct": 16,
+            "fully_correct": 16,
+            "predicted_categories": {
+              "pair": 16
+            },
+            "total": 16,
+            "valid_answer": 16
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 30,
+            "category_accuracy": 0.9444444444444444,
+            "category_correct": 34,
+            "fully_correct": 29,
+            "predicted_categories": {
+              "high_card": 2,
+              "straight": 34
+            },
+            "total": 36,
+            "valid_answer": 36
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 2,
+            "category_accuracy": 1,
+            "category_correct": 2,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "trips": 2
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "two_pair": {
+            "best_five_correct": 12,
+            "category_accuracy": 1,
+            "category_correct": 12,
+            "fully_correct": 12,
+            "predicted_categories": {
+              "two_pair": 12
+            },
+            "total": 12,
+            "valid_answer": 12
+          }
+        },
+        "session004_dev": {
+          "flush": {
+            "best_five_correct": 2,
+            "category_accuracy": 1,
+            "category_correct": 2,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "flush": 2
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 16,
+            "category_accuracy": 0.9375,
+            "category_correct": 15,
+            "fully_correct": 15,
+            "predicted_categories": {
+              "high_card": 15,
+              "straight": 1
+            },
+            "total": 16,
+            "valid_answer": 16
+          },
+          "pair": {
+            "best_five_correct": 16,
+            "category_accuracy": 1,
+            "category_correct": 16,
+            "fully_correct": 16,
+            "predicted_categories": {
+              "pair": 16
+            },
+            "total": 16,
+            "valid_answer": 16
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 13,
+            "category_accuracy": 1,
+            "category_correct": 16,
+            "fully_correct": 13,
+            "predicted_categories": {
+              "straight": 16
+            },
+            "total": 16,
+            "valid_answer": 16
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 2,
+            "category_accuracy": 1,
+            "category_correct": 2,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "trips": 2
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "two_pair": {
+            "best_five_correct": 12,
+            "category_accuracy": 1,
+            "category_correct": 12,
+            "fully_correct": 12,
+            "predicted_categories": {
+              "two_pair": 12
+            },
+            "total": 12,
+            "valid_answer": 12
+          }
+        }
+      },
+      "completed": 104,
+      "finish_reasons": {
+        "stop": 104
+      },
+      "mean_latency_ms": 14180.121278846154
+    },
+    "base_none": {
+      "by_category": {
+        "best_five": {
+          "flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 5,
+            "category_accuracy": 0.3,
+            "category_correct": 6,
+            "fully_correct": 4,
+            "predicted_categories": {
+              "flush": 5,
+              "high_card": 6,
+              "straight": 8,
+              "two_pair": 1
+            },
+            "total": 20,
+            "valid_answer": 19
+          },
+          "pair": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 6,
+            "category_accuracy": 0.5,
+            "category_correct": 10,
+            "fully_correct": 5,
+            "predicted_categories": {
+              "flush": 3,
+              "high_card": 7,
+              "straight": 10
+            },
+            "total": 20,
+            "valid_answer": 20
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "two_pair": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          }
+        },
+        "combined": {
+          "flush": {
+            "best_five_correct": 1,
+            "category_accuracy": 0.5,
+            "category_correct": 1,
+            "fully_correct": 1,
+            "predicted_categories": {
+              "flush": 1,
+              "straight": 1
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 10,
+            "category_accuracy": 0.3611111111111111,
+            "category_correct": 13,
+            "fully_correct": 7,
+            "predicted_categories": {
+              "flush": 10,
+              "high_card": 13,
+              "straight": 11,
+              "straight_flush": 1,
+              "two_pair": 1
+            },
+            "total": 36,
+            "valid_answer": 34
+          },
+          "pair": {
+            "best_five_correct": 1,
+            "category_accuracy": 0.125,
+            "category_correct": 2,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "flush": 4,
+              "high_card": 3,
+              "pair": 2,
+              "straight": 3,
+              "trips": 1,
+              "two_pair": 3
+            },
+            "total": 16,
+            "valid_answer": 15
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 7,
+            "category_accuracy": 0.3888888888888889,
+            "category_correct": 14,
+            "fully_correct": 6,
+            "predicted_categories": {
+              "flush": 5,
+              "high_card": 14,
+              "straight": 14,
+              "straight_flush": 2,
+              "two_pair": 1
+            },
+            "total": 36,
+            "valid_answer": 34
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 1,
+            "category_accuracy": 0.5,
+            "category_correct": 1,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "full_house": 1,
+              "trips": 1
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "two_pair": {
+            "best_five_correct": 4,
+            "category_accuracy": 0.5,
+            "category_correct": 6,
+            "fully_correct": 3,
+            "predicted_categories": {
+              "flush": 2,
+              "full_house": 2,
+              "high_card": 1,
+              "straight": 1,
+              "two_pair": 6
+            },
+            "total": 12,
+            "valid_answer": 12
+          }
+        },
+        "session004_dev": {
+          "flush": {
+            "best_five_correct": 1,
+            "category_accuracy": 0.5,
+            "category_correct": 1,
+            "fully_correct": 1,
+            "predicted_categories": {
+              "flush": 1,
+              "straight": 1
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 5,
+            "category_accuracy": 0.4375,
+            "category_correct": 7,
+            "fully_correct": 3,
+            "predicted_categories": {
+              "flush": 5,
+              "high_card": 7,
+              "straight": 3,
+              "straight_flush": 1
+            },
+            "total": 16,
+            "valid_answer": 15
+          },
+          "pair": {
+            "best_five_correct": 1,
+            "category_accuracy": 0.125,
+            "category_correct": 2,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "flush": 4,
+              "high_card": 3,
+              "pair": 2,
+              "straight": 3,
+              "trips": 1,
+              "two_pair": 3
+            },
+            "total": 16,
+            "valid_answer": 15
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 1,
+            "category_accuracy": 0.25,
+            "category_correct": 4,
+            "fully_correct": 1,
+            "predicted_categories": {
+              "flush": 2,
+              "high_card": 7,
+              "straight": 4,
+              "straight_flush": 2,
+              "two_pair": 1
+            },
+            "total": 16,
+            "valid_answer": 14
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 1,
+            "category_accuracy": 0.5,
+            "category_correct": 1,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "full_house": 1,
+              "trips": 1
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "two_pair": {
+            "best_five_correct": 4,
+            "category_accuracy": 0.5,
+            "category_correct": 6,
+            "fully_correct": 3,
+            "predicted_categories": {
+              "flush": 2,
+              "full_house": 2,
+              "high_card": 1,
+              "straight": 1,
+              "two_pair": 6
+            },
+            "total": 12,
+            "valid_answer": 12
+          }
+        }
+      },
+      "completed": 104,
+      "finish_reasons": {
+        "stop": 104
+      },
+      "mean_latency_ms": 1469.6347692307693
+    },
+    "step140_low": {
+      "by_category": {
+        "best_five": {
+          "flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 2,
+            "category_accuracy": 0.9,
+            "category_correct": 18,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "flush": 2,
+              "high_card": 18
+            },
+            "total": 20,
+            "valid_answer": 19
+          },
+          "pair": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 2,
+            "category_accuracy": 0,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "flush": 3,
+              "high_card": 17
+            },
+            "total": 20,
+            "valid_answer": 20
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "two_pair": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          }
+        },
+        "combined": {
+          "flush": {
+            "best_five_correct": 0,
+            "category_accuracy": 0,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "high_card": 1,
+              "pair": 1
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 6,
+            "category_accuracy": 0.9444444444444444,
+            "category_correct": 34,
+            "fully_correct": 6,
+            "predicted_categories": {
+              "flush": 2,
+              "high_card": 34
+            },
+            "total": 36,
+            "valid_answer": 35
+          },
+          "pair": {
+            "best_five_correct": 3,
+            "category_accuracy": 0.5625,
+            "category_correct": 9,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "flush": 3,
+              "pair": 9,
+              "trips": 1,
+              "two_pair": 3
+            },
+            "total": 16,
+            "valid_answer": 15
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 5,
+            "category_accuracy": 0.05555555555555555,
+            "category_correct": 2,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "flush": 3,
+              "high_card": 30,
+              "pair": 1,
+              "straight": 2
+            },
+            "total": 36,
+            "valid_answer": 36
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 1,
+            "category_accuracy": 1,
+            "category_correct": 2,
+            "fully_correct": 1,
+            "predicted_categories": {
+              "trips": 2
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "two_pair": {
+            "best_five_correct": 8,
+            "category_accuracy": 0.75,
+            "category_correct": 9,
+            "fully_correct": 8,
+            "predicted_categories": {
+              "flush": 1,
+              "high_card": 2,
+              "two_pair": 9
+            },
+            "total": 12,
+            "valid_answer": 12
+          }
+        },
+        "session004_dev": {
+          "flush": {
+            "best_five_correct": 0,
+            "category_accuracy": 0,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "high_card": 1,
+              "pair": 1
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 4,
+            "category_accuracy": 1,
+            "category_correct": 16,
+            "fully_correct": 4,
+            "predicted_categories": {
+              "high_card": 16
+            },
+            "total": 16,
+            "valid_answer": 16
+          },
+          "pair": {
+            "best_five_correct": 3,
+            "category_accuracy": 0.5625,
+            "category_correct": 9,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "flush": 3,
+              "pair": 9,
+              "trips": 1,
+              "two_pair": 3
+            },
+            "total": 16,
+            "valid_answer": 15
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 3,
+            "category_accuracy": 0.125,
+            "category_correct": 2,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "high_card": 13,
+              "pair": 1,
+              "straight": 2
+            },
+            "total": 16,
+            "valid_answer": 16
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 1,
+            "category_accuracy": 1,
+            "category_correct": 2,
+            "fully_correct": 1,
+            "predicted_categories": {
+              "trips": 2
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "two_pair": {
+            "best_five_correct": 8,
+            "category_accuracy": 0.75,
+            "category_correct": 9,
+            "fully_correct": 8,
+            "predicted_categories": {
+              "flush": 1,
+              "high_card": 2,
+              "two_pair": 9
+            },
+            "total": 12,
+            "valid_answer": 12
+          }
+        }
+      },
+      "completed": 104,
+      "finish_reasons": {
+        "stop": 104
+      },
+      "mean_latency_ms": 1869.320798076923
+    },
+    "step140_none": {
+      "by_category": {
+        "best_five": {
+          "flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 2,
+            "category_accuracy": 0.9,
+            "category_correct": 18,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "flush": 2,
+              "high_card": 18
+            },
+            "total": 20,
+            "valid_answer": 20
+          },
+          "pair": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 1,
+            "category_accuracy": 0,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "flush": 4,
+              "high_card": 16
+            },
+            "total": 20,
+            "valid_answer": 20
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "two_pair": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          }
+        },
+        "combined": {
+          "flush": {
+            "best_five_correct": 0,
+            "category_accuracy": 0.5,
+            "category_correct": 1,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "flush": 1,
+              "high_card": 1
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 5,
+            "category_accuracy": 0.9444444444444444,
+            "category_correct": 34,
+            "fully_correct": 5,
+            "predicted_categories": {
+              "flush": 2,
+              "high_card": 34
+            },
+            "total": 36,
+            "valid_answer": 36
+          },
+          "pair": {
+            "best_five_correct": 2,
+            "category_accuracy": 0.5625,
+            "category_correct": 9,
+            "fully_correct": 1,
+            "predicted_categories": {
+              "flush": 2,
+              "high_card": 3,
+              "pair": 9,
+              "trips": 1,
+              "two_pair": 1
+            },
+            "total": 16,
+            "valid_answer": 15
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 2,
+            "category_accuracy": 0,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "flush": 4,
+              "high_card": 31,
+              "pair": 1
+            },
+            "total": 36,
+            "valid_answer": 36
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 2,
+            "category_accuracy": 1,
+            "category_correct": 2,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "trips": 2
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "two_pair": {
+            "best_five_correct": 9,
+            "category_accuracy": 0.8333333333333334,
+            "category_correct": 10,
+            "fully_correct": 9,
+            "predicted_categories": {
+              "flush": 1,
+              "high_card": 1,
+              "two_pair": 10
+            },
+            "total": 12,
+            "valid_answer": 12
+          }
+        },
+        "session004_dev": {
+          "flush": {
+            "best_five_correct": 0,
+            "category_accuracy": 0.5,
+            "category_correct": 1,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "flush": 1,
+              "high_card": 1
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "full_house": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "high_card": {
+            "best_five_correct": 3,
+            "category_accuracy": 1,
+            "category_correct": 16,
+            "fully_correct": 3,
+            "predicted_categories": {
+              "high_card": 16
+            },
+            "total": 16,
+            "valid_answer": 16
+          },
+          "pair": {
+            "best_five_correct": 2,
+            "category_accuracy": 0.5625,
+            "category_correct": 9,
+            "fully_correct": 1,
+            "predicted_categories": {
+              "flush": 2,
+              "high_card": 3,
+              "pair": 9,
+              "trips": 1,
+              "two_pair": 1
+            },
+            "total": 16,
+            "valid_answer": 15
+          },
+          "quads": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "straight": {
+            "best_five_correct": 1,
+            "category_accuracy": 0,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {
+              "high_card": 15,
+              "pair": 1
+            },
+            "total": 16,
+            "valid_answer": 16
+          },
+          "straight_flush": {
+            "best_five_correct": 0,
+            "category_accuracy": null,
+            "category_correct": 0,
+            "fully_correct": 0,
+            "predicted_categories": {},
+            "total": 0,
+            "valid_answer": 0
+          },
+          "trips": {
+            "best_five_correct": 2,
+            "category_accuracy": 1,
+            "category_correct": 2,
+            "fully_correct": 2,
+            "predicted_categories": {
+              "trips": 2
+            },
+            "total": 2,
+            "valid_answer": 2
+          },
+          "two_pair": {
+            "best_five_correct": 9,
+            "category_accuracy": 0.8333333333333334,
+            "category_correct": 10,
+            "fully_correct": 9,
+            "predicted_categories": {
+              "flush": 1,
+              "high_card": 1,
+              "two_pair": 10
+            },
+            "total": 12,
+            "valid_answer": 12
+          }
+        }
+      },
+      "completed": 104,
+      "finish_reasons": {
+        "stop": 104
+      },
+      "mean_latency_ms": 1772.4153365384616
+    }
+  },
+  "expected_per_arm": 104
+}

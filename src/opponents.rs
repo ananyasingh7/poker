@@ -771,8 +771,7 @@ impl SwitchingBot {
         Self::from_agents(first.agent(), second.agent(), config)
     }
     pub fn from_archetypes(first: Archetype, second: Archetype, config: SwitchConfig) -> Self {
-        let first = first.with_seed_if_unset(config.seed ^ 0xa11c_e001);
-        let second = second.with_seed_if_unset(config.seed ^ 0xb0b0_e002);
+        let (first, second) = SwitchingSpec::new(first, second, config).resolved_archetypes();
         Self::from_agents(first.agent(), second.agent(), config)
     }
     pub fn from_agents(
@@ -2086,6 +2085,22 @@ impl Archetype {
             _ => Ok(()),
         }
     }
+    /// Parses a CLI archetype name (`tight`, `loose`, `aggressive`, `station`, `overfolder`,
+    /// `solid`, `adaptive`, `adaptive_bot`, or `gto_proxy`), seeding parameterized bots with `seed`.
+    pub fn parse_cli(name: &str, seed: u64) -> Result<Self, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "tight" => Ok(Self::Style(Style::Tight)),
+            "loose" => Ok(Self::Style(Style::Loose)),
+            "aggressive" => Ok(Self::Style(Style::Aggressive)),
+            "station" => Ok(Self::Style(Style::Station)),
+            "overfolder" => Ok(Self::Style(Style::Overfolder)),
+            "solid" => Ok(Self::Style(Style::Solid)),
+            "adaptive" => Ok(Self::Style(Style::Adaptive)),
+            "adaptive_bot" => Ok(Self::AdaptiveBot(AdaptiveConfig::seeded(seed))),
+            "gto_proxy" => Ok(Self::GtoProxy { seed }),
+            other => Err(format!("unknown opponent archetype '{other}'")),
+        }
+    }
 }
 
 /// Serializable specification for a [`SwitchingBot`] seat in experiment manifests or CLI configs.
@@ -2162,25 +2177,47 @@ impl SwitchingSpec {
         }
     }
     pub fn describe(&self) -> String {
+        if self.first == self.second {
+            return format!(
+                "Plays {} throughout the session ({})",
+                self.first.name(),
+                self.first.describe()
+            );
+        }
         if self.config.transition_hands == 0 {
             format!(
-                "Plays {} for the first {} hands, then switches to {}.",
+                "Plays {} for hands 1..={} ({}) and switches on hand {} to {} ({})",
                 self.first.name(),
                 self.config.switch_hand,
-                self.second.name()
+                self.first.describe(),
+                self.config.switch_hand + 1,
+                self.second.name(),
+                self.second.describe()
             )
         } else {
             format!(
-                "Plays {} for the first {} hands, then ramps linearly over {} hands to {}.",
+                "Plays {} for hands 1..={} ({}), then ramps linearly over {} hands to {} ({})",
                 self.first.name(),
                 self.config.switch_hand,
+                self.first.describe(),
                 self.config.transition_hands,
-                self.second.name()
+                self.second.name(),
+                self.second.describe()
             )
         }
     }
+    /// Resolves fallback seeds on `first` and `second` identically for live play and offline grading.
+    pub fn resolved_archetypes(&self) -> (Archetype, Archetype) {
+        (
+            self.first
+                .with_seed_if_unset(self.config.seed ^ 0xa11c_e001),
+            self.second
+                .with_seed_if_unset(self.config.seed ^ 0xb0b0_e002),
+        )
+    }
     pub fn build(&self) -> SwitchingBot {
-        SwitchingBot::from_archetypes(self.first, self.second, self.config)
+        let (first, second) = self.resolved_archetypes();
+        SwitchingBot::from_agents(first.agent(), second.agent(), self.config)
     }
     pub fn agent(&self) -> Box<dyn Agent> {
         Box::new(self.build())
@@ -2217,6 +2254,59 @@ impl SeatSpec {
         match self {
             Self::Static(a) => a.validate(),
             Self::Switching(s) => s.validate(),
+        }
+    }
+    /// Parses a CLI seat assignment (`SEAT:ARCHETYPE` or `SEAT:FIRST->SECOND@HAND[+TRANSITION]`),
+    /// salting deterministic bot/switch seeds from `(session_seed, seat)`.
+    pub fn parse_cli(text: &str, session_seed: u64) -> Result<(usize, Self), String> {
+        let (seat_str, body) = text.split_once(':').ok_or_else(|| {
+            format!(
+                "invalid seat spec '{text}': expected SEAT:ARCHETYPE or SEAT:FIRST->SECOND@HAND[+TRANSITION]"
+            )
+        })?;
+        let seat: usize = seat_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid seat index in '{text}'"))?;
+        let salt = session_seed ^ ((seat as u64) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if let Some((pair, schedule)) = body.split_once('@') {
+            let (first_str, second_str) = pair.split_once("->").ok_or_else(|| {
+                format!("invalid switching spec '{text}': expected FIRST->SECOND@HAND[+TRANSITION]")
+            })?;
+            let (switch_hand, transition_hands) = match schedule.split_once('+') {
+                Some((hand_str, trans_str)) => (
+                    hand_str
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid switch hand in '{text}'"))?,
+                    trans_str
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid transition hands in '{text}'"))?,
+                ),
+                None => (
+                    schedule
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid switch hand in '{text}'"))?,
+                    0,
+                ),
+            };
+            let first = Archetype::parse_cli(first_str, salt ^ 0xa11c_e001)?;
+            let second = Archetype::parse_cli(second_str, salt ^ 0xb0b0_e002)?;
+            let spec = Self::Switching(SwitchingSpec::gradual(
+                first,
+                second,
+                switch_hand,
+                transition_hands,
+                salt,
+            ));
+            spec.validate()?;
+            Ok((seat, spec))
+        } else {
+            let spec = Self::Static(Archetype::parse_cli(body, salt)?);
+            spec.validate()?;
+            Ok((seat, spec))
         }
     }
 }

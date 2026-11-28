@@ -854,3 +854,224 @@ impl SwitchingErrExt for SwitchingBot {
         b.decide(v).is_err()
     }
 }
+
+#[test]
+fn cli_seat_spec_parser_handles_static_abrupt_and_gradual_switching_specs() {
+    let (seat, abrupt) = SeatSpec::parse_cli("1:station->overfolder@40", 777).unwrap();
+    assert_eq!(seat, 1);
+    assert_eq!(abrupt.label(), "station->overfolder@40");
+
+    let (seat60, abrupt60) = SeatSpec::parse_cli("1:tight->aggressive@60", 777).unwrap();
+    assert_eq!(seat60, 1);
+    assert_eq!(abrupt60.label(), "tight->aggressive@60");
+
+    let (seat_grad, gradual) = SeatSpec::parse_cli("5:tight->adaptive_bot@60+20", 777).unwrap();
+    assert_eq!(seat_grad, 5);
+    assert_eq!(gradual.label(), "tight->adaptive_bot@60+20");
+
+    let (seat_static, gto) = SeatSpec::parse_cli("4:gto_proxy", 777).unwrap();
+    assert_eq!(seat_static, 4);
+    assert_eq!(gto.label(), "gto_proxy");
+
+    // Deterministic seeding from (session_seed, seat).
+    assert_eq!(
+        SeatSpec::parse_cli("5:tight->adaptive_bot@60+20", 777).unwrap(),
+        SeatSpec::parse_cli("5:tight->adaptive_bot@60+20", 777).unwrap()
+    );
+    assert_ne!(
+        SeatSpec::parse_cli("5:tight->adaptive_bot@60+20", 777).unwrap(),
+        SeatSpec::parse_cli("5:tight->adaptive_bot@60+20", 778).unwrap()
+    );
+
+    assert!(SeatSpec::parse_cli("bad_spec", 1).is_err());
+    assert!(SeatSpec::parse_cli("x:station", 1).is_err());
+    assert!(SeatSpec::parse_cli("1:station@40", 1).is_err());
+    assert!(SeatSpec::parse_cli("1:station->unknown@40", 1).is_err());
+    assert!(SeatSpec::parse_cli("1:station->overfolder@abc", 1).is_err());
+    assert!(SeatSpec::parse_cli("1:station->overfolder@40+xyz", 1).is_err());
+}
+
+#[test]
+fn analyze_grades_switching_and_adaptive_seat_specs_with_varied_field_across_120_hands() {
+    use poker_lab::{
+        analyze,
+        openrouter::{Config, Opponents},
+        opponents::Variation,
+        river,
+    };
+    // 1. Full 120-hand 6-max Phase 1 study lineup (abrupt + gradual SwitchingBots + varied field):
+    // verifies all 6 twenty-hand segments and exact river grading across pre- and post-switch hands.
+    let mut config = Config {
+        model: "test/model".into(),
+        seats: 6,
+        model_seat: 0,
+        hands: 120,
+        seed: 3_000_001,
+        opponents: Opponents::Mixed,
+        opponent_field: vec![
+            Style::Station,
+            Style::Loose,
+            Style::Solid,
+            Style::Adaptive,
+            Style::Tight,
+        ],
+        opponent_variation: Variation {
+            personalities: true,
+            mixing: 0.1,
+            random_field: false,
+        },
+        reset_stacks: true,
+        ..Config::default()
+    };
+    config.seat_specs.insert(
+        1,
+        SeatSpec::Switching(SwitchingSpec::station_to_overfolder(40, 42)),
+    );
+    config.seat_specs.insert(
+        2,
+        SeatSpec::Switching(SwitchingSpec::gradual(
+            Style::Tight,
+            Style::Aggressive,
+            60,
+            20,
+            99,
+        )),
+    );
+    config.validate().unwrap();
+
+    let specs = config.effective_seat_specs();
+    assert!(specs[0].is_none());
+    assert!(specs[1..].iter().all(Option::is_some));
+
+    let mut agents: Vec<Box<dyn Agent>> = specs
+        .iter()
+        .map(|spec| {
+            spec.as_ref()
+                .map_or_else(|| Style::Solid.agent(), SeatSpec::agent)
+        })
+        .collect();
+    let mut session = Session::new(6, config.seed).unwrap();
+    session.reset_stacks = true;
+    let records: Vec<Record> = (0..config.hands)
+        .map(|_| session.next_hand(&mut agents).unwrap().record)
+        .collect();
+
+    let dir = std::env::temp_dir().join(format!(
+        "poker-lab-switching-analyze-120-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    poker_lab::private_fs::create_dir(&dir).unwrap();
+    let lines: Vec<String> = records
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap())
+        .collect();
+    std::fs::write(dir.join("evaluator.jsonl"), lines.join("\n") + "\n").unwrap();
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::json!({ "config": serde_json::to_value(&config).unwrap() }).to_string(),
+    )
+    .unwrap();
+
+    let report = analyze::directory_graded(&dir, true, false).unwrap();
+    assert_eq!(report["river_grade_errors"], serde_json::json!([]));
+    let model = &report["model_style_by_condition"][0];
+    assert!(model["river_graded"].as_u64().unwrap() > 0);
+    let win_row = report["win_rates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["label"] == "test/model")
+        .unwrap();
+    assert_eq!(win_row["by_segment"].as_array().unwrap().len(), 6);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. River + Turn grading (`--turn` and `--decisions --turn`) with `SwitchingBot`,
+    // `AdaptiveBot`, and `GtoProxy` seats on a compact 3-player session so debug `cargo test` stays fast.
+    let mut turn_cfg = Config {
+        model: "test/model".into(),
+        seats: 3,
+        model_seat: 0,
+        hands: 12,
+        seed: 3_000_002,
+        opponents: Opponents::Mixed,
+        reset_stacks: true,
+        ..Config::default()
+    };
+    turn_cfg.seat_specs.insert(
+        1,
+        SeatSpec::Switching(SwitchingSpec::gradual(
+            Style::Station,
+            Archetype::AdaptiveBot(AdaptiveConfig {
+                seed: 77,
+                equity_samples: 12,
+                ..AdaptiveConfig::default()
+            }),
+            4,
+            4,
+            77,
+        )),
+    );
+    turn_cfg
+        .seat_specs
+        .insert(2, SeatSpec::Static(Archetype::GtoProxy { seed: 123 }));
+    turn_cfg.validate().unwrap();
+    let turn_specs = turn_cfg.effective_seat_specs();
+    let mut turn_agents: Vec<Box<dyn Agent>> = turn_specs
+        .iter()
+        .map(|spec| {
+            spec.as_ref().map_or_else(
+                || Box::new(Scripted::Caller) as Box<dyn Agent>,
+                SeatSpec::agent,
+            )
+        })
+        .collect();
+    let mut turn_session = Session::new(3, turn_cfg.seed).unwrap();
+    turn_session.reset_stacks = true;
+    let turn_records: Vec<Record> = (0..turn_cfg.hands)
+        .map(|_| turn_session.next_hand(&mut turn_agents).unwrap().record)
+        .collect();
+
+    let grades = river::grade_session_specs(&turn_records, &turn_specs, &[0], true).unwrap();
+    assert!(grades.iter().any(|g| g.street == Street::River));
+    assert!(grades.iter().any(|g| g.street == Street::Turn));
+    assert!(grades.iter().all(|g| g.best_value + 1e-9 >= g.chosen_value));
+
+    let turn_dir = std::env::temp_dir().join(format!(
+        "poker-lab-switching-analyze-turn-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    poker_lab::private_fs::create_dir(&turn_dir).unwrap();
+    let turn_lines: Vec<String> = turn_records
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap())
+        .collect();
+    std::fs::write(
+        turn_dir.join("evaluator.jsonl"),
+        turn_lines.join("\n") + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        turn_dir.join("manifest.json"),
+        serde_json::json!({ "config": serde_json::to_value(&turn_cfg).unwrap() }).to_string(),
+    )
+    .unwrap();
+
+    let turn_report = analyze::directory_graded(&turn_dir, true, true).unwrap();
+    assert_eq!(turn_report["river_grade_errors"], serde_json::json!([]));
+    let turn_model = &turn_report["model_style_by_condition"][0];
+    assert!(turn_model["river_graded"].as_u64().unwrap() > 0);
+    assert!(turn_model["turn_graded"].as_u64().unwrap() > 0);
+
+    let rows = analyze::decisions_with_turn(&turn_dir, true).unwrap();
+    assert!(rows.iter().any(|r| r["river"].is_object()));
+    assert!(rows.iter().any(|r| r["turn"].is_object()));
+    let _ = std::fs::remove_dir_all(&turn_dir);
+}

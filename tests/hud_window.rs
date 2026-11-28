@@ -112,8 +112,7 @@ fn tracker_session_totals_match_the_legacy_memory_stats() {
     let mut tracker = HudTracker::default();
     let mut memory = Memory::default();
     for seed in 1..=5 {
-        let mut agents: [Box<dyn Agent>; 2] =
-            [Box::new(Scripted::Raiser), Box::new(Overfolder)];
+        let mut agents: [Box<dyn Agent>; 2] = [Box::new(Scripted::Raiser), Box::new(Overfolder)];
         let played = play(Rules::default(), vec![200; 2], 1, seed, &mut agents).unwrap();
         let view = played.private_views[0].last().unwrap();
         tracker.observe(view);

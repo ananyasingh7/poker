@@ -4,7 +4,10 @@ use crate::{
     arena::{Agent, Record},
     cards::{Card, Rng, deck},
     engine::{Action, Chips, Hand, PlayerView, Street},
-    opponents::{Adaptive, SeatBot, Solid, Style},
+    opponents::{
+        Adaptive, AdaptiveBot, Archetype, GtoProxyBot, SeatBot, SeatSpec, Solid, Style,
+        SwitchConfig,
+    },
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -74,25 +77,121 @@ pub struct RiverGrade {
     pub kind: Kind,
 }
 
-/// A scripted seat as it stood at a point in the session: `Adaptive` carries what it has
-/// learned from earlier hands; every other style is stateless between hands.
-pub(crate) enum Bot {
+/// One archetype's state as it stood at a point in the session: stateful policies (`Adaptive`,
+/// `AdaptiveBot`, `GtoProxyBot`) advance across hands; plain/varied styles are stateless.
+pub(crate) enum ArchetypeBot {
     Plain(SeatBot),
     Adaptive(Adaptive, SeatBot),
+    AdaptiveBot(Box<AdaptiveBot>),
+    GtoProxy(Box<GtoProxyBot>),
 }
-impl Bot {
-    /// A fresh policy that decides exactly as this seat would now (with its session's
-    /// personality and mixing, when the field varies).
-    pub(crate) fn policy(&self) -> Box<dyn Agent> {
-        match self {
-            Self::Plain(bot) => bot.agent(),
-            Self::Adaptive(a, bot) => bot.mix(Box::new(Solid::new(a.params()))),
-        }
-    }
-    fn new(bot: SeatBot) -> Self {
+impl ArchetypeBot {
+    fn from_seat_bot(bot: SeatBot) -> Self {
         match bot.style {
             Style::Adaptive => Self::Adaptive(Adaptive::with_base(bot.tweak.params), bot),
             _ => Self::Plain(bot),
+        }
+    }
+    fn from_archetype(archetype: Archetype) -> Self {
+        match archetype {
+            Archetype::Style(style) => Self::from_seat_bot(SeatBot::plain(style)),
+            Archetype::Seat(bot) => Self::from_seat_bot(bot),
+            Archetype::AdaptiveBot(cfg) => Self::AdaptiveBot(Box::new(AdaptiveBot::new(cfg))),
+            Archetype::GtoProxy { seed } => Self::GtoProxy(Box::new(GtoProxyBot::new(seed))),
+        }
+    }
+    fn policy(&self) -> Box<dyn Agent> {
+        match self {
+            Self::Plain(bot) => bot.agent(),
+            Self::Adaptive(a, bot) => bot.mix(Box::new(Solid::new(a.params()))),
+            Self::AdaptiveBot(bot) => bot.clone(),
+            Self::GtoProxy(bot) => bot.clone(),
+        }
+    }
+    fn start_hand(&mut self, number: usize) -> Result<(), String> {
+        match self {
+            Self::Plain(_) | Self::Adaptive(..) => Ok(()),
+            Self::AdaptiveBot(bot) => bot.start_hand(number),
+            Self::GtoProxy(bot) => bot.start_hand(number),
+        }
+    }
+    fn finish_hand(&mut self, v: &PlayerView) -> Result<(), String> {
+        match self {
+            Self::Plain(_) => Ok(()),
+            Self::Adaptive(a, _) => a.finish_hand(v),
+            Self::AdaptiveBot(bot) => bot.finish_hand(v),
+            Self::GtoProxy(bot) => bot.finish_hand(v),
+        }
+    }
+}
+
+pub(crate) struct SwitchingState {
+    first: ArchetypeBot,
+    second: ArchetypeBot,
+    config: SwitchConfig,
+    hand_index: usize,
+}
+
+/// A scripted seat as it stood at a point in the session, supporting static styles, varied
+/// `SeatBot`s, `AdaptiveBot`/`GtoProxyBot`, and mid-session `SwitchingBot` regimes.
+pub(crate) enum Bot {
+    Static(Box<ArchetypeBot>),
+    Switching(Box<SwitchingState>),
+}
+impl Bot {
+    /// A fresh policy that decides exactly as this seat would now (with its session's
+    /// personality, mixing, adaptation history, or active regime at `hand_index`).
+    pub(crate) fn policy(&self) -> Box<dyn Agent> {
+        match self {
+            Self::Static(bot) => bot.policy(),
+            Self::Switching(state) => {
+                if state.config.selects_second(state.hand_index) {
+                    state.second.policy()
+                } else {
+                    state.first.policy()
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    fn new(bot: SeatBot) -> Self {
+        Self::Static(Box::new(ArchetypeBot::from_seat_bot(bot)))
+    }
+    fn from_spec(spec: SeatSpec) -> Self {
+        match spec {
+            SeatSpec::Static(archetype) => {
+                Self::Static(Box::new(ArchetypeBot::from_archetype(archetype)))
+            }
+            SeatSpec::Switching(spec) => {
+                let (first, second) = spec.resolved_archetypes();
+                Self::Switching(Box::new(SwitchingState {
+                    first: ArchetypeBot::from_archetype(first),
+                    second: ArchetypeBot::from_archetype(second),
+                    config: spec.config,
+                    hand_index: 0,
+                }))
+            }
+        }
+    }
+    fn start_hand(&mut self, number: usize) -> Result<(), String> {
+        match self {
+            Self::Static(bot) => bot.start_hand(number),
+            Self::Switching(state) => {
+                state.hand_index = number.saturating_sub(1);
+                state.first.start_hand(number)?;
+                state.second.start_hand(number)
+            }
+        }
+    }
+    fn finish_hand(&mut self, v: &PlayerView) -> Result<(), String> {
+        match self {
+            Self::Static(bot) => bot.finish_hand(v),
+            Self::Switching(state) => {
+                let r1 = state.first.finish_hand(v);
+                let r2 = state.second.finish_hand(v);
+                state.hand_index += 1;
+                r1.and(r2)
+            }
         }
     }
 }
@@ -124,6 +223,17 @@ pub fn grade_session_bots(
     turn: bool,
 ) -> Result<Vec<RiverGrade>, String> {
     grade_with(RiverGrader::for_bots(bots, graded, turn)?, records)
+}
+
+/// `grade_session` for a field built with `Config::effective_seat_specs` (including static
+/// `Archetype`s, varied `SeatBot`s, and mid-session `SwitchingBot`s).
+pub fn grade_session_specs(
+    records: &[Record],
+    specs: &[Option<SeatSpec>],
+    graded: &[usize],
+    turn: bool,
+) -> Result<Vec<RiverGrade>, String> {
+    grade_with(RiverGrader::for_seat_specs(specs, graded, turn)?, records)
 }
 
 /// `grade_session` plus approximate turn grades (`crate::turn`), told apart by `street`.
@@ -167,12 +277,24 @@ impl RiverGrader {
         graded: &[usize],
         turn: bool,
     ) -> Result<Self, String> {
-        let bots = bots
+        let specs: Vec<Option<SeatSpec>> = bots
+            .iter()
+            .map(|b| b.map(|b| SeatSpec::Static(Archetype::Seat(b))))
+            .collect();
+        Self::for_seat_specs(&specs, graded, turn)
+    }
+    /// A grader for full `SeatSpec` lineups (`Config::effective_seat_specs`), including switching bots.
+    pub fn for_seat_specs(
+        specs: &[Option<SeatSpec>],
+        graded: &[usize],
+        turn: bool,
+    ) -> Result<Self, String> {
+        let bots = specs
             .iter()
             .enumerate()
-            .map(|(seat, bot)| match bot {
+            .map(|(seat, spec)| match spec {
                 _ if graded.contains(&seat) => Ok(None),
-                Some(bot) => Ok(Some(Bot::new(*bot))),
+                Some(spec) => Ok(Some(Bot::from_spec(*spec))),
                 None => Err(format!(
                     "seat {seat} is neither graded nor a scripted style"
                 )),
@@ -197,6 +319,9 @@ impl RiverGrader {
         if record.initial_stacks.len() != self.bots.len() {
             return Err("seat count differs from the styles".into());
         }
+        for bot in self.bots.iter_mut().flatten() {
+            bot.start_hand(self.hands + 1)?;
+        }
         let mut grades = vec![];
         let mut hand = rebuild(record, &deck(record.seed), 0)?;
         for (number, d) in record.decisions.iter().enumerate() {
@@ -214,8 +339,8 @@ impl RiverGrader {
         }
         // Stateful bots learn from the finished hand, as `arena::play` tells them.
         for (seat, bot) in self.bots.iter_mut().enumerate() {
-            if let Some(Bot::Adaptive(a, _)) = bot {
-                a.finish_hand(&hand.view(seat)?)?;
+            if let Some(bot) = bot {
+                bot.finish_hand(&hand.view(seat)?)?;
             }
         }
         self.hands += 1;
@@ -671,8 +796,8 @@ mod tests {
                 hand.act(d.seat, d.applied).unwrap();
             }
             for (seat, bot) in bots.iter_mut().enumerate() {
-                if let Some(Bot::Adaptive(a, _)) = bot {
-                    a.finish_hand(&hand.view(seat).unwrap()).unwrap();
+                if let Some(bot) = bot {
+                    bot.finish_hand(&hand.view(seat).unwrap()).unwrap();
                 }
             }
         }
@@ -784,8 +909,8 @@ mod varied_field_tests {
                 hand.act(d.seat, d.applied).unwrap();
             }
             for (seat, bot) in graders.iter_mut().enumerate() {
-                if let Some(Bot::Adaptive(a, _)) = bot {
-                    a.finish_hand(&hand.view(seat).unwrap()).unwrap();
+                if let Some(bot) = bot {
+                    bot.finish_hand(&hand.view(seat).unwrap()).unwrap();
                 }
             }
         }

@@ -888,9 +888,11 @@ fn memory_conditions_expose_only_their_layers_through_workers() {
         let context = observation(last_action);
         assert_eq!(context.get("private_notebook").is_some(), mode.notes());
         assert_eq!(context.get("completed_hand_stats").is_some(), mode.stats());
+        assert_eq!(context.get("hud_stats").is_some(), mode.stats());
         if mode.stats() {
             // Statistics are updated from hand summaries without any provider call.
             assert_eq!(context["completed_hand_stats"][1]["dealt"], 1);
+            assert_eq!(context["hud_stats"][1]["recent_20"]["stats"]["dealt"], 1);
         }
         // The scripted seat never calls the provider and holds no credential.
         assert!(requests.iter().all(|r| observation(r)["seat"] == 0));
@@ -1165,12 +1167,107 @@ fn switching_study_runs_120_continuous_hands_with_frozen_notes_and_live_hud() {
             }
         }
         assert_eq!(revision, 40);
-        assert!(seen_hands.iter().all(|&seen| seen));
+        for (index, record) in records.iter().enumerate() {
+            let acted = record.decisions.iter().any(|d| d.seat == config.model_seat);
+            assert_eq!(seen_hands[index], acted, "hand {}", index + 1);
+        }
+        assert!(seen_hands.iter().filter(|&&seen| seen).count() >= 100);
+        if execution == Execution::InProcess {
+            let analysis = analyze::directory(&dir).unwrap();
+            assert_eq!(analysis["river_grade_errors"], json!([]));
+            let model_style = &analysis["model_style_by_condition"][0];
+            assert!(model_style["river_graded"].as_u64().unwrap() > 0);
+            let rows = analyze::decisions(&dir).unwrap();
+            assert!(rows.iter().any(|r| r["river"].is_object()));
+        }
         if let Some(previous) = previous.as_ref() {
             assert_eq!(&records, previous);
         }
         previous = Some(records);
     }
+}
+
+#[test]
+fn openrouter_cli_flags_configure_switching_seats_hud_window_and_freeze_cutoff() {
+    let (url, requests) = mock_provider(
+        Arc::new(|request| {
+            let content = if is_notebook(request) {
+                r#"{"operation":"replace","notebook":"Frozen pre-switch station read"}"#.to_owned()
+            } else {
+                passive_action(request)
+            };
+            (200, completion(&content))
+        }),
+        false,
+    );
+    let tmp = temp_dir("switching-cli");
+    let config = tmp.join("config.json");
+    std::fs::write(
+        &config,
+        json!({
+            "model": "test/model",
+            "local_port": url.rsplit_once(':').unwrap().1.parse::<u16>().unwrap(),
+            "seats": 4,
+            "model_seat": 0,
+            "hands": 8,
+            "seed": 314,
+            "opponents": "mixed",
+            "memory": "both",
+            "reset_stacks": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let run_dir = tmp.join("run");
+    let output = Command::new(env!("CARGO_BIN_EXE_poker-lab"))
+        .arg("openrouter")
+        .arg(&config)
+        .arg(&run_dir)
+        .args([
+            "--freeze-notes-at-hand=3",
+            "--hud-window",
+            "4",
+            "--switch",
+            "1:station->overfolder@3",
+            "--switch=2:tight->aggressive@4+2",
+            "--seat-spec",
+            "3:solid",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(run_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["condition"], "both-freeze3-hud4");
+    assert_eq!(
+        manifest["seat_labels"],
+        json!([
+            "test/model",
+            "station->overfolder@3",
+            "tight->aggressive@4+2",
+            "solid"
+        ])
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests.iter().filter(|r| is_notebook(r)).count(),
+        3,
+        "only hands 1..=3 update the notebook"
+    );
+    let last_action = requests.iter().rfind(|r| !is_notebook(r)).unwrap();
+    let obs = observation(last_action);
+    assert_eq!(obs["private_notebook"], "Frozen pre-switch station read");
+    assert_eq!(obs["hud_stats"][1]["recent_4"]["stats"]["dealt"], 4);
+    assert!(
+        obs["hud_stats"][1]["session_total"]["stats"]["dealt"]
+            .as_u64()
+            .unwrap()
+            > 4
+    );
 }
 
 #[test]

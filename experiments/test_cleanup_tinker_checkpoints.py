@@ -13,6 +13,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import experiments.cleanup_tinker_checkpoints as cleanup_module
 from experiments.cleanup_tinker_checkpoints import (
@@ -305,14 +306,7 @@ class MainCliTests(unittest.TestCase):
     def test_live_listing_is_read_only_and_saves_snapshot(self) -> None:
         save_path = Path(self.temp_dir.name) / "snapshot.json"
         live_records = [record(f"{RUN_OTHER}/weights/000020", size_bytes=7)]
-        original_reexec = cleanup_module.reexec_with_training_env_if_needed
-        cleanup_module.reexec_with_training_env_if_needed = lambda repo_root, argv: None
-        try:
-            exit_code, stdout, _, fake = run_main(
-                ["--live", "--save-listing", str(save_path)], records=live_records
-            )
-        finally:
-            cleanup_module.reexec_with_training_env_if_needed = original_reexec
+        exit_code, stdout, _, fake = run_main(["--live", "--save-listing", str(save_path)], records=live_records)
         self.assertEqual(exit_code, EXIT_OK)
         self.assertEqual(fake.calls, [])
         self.assertIn("live Tinker listing (read-only)", stdout)
@@ -324,16 +318,62 @@ class MainCliTests(unittest.TestCase):
             record(f"{RUN_OTHER}/weights/000020", size_bytes=7),
             record(f"{RUN_E70}/weights/000140", size_bytes=7),
         ]
-        original_reexec = cleanup_module.reexec_with_training_env_if_needed
-        cleanup_module.reexec_with_training_env_if_needed = lambda repo_root, argv: None
-        try:
+        exit_code, _, _, fake = run_main(["--live", "--execute", "--confirm-human-approval"], records=live_records)
+        self.assertEqual(exit_code, EXIT_OK)
+        self.assertEqual(fake.calls, [tinker_path(f"{RUN_OTHER}/weights/000020")])
+
+    def test_injected_fakes_never_trigger_reexec_or_subprocess(self) -> None:
+        """Injected fakes must stay in-process: no re-exec into the training env and no subprocess at all."""
+        live_records = [record(f"{RUN_OTHER}/weights/000020", size_bytes=7)]
+        with mock.patch.object(cleanup_module, "reexec_with_training_env_if_needed") as reexec, mock.patch(
+            "subprocess.run", side_effect=AssertionError("subprocess.run must not be called")
+        ):
             exit_code, _, _, fake = run_main(
                 ["--live", "--execute", "--confirm-human-approval"], records=live_records
             )
-        finally:
-            cleanup_module.reexec_with_training_env_if_needed = original_reexec
         self.assertEqual(exit_code, EXIT_OK)
+        reexec.assert_not_called()
         self.assertEqual(fake.calls, [tinker_path(f"{RUN_OTHER}/weights/000020")])
+
+    def test_offline_execute_with_default_factories_reexecs_before_any_output(self) -> None:
+        """System python cannot import tinker: --list-json --execute must delegate, not crash or print twice."""
+        with mock.patch.object(cleanup_module, "reexec_with_training_env_if_needed", return_value=EXIT_FAILURE) as reexec:
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                exit_code = main(
+                    ["--list-json", str(self.listing_path), "--execute", "--confirm-human-approval"]
+                )
+        self.assertEqual(exit_code, EXIT_FAILURE)
+        reexec.assert_called_once()
+        self.assertEqual(stdout.getvalue(), "")
+
+    def test_offline_dry_run_with_default_factories_never_reexecs(self) -> None:
+        with mock.patch.object(cleanup_module, "reexec_with_training_env_if_needed") as reexec:
+            with contextlib.redirect_stdout(io.StringIO()):
+                exit_code = main(["--list-json", str(self.listing_path)])
+        self.assertEqual(exit_code, EXIT_OK)
+        reexec.assert_not_called()
+
+    def test_delete_client_factory_failure_reports_cleanly_and_deletes_nothing(self) -> None:
+        def broken_factory():
+            raise RuntimeError("no SDK here")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            exit_code = main(
+                ["--list-json", str(self.listing_path), "--execute", "--confirm-human-approval"],
+                delete_fn_factory=broken_factory,
+            )
+        self.assertEqual(exit_code, EXIT_FAILURE)
+        self.assertIn("could not create delete client", stderr.getvalue())
+
+    def test_no_source_argument_defaults_to_live_read_only_listing(self) -> None:
+        live_records = [record(f"{RUN_OTHER}/weights/000020", size_bytes=7)]
+        exit_code, stdout, _, fake = run_main([], records=live_records)
+        self.assertEqual(exit_code, EXIT_OK)
+        self.assertEqual(fake.calls, [])
+        self.assertIn("live Tinker listing (read-only)", stdout)
+        self.assertIn("DRY RUN", stdout)
 
 
 class LoaderTests(unittest.TestCase):
@@ -355,6 +395,35 @@ class LoaderTests(unittest.TestCase):
         path.write_text(json.dumps([{"tinker_path": "tinker://x", "size_bytes": "big"}]))
         with self.assertRaises(ValueError):
             load_records_from_json(path)
+
+    def test_rejects_bool_size(self) -> None:
+        for bad_value in (True, False):
+            with self.subTest(size_bytes=bad_value):
+                path = self.root / "bool_size.json"
+                path.write_text(json.dumps([{"tinker_path": "tinker://x", "size_bytes": bad_value}]))
+                with self.assertRaises(ValueError):
+                    load_records_from_json(path)
+
+    def test_rejects_negative_size(self) -> None:
+        path = self.root / "negative_size.json"
+        path.write_text(json.dumps([{"tinker_path": "tinker://x", "size_bytes": -1}]))
+        with self.assertRaises(ValueError):
+            load_records_from_json(path)
+
+    def test_accepts_null_and_zero_size(self) -> None:
+        path = self.root / "null_zero.json"
+        path.write_text(
+            json.dumps(
+                [
+                    {"tinker_path": "tinker://x", "size_bytes": None},
+                    {"tinker_path": "tinker://y", "size_bytes": 0},
+                ]
+            )
+        )
+        self.assertEqual(
+            load_records_from_json(path),
+            [CheckpointRecord("tinker://x", None), CheckpointRecord("tinker://y", 0)],
+        )
 
 
 class ImmutabilityTests(unittest.TestCase):

@@ -171,8 +171,11 @@ def load_records_from_json(json_path: Path) -> list[CheckpointRecord]:
         if not isinstance(item, dict) or not isinstance(item.get("tinker_path"), str):
             raise ValueError(f"{json_path}: entry {index} lacks a string 'tinker_path'")
         size_bytes = item.get("size_bytes")
-        if size_bytes is not None and not isinstance(size_bytes, int):
-            raise ValueError(f"{json_path}: entry {index} has a non-integer 'size_bytes'")
+        # bool is a subclass of int in Python, so exclude it explicitly.
+        if size_bytes is not None and (
+            isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0
+        ):
+            raise ValueError(f"{json_path}: entry {index} has a non-integer or negative 'size_bytes'")
         records.append(CheckpointRecord(tinker_path=item["tinker_path"], size_bytes=size_bytes))
     return records
 
@@ -253,9 +256,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Plan cleanup of intermediate Tinker checkpoints. Dry run unless both approval flags are given."
     )
-    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group = parser.add_mutually_exclusive_group(required=False)
     source_group.add_argument("--list-json", type=Path, metavar="FILE", help="offline listing JSON (no SDK, no network)")
-    source_group.add_argument("--live", action="store_true", help="read-only live listing via the Tinker SDK")
+    source_group.add_argument(
+        "--live",
+        action="store_true",
+        help="read-only live listing via the Tinker SDK (the default when --list-json is omitted)",
+    )
     parser.add_argument("--save-listing", type=Path, metavar="FILE", help="with --live: save the raw listing as JSON")
     parser.add_argument("--execute", action="store_true", help="request deletion (also needs --confirm-human-approval)")
     parser.add_argument(
@@ -301,12 +308,18 @@ def main(
         return EXIT_REFUSED
 
     will_execute = args.execute and args.confirm_human_approval
+    use_live_listing = args.live or args.list_json is None
 
-    if args.live:
+    # Re-exec only when both SDK-facing functions are the real defaults. Injected fakes must never be
+    # dropped by a re-exec into the training env, so any injection keeps this run in-process.
+    uses_default_sdk = live_fetcher is fetch_live_records and delete_fn_factory is make_live_delete_fn
+    if uses_default_sdk and (use_live_listing or will_execute):
         repo_root = Path(__file__).resolve().parent.parent
         delegated_exit = reexec_with_training_env_if_needed(repo_root, argv_list)
         if delegated_exit is not None:
             return delegated_exit
+
+    if use_live_listing:
         try:
             records = live_fetcher()
         except Exception as error:
@@ -335,7 +348,13 @@ def main(
         return EXIT_OK
 
     try:
-        result = execute_deletions(plan.candidates, delete_fn_factory())
+        delete_fn = delete_fn_factory()
+    except Exception as error:
+        print(f"error: could not create delete client; nothing was deleted: {error}", file=sys.stderr)
+        return EXIT_FAILURE
+
+    try:
+        result = execute_deletions(plan.candidates, delete_fn)
     except ProtectedCheckpointError as error:
         print(f"ABORTED: {error}", file=sys.stderr)
         return EXIT_FAILURE

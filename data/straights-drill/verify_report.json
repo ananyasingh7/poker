@@ -1,0 +1,87 @@
+{
+  "category_counts": {
+    "high_card": 400,
+    "pair": 400,
+    "straight": 400
+  },
+  "deals_grouped": 1200,
+  "deals_with_both_rows": 1200,
+  "distinct_top_board_ranks": 8,
+  "generated_number_types": {
+    "bet_bb:float": 1200,
+    "pot_bb:float": 1200
+  },
+  "hand_read_category_label_counts": {
+    "high_card/lose": 400,
+    "pair/lose": 400,
+    "straight/win": 400
+  },
+  "held_out_deal_counts": {
+    "phase0_best_five": 40,
+    "phase0_session004_hand": 64,
+    "release_challenge_288": 192
+  },
+  "held_out_union": 296,
+  "hole_board_match_counts": {
+    "0": 600,
+    "1": 600
+  },
+  "informational_overlap": {
+    "session004_dev_combined_deals": 64,
+    "step140_train_deals": 1276,
+    "with_generated": 0,
+    "with_generated_step140_train": 0
+  },
+  "label_mismatches_vs_independent_evaluator": {},
+  "overlap_with_each_held_out_set": {
+    "phase0_best_five": 0,
+    "phase0_session004_hand": 0,
+    "release_challenge_288": 0
+  },
+  "overlap_with_held_out_union": 0,
+  "pricing_action_by_hand_result": {
+    "lose/bet": 504,
+    "lose/check": 296,
+    "win/bet": 400
+  },
+  "row_kinds": {
+    "cards_only": 1200,
+    "hand_read": 1200
+  },
+  "rows": 2400,
+  "schema_failures": {},
+  "step140_number_types": {
+    "pot_bb:int": 3840
+  },
+  "step140_system_prompt_count": {
+    "cards_only": 1,
+    "hand_read": 1,
+    "plain": 1,
+    "table": 1
+  },
+  "straight_draw_misses": 400,
+  "straight_hole_board_matches": {
+    "hole_board_match_0": 200,
+    "hole_board_match_ge1": 200
+  },
+  "top_board_rank_counts": {
+    "7": 162,
+    "8": 174,
+    "9": 141,
+    "A": 123,
+    "J": 151,
+    "K": 135,
+    "Q": 139,
+    "T": 175
+  },
+  "top_board_ranks_feasible_for_unpaired_straight_free_board": [
+    "7",
+    "8",
+    "9",
+    "T",
+    "J",
+    "Q",
+    "K",
+    "A"
+  ]
+}

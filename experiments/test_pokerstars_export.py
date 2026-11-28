@@ -563,9 +563,23 @@ class CliTests(unittest.TestCase):
             self.assertIn("PokerStars Hand #7191089600892374487", text)
 
     def test_main_reports_bad_input_via_exit_code(self):
+        import contextlib
+        import io
+
         with tempfile.TemporaryDirectory() as folder:
             missing = Path(folder) / "nope.jsonl"
-            self.assertEqual(pse.main([str(missing)]), 2)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = pse.main([str(missing)])
+            self.assertEqual(code, 2)
+            self.assertIn(f"input file not found: {missing}", stderr.getvalue())
+            # The same handling applies to gzip inputs.
+            missing_gz = Path(folder) / "nope.jsonl.gz"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = pse.main([str(missing_gz)])
+            self.assertEqual(code, 2)
+            self.assertIn(f"input file not found: {missing_gz}", stderr.getvalue())
 
     def test_gzip_end_to_end(self):
         with tempfile.TemporaryDirectory() as folder:

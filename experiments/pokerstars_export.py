@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import os
 import sys
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -199,6 +200,8 @@ def _plural(rank: int) -> str:
 
 def read_records(path: str) -> list[dict]:
     """Read hand records from JSON / JSONL / .jsonl.gz (or a list of records)."""
+    if not os.path.exists(path):
+        raise ExportError(f"input file not found: {path}")
     if str(path).endswith(".gz"):
         with gzip.open(path, "rt", encoding="utf-8") as handle:
             text = handle.read()

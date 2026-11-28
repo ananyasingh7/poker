@@ -1877,5 +1877,714 @@ def config_from_args_for_test(args):
     return arena_mod.config_from_args(args)
 
 
+# ---------------------------------------------------------------------------
+# Multi-human table: per-seat tokens, privacy, shot clocks, reconnect, exports
+# ---------------------------------------------------------------------------
+
+def _drive_multi_human_arena(
+    arena: Arena,
+    hands: int,
+    policy=None,
+    max_steps: int = 30000,
+) -> None:
+    """Drive a multi-human arena for ``hands`` completed hands."""
+    steps = 0
+    arena.next_hand()
+    while arena.hands_played < hands and steps < max_steps:
+        steps += 1
+        if arena.table.hand_over:
+            arena.next_hand()
+            continue
+        turn = arena.table.next_to_act()
+        if turn is None:
+            raise AssertionError(
+                f"stuck: street={arena.table.street} "
+                f"needs_action={sorted(arena.table.needs_action)}")
+        seat = arena.table.seats[turn]
+        if seat.kind == "human":
+            legal = arena.table.legal_actions(turn)
+            if policy is not None:
+                action, amount = policy(arena, turn, legal)
+            elif legal.get("call"):
+                action, amount = "call", None
+            elif legal.get("call_allin"):
+                action, amount = "call_allin", None
+            else:
+                action, amount = "check", None
+            arena.apply_human_action(turn, action, amount)
+            continue
+        arena.step()
+    if arena.hands_played < hands:
+        raise AssertionError(
+            f"arena did not reach {hands} hands within {max_steps} steps")
+
+
+def _hidden_tokens_for_viewer(arena: Arena, viewer_idx: int) -> set:
+    """Cards dealt to non-viewer, non-revealed seats (minus board & viewer)."""
+    board = _board_tokens(arena)
+    own = {card_str(c) for c in arena.table.seats[viewer_idx].hole}
+    hidden = set()
+    for i, seat in enumerate(arena.table.seats):
+        if i != viewer_idx and i not in arena.table.revealed_seats:
+            hidden |= {card_str(c) for c in seat.hole}
+    return hidden - board - own
+
+
+@contextmanager
+def _running_multi_web(arena: Arena, seat_tokens=None):
+    server = build_web_server(arena, port=0, seat_tokens=seat_tokens)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+class MultiHumanConfigAndTokenTests(unittest.TestCase):
+    def test_human_seats_counts_one_through_five(self):
+        parser = arena_mod.build_arg_parser()
+        for count in range(1, 6):
+            with self.subTest(count=count):
+                args = parser.parse_args(["--human-seats", str(count)])
+                config = arena_mod.config_from_args(args)
+                arena = Arena(config)
+                self.assertEqual(len(arena.human_indices), count)
+                self.assertEqual(arena.table.n(), count + 1)
+                self.assertEqual(len(arena.seat_tokens), count)
+                tokens = list(arena.seat_tokens.values())
+                self.assertEqual(len(set(tokens)), count)
+                for idx in arena.human_indices:
+                    tok = arena.seat_tokens[idx]
+                    self.assertGreaterEqual(len(tok), 32)
+                    self.assertEqual(arena.token_for_seat(idx), tok)
+                    self.assertEqual(
+                        arena.token_for_seat(arena.table.seats[idx].name), tok)
+                    self.assertEqual(arena.seat_for_token(tok), idx)
+                self.assertIsNone(arena.seat_for_token("wrong-token"))
+                self.assertIsNone(arena.seat_for_token(""))
+                self.assertIsNone(arena.seat_for_token(None))
+                if count == 1:
+                    self.assertEqual(
+                        [s.name for s in arena.table.seats],
+                        ["hero", "Inkling"])
+                    self.assertEqual(arena.hero_token, arena.seat_tokens[0])
+                else:
+                    expected = [f"hero_{k}" for k in range(1, count + 1)] + [
+                        "Inkling"
+                    ]
+                    self.assertEqual(
+                        [s.name for s in arena.table.seats], expected)
+
+    def test_explicit_seat_indices_and_mixed_lineups(self):
+        parser = arena_mod.build_arg_parser()
+
+        # Standalone comma-separated indices: seats 0 and 2 are humans, 1 is AI.
+        cfg1 = arena_mod.config_from_args(
+            parser.parse_args(["--human-seats", "0,2"]))
+        a1 = Arena(cfg1)
+        self.assertEqual(a1.human_indices, [0, 2])
+        self.assertEqual(
+            [s.name for s in a1.table.seats], ["hero_1", "Inkling", "hero_2"])
+
+        # Explicit indices overlaid onto an explicit --seats bot/Inkling lineup.
+        cfg2 = arena_mod.config_from_args(parser.parse_args([
+            "--seats", "tight,inkling,lag,calling_station",
+            "--human-seats", "0,2",
+        ]))
+        a2 = Arena(cfg2)
+        self.assertEqual(a2.human_indices, [0, 2])
+        self.assertEqual(
+            [s.name for s in a2.table.seats],
+            ["hero_1", "Inkling", "hero_2", "calling_station"])
+
+        # Single explicit non-zero human seat index via --human-seat-indices.
+        cfg3 = arena_mod.config_from_args(parser.parse_args([
+            "--seats", "tight,inkling,lag",
+            "--human-seat-indices", "2",
+        ]))
+        a3 = Arena(cfg3)
+        self.assertEqual(a3.human_indices, [2])
+        self.assertEqual(a3.hero_idx, 2)
+        self.assertEqual(
+            [s.name for s in a3.table.seats], ["tight", "Inkling", "hero"])
+
+        # Count combined with explicit non-human --seats lineup.
+        cfg4 = arena_mod.config_from_args(parser.parse_args([
+            "--seats", "inkling,tight,lag",
+            "--human-seats", "2",
+        ]))
+        a4 = Arena(cfg4)
+        self.assertEqual(
+            [s.name for s in a4.table.seats],
+            ["hero_1", "hero_2", "Inkling", "tight", "lag"])
+
+        # Named human seats and duplicate scripted bot disambiguation.
+        cfg5 = ArenaConfig(
+            seat_kinds=[
+                "human:Alice", "inkling", "human:Bob", "tight", "tight"
+            ])
+        a5 = Arena(cfg5)
+        self.assertEqual(
+            [s.name for s in a5.table.seats],
+            ["Alice", "Inkling", "Bob", "tight_1", "tight_2"])
+
+        # --human-names CLI option.
+        cfg6 = arena_mod.config_from_args(parser.parse_args([
+            "--human-seats", "3", "--human-names", "Alice,Bob,Carol",
+        ]))
+        a6 = Arena(cfg6)
+        self.assertEqual(
+            [s.name for s in a6.table.seats],
+            ["Alice", "Bob", "Carol", "Inkling"])
+
+    def test_invalid_multi_human_configs_and_tokens_rejected(self):
+        parser = arena_mod.build_arg_parser()
+        bad_cli = (
+            ["--human-seats", "0"],
+            ["--human-seats", "6"],
+            ["--human-seats", "-1"],
+            ["--human-seats", "0,6"],
+            ["--human-seats", "1,1"],
+            ["--human-seats", "many"],
+            ["--human-seat-indices", "2,2"],
+            ["--human-seat-indices", "9"],
+            ["--human-seats", "2", "--human-seat-indices", "0"],
+        )
+        for argv in bad_cli:
+            with self.subTest(argv=argv), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                parser.parse_args(argv)
+
+        # Out-of-range index for explicit 3-seat lineup.
+        with self.assertRaises(ValueError):
+            ArenaConfig(
+                seat_kinds=["tight", "inkling", "lag"], human_seats=[3])
+        # Overwriting the only Inkling seat with a human seat.
+        with self.assertRaises(ValueError):
+            Arena(ArenaConfig(
+                seat_kinds=["tight", "inkling", "lag"], human_seats=[1]))
+        # Exceeding 6-max table limit.
+        with self.assertRaises(ValueError):
+            ArenaConfig(
+                seat_kinds=["inkling", "tight", "lag", "calling_station"],
+                human_seats=3)
+        # Conflicting human position in seat_kinds vs human_seats indices.
+        with self.assertRaises(ValueError):
+            ArenaConfig(
+                seat_kinds=["human", "inkling", "tight"], human_seats=[2])
+        # Duplicate custom human names.
+        with self.assertRaises(ValueError):
+            Arena(ArenaConfig(human_seats=2, human_names=["Same", "Same"]))
+        # Duplicate explicit seat tokens.
+        with self.assertRaises(ValueError):
+            Arena(ArenaConfig(human_seats=2, seat_tokens=["dup", "dup"]))
+        # Token assigned to a non-human seat.
+        with self.assertRaises(ValueError):
+            Arena(ArenaConfig(human_seats=2, seat_tokens={2: "tok-inkling"}))
+        # Passing a single seat_token to build_web_server on a multi-human table.
+        multi_arena = Arena(ArenaConfig(human_seats=2))
+        with self.assertRaises(ValueError):
+            build_web_server(multi_arena, port=0, seat_token="only-one")
+
+    def test_web_main_prints_distinct_per_seat_urls_and_single_human_compat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Multi-human web startup prints one unique #token= URL per seat.
+            out_multi = io.StringIO()
+            with mock.patch.object(
+                ThreadingHTTPServer, "serve_forever",
+                side_effect=KeyboardInterrupt,
+            ), contextlib.redirect_stdout(out_multi):
+                rc = arena_mod.main([
+                    "--ui", "web", "--port", "0",
+                    "--human-seats", "3",
+                    "--out", str(Path(tmp) / "multi"),
+                ])
+            self.assertEqual(rc, 0)
+            multi_txt = out_multi.getvalue()
+            tokens_found = _re.findall(r"#token=([A-Za-z0-9_\-]+)", multi_txt)
+            self.assertEqual(len(tokens_found), 3)
+            self.assertEqual(len(set(tokens_found)), 3)
+            for label in ("Seat 1 (hero_1):", "Seat 2 (hero_2):",
+                          "Seat 3 (hero_3):"):
+                self.assertIn(label, multi_txt)
+
+            # Single-human web startup keeps backward-compatible output.
+            out_single = io.StringIO()
+            with mock.patch.object(
+                ThreadingHTTPServer, "serve_forever",
+                side_effect=KeyboardInterrupt,
+            ), contextlib.redirect_stdout(out_single):
+                rc = arena_mod.main([
+                    "--ui", "web", "--port", "0",
+                    "--out", str(Path(tmp) / "single"),
+                ])
+            self.assertEqual(rc, 0)
+            single_txt = out_single.getvalue()
+            self.assertIn("Inkling Live Arena: http://127.0.0.1:", single_txt)
+            self.assertEqual(
+                len(_re.findall(r"#token=([A-Za-z0-9_\-]+)", single_txt)), 1)
+
+
+class MultiHumanCardPrivacyTests(unittest.TestCase):
+    def test_five_human_six_max_http_and_engine_privacy_every_step(self):
+        """5 humans + Inkling: at every decision point, every human token sees
+        ONLY its own hole cards (plus showdown cards, if any), never another
+        human's or Inkling's hidden cards."""
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            config = ArenaConfig(
+                human_seats=5, seed=19, endpoint=endpoint,
+                model="inkling:free", decision_timeout=5.0,
+                out_dir=tmp, shot_clock_secs=0.0)
+            arena = Arena(config)
+            self.assertEqual(len(arena.human_indices), 5)
+            # Multi-human build_web_server enforces per-seat tokens by default.
+            with _running_multi_web(arena) as base:
+                # Missing and wrong tokens are rejected on a multi-human server.
+                status, _ = _http(base, "/api/state")
+                self.assertEqual(status, 403)
+                status, _ = _http(base, "/api/state", token="bad-token")
+                self.assertEqual(status, 403)
+
+                checked_states = 0
+                for hand_idx in range(3):
+                    arena.next_hand()
+                    while not arena.table.hand_over:
+                        for h_idx in arena.human_indices:
+                            hidden = _hidden_tokens_for_viewer(arena, h_idx)
+                            seat = arena.table.seats[h_idx]
+                            tok = arena.seat_tokens[h_idx]
+
+                            eng = arena.table.public_state(h_idx)
+                            self.assertEqual(eng["viewer"], seat.name)
+                            self.assertEqual(
+                                eng["viewer_hole"], cards_str(seat.hole))
+                            self.assertFalse(
+                                _card_tokens(eng) & hidden,
+                                f"engine leaked hidden cards to {seat.name}")
+
+                            # Header auth and query-param auth both isolate seat.
+                            path = (
+                                "/api/state" if hand_idx % 2 == 0
+                                else f"/api/state?token={tok}"
+                            )
+                            hdr_tok = tok if hand_idx % 2 == 0 else None
+                            status, raw = _http(base, path, token=hdr_tok)
+                            self.assertEqual(status, 200)
+                            http_state = json.loads(raw)
+                            self.assertEqual(http_state["viewer"], seat.name)
+                            self.assertEqual(
+                                http_state["viewer_hole"], cards_str(seat.hole))
+                            self.assertFalse(
+                                _card_tokens(http_state) & hidden,
+                                f"HTTP leaked hidden cards to {seat.name}")
+                            checked_states += 1
+
+                        turn = arena.table.next_to_act()
+                        if turn in arena.seat_tokens:
+                            legal = arena.table.legal_actions(turn)
+                            # Have seat 0 fold on hand 1, seat 2 fold on hand 2
+                            # so folded-human privacy is exercised too.
+                            if hand_idx == 1 and turn == 0 and legal["fold"]:
+                                arena.apply_human_action(turn, "fold")
+                            elif hand_idx == 2 and turn == 2 and legal["fold"]:
+                                arena.apply_human_action(turn, "fold")
+                            elif legal["check"]:
+                                arena.apply_human_action(turn, "check")
+                            else:
+                                arena.apply_human_action(turn, "call")
+                        else:
+                            arena.step()
+                self.assertGreater(checked_states, 30)
+
+    def test_folded_human_cards_never_revealed_after_fold_win_or_showdown(self):
+        config = ArenaConfig(
+            human_seats=3, human_names=["Alice", "Bob", "Carol"],
+            seed=23, shot_clock_secs=0.0)
+        arena = Arena(config)
+
+        # Hand 1: everyone folds to one player -> fold-win reveals NO cards.
+        arena.start_hand()
+        turn = arena.table.next_to_act()
+        arena.table.apply_action(turn, "raise", 300)
+        while not arena.table.hand_over:
+            nxt = arena.table.next_to_act()
+            arena.table.apply_action(nxt, "fold")
+        self.assertEqual(arena.table.revealed_seats, set())
+        for viewer_idx in arena.human_indices:
+            view = arena.table.public_state(viewer_idx)
+            for i, s in enumerate(view["seats"]):
+                if i == viewer_idx:
+                    self.assertEqual(
+                        s["hole"], cards_str(arena.table.seats[i].hole))
+                else:
+                    self.assertEqual(
+                        s["hole"], "",
+                        f"fold-win leaked {s['name']}'s cards to seat {viewer_idx}")
+
+        # Hand 2: Alice folds preflop, Bob folds on flop, Carol + Inkling reach
+        # showdown -> Alice and Bob stay hidden from each other and from Carol.
+        arena.table.button = arena.table.seat_after(arena.table.button)
+        arena.start_hand()
+        while not arena.table.hand_over:
+            nxt = arena.table.next_to_act()
+            name = arena.table.seats[nxt].name
+            legal = arena.table.legal_actions(nxt)
+            if name == "Alice" and arena.table.street == "preflop":
+                if legal["fold"]:
+                    arena.table.apply_action(nxt, "fold")
+                else:
+                    arena.table.apply_action(nxt, "check")
+            elif name == "Bob" and arena.table.street == "flop":
+                if legal["bet"]:
+                    # Have Carol/Inkling bet first so Bob can fold facing a bet.
+                    arena.table.apply_action(nxt, "check")
+                elif legal["fold"]:
+                    arena.table.apply_action(nxt, "fold")
+                else:
+                    arena.table.apply_action(nxt, "check")
+            elif name == "Carol" and arena.table.street == "flop" \
+                    and legal["bet"] and not arena.table.seats[1].folded:
+                arena.table.apply_action(nxt, "bet", 100)
+            else:
+                arena.table.apply_action(
+                    nxt, "check" if legal["check"] else "call")
+
+        self.assertTrue(arena.table.seats[0].folded)  # Alice folded
+        self.assertTrue(arena.table.seats[1].folded)  # Bob folded
+        self.assertIn(2, arena.table.revealed_seats)  # Carol reached showdown
+        self.assertIn(3, arena.table.revealed_seats)  # Inkling reached showdown
+
+        alice_view = {s["name"]: s["hole"]
+                      for s in arena.table.public_state(0)["seats"]}
+        bob_view = {s["name"]: s["hole"]
+                    for s in arena.table.public_state(1)["seats"]}
+        carol_view = {s["name"]: s["hole"]
+                      for s in arena.table.public_state(2)["seats"]}
+
+        self.assertNotEqual(alice_view["Alice"], "")
+        self.assertEqual(alice_view["Bob"], "")
+        self.assertNotEqual(alice_view["Carol"], "")
+        self.assertNotEqual(alice_view["Inkling"], "")
+
+        self.assertEqual(bob_view["Alice"], "")
+        self.assertNotEqual(bob_view["Bob"], "")
+        self.assertNotEqual(bob_view["Carol"], "")
+        self.assertNotEqual(bob_view["Inkling"], "")
+
+        self.assertEqual(carol_view["Alice"], "")
+        self.assertEqual(carol_view["Bob"], "")
+        self.assertNotEqual(carol_view["Carol"], "")
+        self.assertNotEqual(carol_view["Inkling"], "")
+
+    def test_cross_seat_action_spoofing_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            config = ArenaConfig(
+                human_seats=2, human_names=["Alice", "Bob"],
+                seed=5, endpoint=endpoint, model="inkling:free",
+                out_dir=tmp, shot_clock_secs=0.0)
+            arena = Arena(config)
+            tok_alice = arena.token_for_seat("Alice")
+            tok_bob = arena.token_for_seat("Bob")
+            with _running_multi_web(arena) as base:
+                # Start hand via state poll; button rotated to 1 (Bob), SB=Inkling,
+                # BB=Alice -> Bob (seat 1) acts first preflop in 3-max.
+                status, raw = _http(base, "/api/state", token=tok_alice)
+                self.assertEqual(status, 200)
+                state = json.loads(raw)
+                first_actor = state["to_act"]
+                other_name = "Alice" if first_actor == "Bob" else "Bob"
+                first_tok = tok_bob if first_actor == "Bob" else tok_alice
+                other_tok = tok_alice if first_actor == "Bob" else tok_bob
+
+                # Other human tries to act out of turn (even spoofing seat fields).
+                status, err = _http(
+                    base, "/api/action", token=other_tok,
+                    body={"action": "fold", "seat": first_actor, "seat_idx": 1})
+                self.assertEqual(status, 400)
+                self.assertIn(f"not {other_name}'s turn", err)
+
+                # Correct human acts and succeeds.
+                status, ok_body = _http(
+                    base, "/api/action", token=first_tok,
+                    body={"action": "call"})
+                self.assertEqual(status, 200)
+                next_state = json.loads(ok_body)
+                self.assertNotEqual(next_state["to_act"], first_actor)
+
+
+class MultiHumanShotClockAndReconnectTests(unittest.TestCase):
+    def test_independent_per_seat_clocks_and_polling_isolation(self):
+        clock = _FakeClock()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            config = ArenaConfig(
+                human_seats=2, seed=14, endpoint=endpoint,
+                model="inkling:free", out_dir=tmp, shot_clock_secs=30.0)
+            arena = Arena(config, clock=clock)
+            # Seat 0 = hero_1 (BTN), Seat 1 = hero_2 (SB), Seat 2 = Inkling (BB).
+            arena.start_hand()
+            arena.play_until_human_or_end()
+            self.assertEqual(arena.table.next_to_act(), 0)
+            self.assertAlmostEqual(arena.clock_remaining(0), 30.0)
+            self.assertIsNone(arena.clock_remaining(1))
+
+            tok0 = arena.seat_tokens[0]
+            tok1 = arena.seat_tokens[1]
+            with _running_multi_web(arena) as base:
+                clock.advance(11.0)
+                # Seat 1 polling sees its own clock idle, active_seat=hero_1 at
+                # 19.0s, and never resets Seat 0's clock.
+                status, raw1 = _http(base, "/api/state", token=tok1)
+                self.assertEqual(status, 200)
+                s1 = json.loads(raw1)
+                self.assertIsNone(s1["clock"]["remaining_secs"])
+                self.assertEqual(s1["clock"]["active_seat"], "hero_1")
+                self.assertAlmostEqual(
+                    s1["clock"]["active_remaining_secs"], 19.0)
+                self.assertAlmostEqual(arena.clock_remaining(0), 19.0)
+
+                # Seat 0 acts; Seat 1 immediately gets a full fresh 30.0s clock.
+                status, _ = _http(
+                    base, "/api/action", token=tok0, body={"action": "call"})
+                self.assertEqual(status, 200)
+                self.assertEqual(arena.table.next_to_act(), 1)
+                self.assertIsNone(arena.clock_remaining(0))
+                self.assertAlmostEqual(arena.clock_remaining(1), 30.0)
+
+    def test_one_seat_timeout_does_not_penalise_next_human_seat(self):
+        clock = _FakeClock()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            config = ArenaConfig(
+                human_seats=2, seed=14, endpoint=endpoint,
+                model="inkling:free", out_dir=tmp, shot_clock_secs=30.0)
+            arena = Arena(config, clock=clock)
+            arena.start_hand()
+            arena.play_until_human_or_end()
+            self.assertEqual(arena.table.next_to_act(), 0)
+
+            tok0 = arena.seat_tokens[0]
+            tok1 = arena.seat_tokens[1]
+            with _running_multi_web(arena) as base:
+                # Seat 0 stalls 45s (>30s); late action by Seat 0 gets 400 and
+                # auto-folds Seat 0, starting Seat 1's fresh 30s clock at t+45s.
+                clock.advance(45.0)
+                status, err = _http(
+                    base, "/api/action", token=tok0, body={"action": "call"})
+                self.assertEqual(status, 400)
+                self.assertIn("shot clock expired", err)
+                self.assertEqual(
+                    arena.seat_clock_timeouts, {"hero_1": 1, "hero_2": 0})
+                self.assertEqual(
+                    arena.current_record["clock_timeouts"],
+                    [{"seat": "hero_1", "street": "preflop", "action": "fold"}],
+                )
+                self.assertEqual(arena.table.next_to_act(), 1)
+                self.assertAlmostEqual(arena.clock_remaining(1), 30.0)
+
+                # Seat 1 can act normally within its own fresh 30s clock.
+                clock.advance(5.0)
+                status, _ = _http(
+                    base, "/api/action", token=tok1, body={"action": "call"})
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    arena.seat_clock_timeouts, {"hero_1": 1, "hero_2": 0})
+
+    def test_per_seat_reconnect_preserves_state_and_remaining_clock(self):
+        clock = _FakeClock()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            config = ArenaConfig(
+                human_seats=2, seed=29, endpoint=endpoint,
+                model="inkling:free", out_dir=tmp, shot_clock_secs=30.0)
+            arena = Arena(config, clock=clock)
+            arena.start_hand()
+            arena.play_until_human_or_end()
+            tok0, tok1 = arena.seat_tokens[0], arena.seat_tokens[1]
+            with _running_multi_web(arena) as base:
+                _, init0 = _http(base, "/api/state", token=tok0)
+                init0 = json.loads(init0)
+                clock.advance(9.0)
+                # Both seats reconnect independently.
+                _, recon0 = _http(base, "/api/state", token=tok0)
+                _, recon1 = _http(base, "/api/state", token=tok1)
+                recon0, recon1 = json.loads(recon0), json.loads(recon1)
+                self.assertEqual(recon0["viewer"], "hero_1")
+                self.assertEqual(recon1["viewer"], "hero_2")
+                self.assertNotEqual(
+                    recon0["viewer_hole"], recon1["viewer_hole"])
+                self.assertEqual(recon0["viewer_hole"], init0["viewer_hole"])
+                self.assertAlmostEqual(
+                    recon0["clock"]["remaining_secs"], 21.0)
+                self.assertIsNone(recon1["clock"]["remaining_secs"])
+
+                # Advance turn to hero_2, elapse 14s, reconnect hero_2.
+                _http(base, "/api/action", token=tok0, body={"action": "call"})
+                clock.advance(14.0)
+                _, recon1_turn = _http(base, "/api/state", token=tok1)
+                recon1_turn = json.loads(recon1_turn)
+                self.assertEqual(recon1_turn["to_act"], "hero_2")
+                self.assertAlmostEqual(
+                    recon1_turn["clock"]["remaining_secs"], 16.0)
+
+
+class MultiHumanExportsAndEndToEndTests(unittest.TestCase):
+    def test_per_seat_viewer_exports_isolate_each_humans_cards(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            config = ArenaConfig(
+                seat_kinds=[
+                    "human:Alice", "human:Bob", "human:Carol",
+                    "inkling", "tight",
+                ],
+                seed=31, endpoint=endpoint, model="inkling:free",
+                mixed_strategy=True, out_dir=tmp, shot_clock_secs=0.0)
+            arena = Arena(config)
+            arena.open_log(Path(tmp) / "session.jsonl")
+            self.addCleanup(lambda: arena.logger and arena.logger.close())
+            _fake_reply(arena.client, json.dumps({"strategy": [
+                {"action": "check", "prob": 0.5},
+                {"action": "call", "prob": 0.5}]}))
+
+            # Policy: fold one human on odd hands so unshown human hands exist.
+            def policy(ar, seat_idx, legal):
+                if ar.table.hand_number % 2 == 1 and seat_idx == (
+                    ar.table.hand_number % 3
+                ) and legal["fold"]:
+                    return "fold", None
+                if legal["call"]:
+                    return "call", None
+                if legal["call_allin"]:
+                    return "call_allin", None
+                return "check", None
+
+            _drive_multi_human_arena(arena, hands=6, policy=policy)
+            self.assertEqual(arena.hands_played, 6)
+
+            with _running_multi_web(arena) as base:
+                for viewer_idx in arena.human_indices:
+                    viewer_name = arena.table.seats[viewer_idx].name
+                    tok = arena.seat_tokens[viewer_idx]
+
+                    status, txt = _http(
+                        base, f"/api/export?format=txt&token={tok}")
+                    self.assertEqual(status, 200)
+                    blocks = txt.split("PokerStars Hand #")[1:]
+                    self.assertEqual(len(blocks), 6)
+                    for block, record in zip(blocks, arena.hand_records):
+                        shown = set(record.get("showdown_seats", []))
+                        board = _card_tokens(record["final_board"])
+                        self.assertIn(f"Dealt to {viewer_name} [", block)
+                        for d in record["dealt"]:
+                            if d["name"] == viewer_name or d["name"] in shown:
+                                continue
+                            leaked = _card_tokens(d["hole"]) - board
+                            self.assertFalse(
+                                _card_tokens(block) & leaked,
+                                f"{viewer_name}'s txt export leaked "
+                                f"{d['name']}'s hidden cards")
+
+                    status, jsonl = _http(
+                        base, "/api/export?format=jsonl", token=tok)
+                    self.assertEqual(status, 200)
+                    self.assertNotIn("strategy", jsonl)
+                    self.assertNotIn("pot_awards", jsonl)
+                    lines = jsonl.splitlines()
+                    self.assertEqual(len(lines), 6)
+                    for line, record in zip(lines, arena.hand_records):
+                        parsed = json.loads(line)
+                        dealt_names = {d["name"] for d in parsed["dealt"]}
+                        shown = set(record.get("showdown_seats", []))
+                        self.assertIn(viewer_name, dealt_names)
+                        self.assertTrue(dealt_names <= {viewer_name} | shown)
+
+                    status, summary_raw = _http(
+                        base, "/api/export?format=summary", token=tok)
+                    self.assertEqual(status, 200)
+                    summary = json.loads(summary_raw)
+                    self.assertEqual(summary["hero_name"], viewer_name)
+                    self.assertEqual(
+                        set(summary["humans"]), {"Alice", "Bob", "Carol"})
+
+                    status, report = _http(
+                        base, "/api/export?format=report", token=tok)
+                    self.assertEqual(status, 200)
+                    for player in ("Alice", "Bob", "Carol", "Inkling"):
+                        self.assertIn(f"| {player} |", report)
+
+    def test_five_human_pokerstars_operator_export_and_chip_conservation(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            config = ArenaConfig(
+                human_seats=5, seed=41, endpoint=endpoint,
+                model="inkling:free", out_dir=tmp, shot_clock_secs=0.0)
+            arena = Arena(config)
+            _drive_multi_human_arena(arena, hands=8)
+            self.assertEqual(
+                sum(s.stack for s in arena.table.seats),
+                6 * config.starting_stack)
+            for record in arena.hand_records:
+                self.assertEqual(sum(record["net"].values()), 0)
+
+            out = arena.export_pokerstars(Path(tmp) / "six_max_humans.txt")
+            blocks = out.read_text(encoding="utf-8").split(
+                "PokerStars Hand #")[1:]
+            self.assertEqual(len(blocks), 8)
+            for block_body, record in zip(blocks, arena.hand_records):
+                block = "PokerStars Hand #" + block_body
+                deltas = PokerStarsEndToEndTests._chip_deltas(block)
+                for name, chips in record["net"].items():
+                    self.assertEqual(
+                        deltas.get(name, Decimal(0)), Decimal(chips),
+                        f"hand {record['hand_number']} {name} delta mismatch")
+
+    def test_cli_multi_human_hotseat_mode_isolates_hole_cards(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            stdout = io.StringIO()
+            # Button rotates to seat 1 (hero_2): hero_2 raises 300 preflop,
+            # Inkling calls, hero_1 folds preflop, then hero_2 checks down
+            # flop/turn/river.
+            stdin = io.StringIO("raise 300\nfold\ncheck\ncheck\ncheck\n")
+            with mock.patch.object(sys, "stdin", stdin), \
+                    contextlib.redirect_stdout(stdout):
+                rc = arena_mod.main([
+                    "--ui", "cli",
+                    "--human-seats", "2",
+                    "--hands", "1",
+                    "--shot-clock-secs", "0",
+                    "--seed", "17",
+                    "--endpoint", endpoint,
+                    "--model", "inkling:free",
+                    "--out", tmp,
+                ])
+            self.assertEqual(rc, 0)
+            rendered = stdout.getvalue()
+            logged = json.loads(
+                (Path(tmp) / "session.jsonl").read_text().splitlines()[0])
+            holes = {d["name"]: d["hole"] for d in logged["dealt"]}
+            # First prompt is hero_2 preflop; second prompt is hero_1 preflop;
+            # remaining prompts are hero_2 postflop after hero_1 folded.
+            first_h2, rest = rendered.split("hero_2 action> ", 1)
+            before_h1, after_h1 = rest.split("hero_1 action> ", 1)
+            self.assertIn(holes["hero_2"], first_h2)
+            self.assertNotIn(holes["hero_1"], first_h2)
+            self.assertNotIn(holes["Inkling"], first_h2)
+
+            self.assertIn(holes["hero_1"], before_h1)
+            self.assertNotIn(holes["hero_2"], before_h1)
+            self.assertNotIn(holes["Inkling"], before_h1)
+
+            # After hero_1 folds, hero_1's cards never appear on hero_2's views
+            # or at showdown.
+            self.assertNotIn(holes["hero_1"], after_h1)
+
+
 if __name__ == "__main__":
     unittest.main()

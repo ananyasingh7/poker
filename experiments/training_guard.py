@@ -26,6 +26,7 @@ CLI usage::
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from datetime import datetime, time, timedelta
 from typing import Tuple
@@ -66,7 +67,9 @@ def require_free_tinker_model(model_name: str) -> str:
             "Cost guard: a Tinker/Thinking Labs model name is required. "
             "Refusing to proceed without an explicit model reference."
         )
-    if not model_name.strip().endswith(":free"):
+    # Literal suffix check: no stripping, so "...:free " (trailing space)
+    # is rejected too — fail closed on anything that is not exactly free.
+    if not model_name.endswith(":free"):
         raise RuntimeError(
             f"Cost guard: model '{model_name}' does not end with ':free'. "
             "Only explicitly-free Tinker models may be used without human "
@@ -89,7 +92,16 @@ def require_local_endpoint(url: str) -> str:
             "Cost guard: a service URL is required. "
             "Refusing to proceed without an explicit endpoint."
         )
-    parsed = urlparse(url.strip())
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError as exc:
+        # Malformed URLs (e.g. "http://[::1") must fail closed, not crash
+        # with a raw ValueError from the parser.
+        raise RuntimeError(
+            f"Cost guard: endpoint '{url}' could not be parsed as a URL; "
+            "refusing to proceed. Only local endpoints (127.0.0.1, "
+            "localhost, ::1) are permitted without human approval."
+        ) from exc
     hostname = (parsed.hostname or "").lower()
     if hostname not in {"127.0.0.1", "localhost", "::1"}:
         raise RuntimeError(
@@ -104,7 +116,9 @@ def require_zero_cost(estimated_usd: float, max_usd: float = HARD_MAX_USD) -> No
     """Reject any run whose estimated cost exceeds the zero-spend ceiling.
 
     The default ceiling is $0.0001 (0.01 cents). Anything above it must be
-    approved by the human before proceeding.
+    approved by the human before proceeding. Non-finite values (NaN, +-inf)
+    are rejected outright: a NaN comparison is never greater-than, so a
+    non-finite estimate or ceiling must never silently pass.
     """
     try:
         cost = float(estimated_usd)
@@ -113,6 +127,12 @@ def require_zero_cost(estimated_usd: float, max_usd: float = HARD_MAX_USD) -> No
         raise RuntimeError(
             f"Cost guard: non-numeric cost estimate {estimated_usd!r}."
         ) from exc
+    if not (math.isfinite(cost) and math.isfinite(ceiling)):
+        raise RuntimeError(
+            f"Cost guard: non-finite cost estimate or ceiling "
+            f"(estimate={estimated_usd!r}, ceiling={max_usd!r}). "
+            "Refusing to proceed without a finite, auditable estimate."
+        )
     if cost > ceiling:
         raise RuntimeError(
             f"Cost guard: estimated spend ${cost:.6f} exceeds the "
@@ -168,22 +188,56 @@ def seconds_until_training_window(
     next ``start`` boundary. Handles wrap-around: at 12:00 the next start is
     23:30 the same day; at 10:00 the next start is also 23:30 the same day;
     only when ``now`` is past 23:30 does the next start roll to tomorrow.
+
+    If ``now`` is timezone-aware (e.g. constructed with ``ZoneInfo``), the
+    result is *elapsed* real time: DST transitions between ``now`` and the
+    next opening are accounted for (a spring-forward hour shortens the
+    wait, a fall-back hour lengthens it).
     """
     moment = now or datetime.now()
     if in_training_window(moment, start, end):
         return 0.0
 
     start_t, _ = _window_bounds(start, end)
+    return _seconds_until_boundary(moment, start_t)
 
-    # Candidate: start time today (as a datetime on the same date).
+
+def _seconds_until_boundary(moment: datetime, target: time) -> float:
+    """Elapsed seconds until the next wall-clock ``target`` after ``moment``.
+
+    Works for naive and aware datetimes alike. For aware datetimes the
+    subtraction is over absolute instants, so DST transitions are honored.
+    """
+    # Candidate: target time today (same date as ``moment``).
     candidate = moment.replace(
-        hour=start_t.hour, minute=start_t.minute, second=0, microsecond=0
+        hour=target.hour, minute=target.minute, second=0, microsecond=0
     )
     if candidate <= moment:
-        # Today's start already passed (and we are outside the window, so the
-        # window must have closed) -> the next opening is tomorrow.
+        # Today's target already passed -> the next occurrence is tomorrow.
+        # timedelta arithmetic advances the wall clock and keeps the zone;
+        # the offset for the new wall time is recomputed, so this stays
+        # correct across DST transitions.
         candidate += timedelta(days=1)
     return (candidate - moment).total_seconds()
+
+
+def seconds_left_in_training_window(
+    now: datetime | None = None,
+    start: Tuple[int, int] = DEFAULT_WINDOW_START,
+    end: Tuple[int, int] = DEFAULT_WINDOW_END,
+) -> float:
+    """Seconds remaining until the training window closes (0.0 if outside).
+
+    The window closes at the next ``end`` boundary strictly after ``now``;
+    for the overnight window at 23:30 that is 05:30 the following morning.
+    DST-aware for timezone-aware inputs, like
+    :func:`seconds_until_training_window`.
+    """
+    moment = now or datetime.now()
+    if not in_training_window(moment, start, end):
+        return 0.0
+    _, end_t = _window_bounds(start, end)
+    return _seconds_until_boundary(moment, end_t)
 
 
 def require_training_window(
@@ -202,9 +256,12 @@ def require_training_window(
     wait = seconds_until_training_window(moment, start, end)
     hours, remainder = divmod(wait, 3600)
     minutes, seconds = divmod(remainder, 60)
+    window_start = f"{start[0]:02d}:{start[1]:02d}"
+    window_end = f"{end[0]:02d}:{end[1]:02d}"
     raise RuntimeError(
         "Training-window guard: fine-tuning sessions with Thinking Labs / "
-        "Tinker / the local LLM may only run between 23:30 and 05:30 local "
+        "Tinker / the local LLM may only run between "
+        f"{window_start} and {window_end} local "
         f"time. Current local time is {moment.strftime('%Y-%m-%d %H:%M:%S')}; "
         f"next window opens in {int(hours):02d}h{int(minutes):02d}m"
         f"{int(seconds):02d}s."
@@ -234,12 +291,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     now = datetime.now()
+    window = "23:30-05:30"
     if in_training_window(now):
-        wait = seconds_until_training_window(now)
+        wait = seconds_left_in_training_window(now)
         hours, remainder = divmod(wait, 3600)
         minutes, seconds = divmod(remainder, 60)
         print(
-            f"INSIDE training window (23:30-05:30 local). "
+            f"INSIDE training window ({window} local). "
             f"Window closes in {int(hours):02d}h{int(minutes):02d}m"
             f"{int(seconds):02d}s. Fine-tuning permitted."
         )

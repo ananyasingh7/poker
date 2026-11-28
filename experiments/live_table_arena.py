@@ -40,17 +40,24 @@ CLI usage::
 Stochastic play (opt-in; default stays deterministic at temperature 0)::
     python experiments/live_table_arena.py --temperature 0.5 --top-p 0.9 \\
         --mixed-strategy --seed 7
+Human shot clock (default 30s, 0 disables) and operator PokerStars export::
+    python experiments/live_table_arena.py --shot-clock-secs 30 \\
+        --export-pokerstars results/live_arena/hands.txt
 """
 
 from __future__ import annotations
 
 import argparse
+import hmac
 import itertools
 import json
 import math
 import random
 import re
+import secrets
+import select
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -59,13 +66,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, urlparse
 
 # Make sibling imports work both as a script and as a plain module import.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from training_guard import require_local_endpoint  # noqa: E402
+import pokerstars_export  # noqa: E402
 
 __all__ = [
     "RANK_CHARS",
@@ -94,11 +102,16 @@ __all__ = [
     "make_scripted_opponent",
     "JSONLHandLogger",
     "hand_to_pokerstars",
+    "hand_to_evaluator_record",
+    "viewer_safe_record",
+    "nearest_rank_percentile",
     "write_summary_and_report",
     "ArenaConfig",
     "Arena",
     "build_web_server",
     "parse_cli_action",
+    "parse_shot_clock",
+    "read_hero_line",
     "build_arg_parser",
     "config_from_args",
     "main",
@@ -300,9 +313,11 @@ class Seat:
     bet_this_street: int = 0  # chips already in front this street
     total_contrib: int = 0  # chips committed this hand (all streets)
     has_acted_this_street: bool = False
+    start_stack: int = 0  # stack before this hand's blinds (for net results)
 
     def reset_for_hand(self, stack: int) -> None:
         self.stack = stack
+        self.start_stack = stack  # captured before any blind is posted
         self.hole = []
         self.folded = False
         self.all_in = False
@@ -382,6 +397,10 @@ class Table:
         self.pot_at_allin_lock = 0
         self.board_at_lock: List[Tuple[int, int]] = []
         self.showdown_results: List[Dict[str, Any]] = []
+        # Seats whose hole cards are public: only seats contesting a showdown.
+        self.revealed_seats: set = set()
+        # Per-pot award ledger for the hand (feeds the PokerStars export).
+        self.pot_awards: List[Dict[str, Any]] = []
         self.hand_over = False
 
     # -- helpers ------------------------------------------------------------
@@ -439,6 +458,8 @@ class Table:
         self.pot_at_allin_lock = 0
         self.board_at_lock = []
         self.showdown_results = []
+        self.revealed_seats = set()
+        self.pot_awards = []
         self.hand_over = False
 
         for seat in self.seats:
@@ -768,6 +789,10 @@ class Table:
                              "amount": pot})
         self.showdown_results = [{"seat": self.seats[winner].name,
                                   "wins": pot, "hand": ""}]
+        # A fold-win never reaches showdown: nobody's hole cards are revealed.
+        if pot:
+            self.pot_awards = [{"amount": pot, "eligible": [winner],
+                                "winners": [winner], "shares": [pot]}]
         self.hand_over = True
         self.street = "complete"
 
@@ -799,6 +824,7 @@ class Table:
         pots = self._build_side_pots(actives)
         hands = {i: evaluate_hand(self.seats[i].hole + self.board)
                  for i in actives}
+        self.revealed_seats = set(actives)
         results: List[Dict[str, Any]] = []
         for pot_amount, eligible in pots:
             if not eligible:
@@ -809,14 +835,22 @@ class Table:
             # Odd chips go to the earliest position after the button.
             order = [i for i in self._order_from(self.seat_after(self.button))
                      if i in winners]
+            pot_shares: List[int] = []
             for k, w in enumerate(order):
                 amount = share + (1 if k < extra else 0)
+                pot_shares.append(amount)
                 if amount:
                     self.seats[w].stack += amount
                     results.append({
                         "seat": self.seats[w].name, "wins": amount,
                         "hand": hand_label(self.seats[w].hole + self.board),
                     })
+            self.pot_awards.append({
+                "amount": pot_amount,
+                "eligible": sorted(eligible),
+                "winners": order,
+                "shares": pot_shares,
+            })
         self.showdown_results = results
         self.history.append({"type": "showdown", "board": cards_str(self.board),
                              "results": results})
@@ -930,7 +964,9 @@ class Table:
         turn = self.next_to_act()
         seats = []
         for i, s in enumerate(self.seats):
-            show = (i == viewer or self.hand_over)
+            # Only the viewer's own cards, or cards that reached showdown.
+            # Folded/mucked hands stay hidden even after the hand is over.
+            show = (i == viewer or i in self.revealed_seats)
             seats.append({
                 "name": s.name, "kind": s.kind, "stack": s.stack,
                 "folded": s.folded, "all_in": s.all_in,
@@ -1138,18 +1174,23 @@ class InklingStats:
 
     def summary(self) -> Dict[str, Any]:
         lats = sorted(self.latencies_ms)
-        if lats:
-            p95 = lats[min(len(lats) - 1, max(0, math.ceil(0.95 * len(lats)) - 1))]
-        else:
-            p95 = 0.0
         return {
             "decisions": self.decisions,
             "timeouts": self.timeouts,
             "illegal": self.illegal,
             "fallbacks": self.fallbacks,
             "mean_latency_ms": round(sum(lats) / len(lats), 1) if lats else 0.0,
-            "p95_latency_ms": round(p95, 1),
+            "p50_latency_ms": round(nearest_rank_percentile(lats, 50), 1),
+            "p95_latency_ms": round(nearest_rank_percentile(lats, 95), 1),
         }
+
+
+def nearest_rank_percentile(sorted_values: Sequence[float], pct: float) -> float:
+    """Nearest-rank percentile of an ascending sequence (0.0 when empty)."""
+    if not sorted_values:
+        return 0.0
+    rank = math.ceil(pct / 100.0 * len(sorted_values))
+    return float(sorted_values[min(len(sorted_values) - 1, max(0, rank - 1))])
 
 
 class InklingClient:
@@ -1604,6 +1645,100 @@ def hand_to_pokerstars(
     return "\n".join(lines) + "\n"
 
 
+def viewer_safe_record(record: Dict[str, Any], viewer_name: str) -> Dict[str, Any]:
+    """Copy of a completed-hand record limited to what a seated human may see.
+
+    Keeps the viewer's own hole cards and the cards of seats that reached
+    showdown; drops every other dealt card, and the mixed-strategy audit
+    fields (the policy distribution stays in the operator's hand log).
+    """
+    safe = dict(record)
+    visible = {viewer_name, *record.get("showdown_seats", [])}
+    safe["dealt"] = [d for d in record.get("dealt", [])
+                     if d.get("name") in visible]
+    safe["decisions"] = [
+        {k: v for k, v in d.items()
+         if k not in ("strategy", "strategy_rejected", "sampled")}
+        for d in record.get("decisions", [])]
+    # Operator-only: the raw pot ledger is not needed by the player-facing UI.
+    safe.pop("pot_awards", None)
+    return safe
+
+
+_EVALUATOR_VERBS = {
+    "folds": {"type": "fold"},
+    "checks": {"type": "check"},
+    "calls": {"type": "call"},
+    "calls all-in": {"type": "call"},
+}
+
+
+def _card_code(card: Tuple[int, int]) -> int:
+    """Encode (rank_value, suit_index) as the poker-lab integer 0..51."""
+    rank, suit = card
+    return (rank - 2) + 13 * suit
+
+
+def hand_to_evaluator_record(
+    record: Dict[str, Any],
+    small_blind: int,
+    big_blind: int,
+) -> Dict[str, Any]:
+    """Convert a live hand record into the poker-lab evaluator schema.
+
+    The result is accepted by ``pokerstars_export.Exporter``.  Hole cards are
+    passed explicitly (the live deck is not a seeded SplitMix64 replay), and
+    ``hand_id`` replaces the seed in the PokerStars header.
+    """
+    names = [s["name"] for s in record["seats"]]
+    index = {name: i for i, name in enumerate(names)}
+    holes_by_name = {d["name"]: [_card_code(parse_card(c))
+                                 for c in d["hole"].split()]
+                     for d in record.get("dealt", [])}
+    events: List[Dict[str, Any]] = []
+    for entry in record.get("history", []):
+        kind = entry.get("type")
+        if kind == "blinds":
+            events.append({"event": "blind", "seat": index[entry["sb"]],
+                           "amount": entry["sb_amount"]})
+            events.append({"event": "blind", "seat": index[entry["bb"]],
+                           "amount": entry["bb_amount"]})
+        elif kind == "action":
+            verb = entry["action"]
+            if verb in _EVALUATOR_VERBS:
+                action = dict(_EVALUATOR_VERBS[verb])
+            elif verb in ("bets", "raises to", "raises all-in to"):
+                action = {"type": "raise_to", "amount": int(entry["amount"])}
+            else:
+                raise ValueError(f"unmapped live action {verb!r}")
+            events.append({"event": "act", "seat": index[entry["seat"]],
+                           "action": action})
+        elif kind == "deal":
+            cards = [_card_code(parse_card(c)) for c in entry["board"].split()]
+            street = {3: "Flop", 4: "Turn", 5: "River"}[len(cards)]
+            events.append({"event": "board", "street": street, "cards": cards})
+        elif kind == "uncalled":
+            events.append({"event": "refund", "seat": index[entry["seat"]],
+                           "amount": entry["amount"]})
+    for name in record.get("showdown_seats", []):
+        events.append({"event": "reveal", "seat": index[name],
+                       "cards": holes_by_name[name]})
+    for pot in record.get("pot_awards", []):
+        events.append({"event": "award", "amount": pot["amount"],
+                       "eligible": pot["eligible"], "winners": pot["winners"],
+                       "shares": pot["shares"]})
+    return {
+        "version": 1,
+        "hand_id": record["hand_number"],
+        "timestamp": record.get("timestamp", ""),
+        "rules": {"small_blind": small_blind, "big_blind": big_blind},
+        "button": record["button_seat"],
+        "initial_stacks": [s["start_stack"] for s in record["seats"]],
+        "holes": [holes_by_name[name] for name in names],
+        "events": events,
+    }
+
+
 def write_summary_and_report(
     out_dir: str | Path,
     summary: Dict[str, Any],
@@ -1644,6 +1779,7 @@ def write_summary_and_report(
         "",
         f"- Decisions: {istats.get('decisions', 0)}",
         f"- Mean latency: {istats.get('mean_latency_ms', 0.0)} ms | "
+        f"p50: {istats.get('p50_latency_ms', 0.0)} ms | "
         f"p95: {istats.get('p95_latency_ms', 0.0)} ms",
         f"- Timeouts: {istats.get('timeouts', 0)} | Illegal: "
         f"{istats.get('illegal', 0)} | Fallbacks: "
@@ -1701,6 +1837,11 @@ class ArenaConfig:
     temperature: float = 0.0
     top_p: Optional[float] = None
     mixed_strategy: bool = False
+    # Human action clock in seconds; 0 disables it.
+    shot_clock_secs: float = 30.0
+    # Bearer token for the human seat. None means no token check (library and
+    # test use only); the CLI always supplies one.
+    seat_token: Optional[str] = None
 
 
 def _json_safe(obj: Any) -> Any:
@@ -1717,8 +1858,21 @@ def _json_safe(obj: Any) -> Any:
 class Arena:
     """Runs a live human-vs-Inkling match and records all telemetry."""
 
-    def __init__(self, config: ArenaConfig) -> None:
+    def __init__(
+        self,
+        config: ArenaConfig,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.config = config
+        # Injectable monotonic clock so the shot clock is testable.
+        self.clock = clock
+        # Serialises web requests: the HTTP server is threaded, and every
+        # state mutation or read goes through this lock.
+        self.lock = threading.RLock()
+        self.hero_token = config.seat_token or secrets.token_urlsafe(24)
+        self._clock_key: Optional[Tuple[int, int]] = None
+        self._clock_started: Optional[float] = None
+        self.clock_timeouts = 0
         self.rng = random.Random(config.seed) if config.seed is not None \
             else random.Random()
         seats: List[Seat] = []
@@ -1770,13 +1924,13 @@ class Arena:
 
     def start_hand(self) -> None:
         self.table.start_hand()
-        self.start_stacks = {s.name: s.stack for s in self.table.seats}
+        self.start_stacks = {s.name: s.start_stack for s in self.table.seats}
         self.current_record = {
             "hand_number": self.table.hand_number,
             "timestamp": datetime.now(timezone.utc).strftime(
                 "%Y/%m/%d %H:%M:%S ET"),
             "button_seat": self.table.button,
-            "seats": [{"name": s.name, "start_stack": s.stack}
+            "seats": [{"name": s.name, "start_stack": s.start_stack}
                       for s in self.table.seats],
             "actions": [],
             "boards": [],
@@ -1805,7 +1959,7 @@ class Arena:
             action, amount = decision.action, decision.amount
         else:
             action, amount = self.opponents[turn].decide(table, turn)
-        self._log_action(turn, action, amount)
+        # apply_action is the only writer of history action events.
         table.apply_action(turn, action, amount)
         self._capture_boards()
         if table.hand_over:
@@ -1828,22 +1982,11 @@ class Arena:
         turn = self.table.next_to_act()
         if turn != self.hero_idx:
             raise LegalActionError("not the hero's turn")
-        self._log_action(turn, action, amount)
         self.table.apply_action(turn, action, amount)
         self._capture_boards()
         if self.table.hand_over:
             self._finish_hand()
-
-    def _log_action(self, seat_idx: int, action: str,
-                    amount: Optional[int]) -> None:
-        seat = self.table.seats[seat_idx]
-        verb_map = {"fold": "folds", "check": "checks", "call": "calls",
-                    "call_allin": "calls all-in", "bet": "bets",
-                    "raise": "raises to", "allin": "raises all-in to"}
-        verb = verb_map.get(action, action)
-        self.table.history.append({
-            "type": "action", "street": self.table.street, "seat": seat.name,
-            "action": verb, "amount": amount})
+        self._sync_clock()
 
     def _record_decision(self, decision: DecisionRecord) -> None:
         record = self.current_record
@@ -1879,9 +2022,13 @@ class Arena:
                 break
         record["final_board"] = cards_str(table.board)
         record["results"] = table.showdown_results
+        # Only seats that reached showdown have public hole cards.
+        record["showdown_seats"] = sorted(
+            table.seats[i].name for i in table.revealed_seats)
+        record["pot_awards"] = [dict(p) for p in table.pot_awards]
         record["pot_total"] = table.pot_total()
         record["net"] = {
-            s.name: s.stack - self.start_stacks.get(s.name, s.stack)
+            s.name: s.stack - self.start_stacks.get(s.name, s.start_stack)
             for s in table.seats}
         record["stat_events"] = {
             s.name: sorted(table.stat_events.get(i, set()))
@@ -1976,72 +2123,157 @@ class Arena:
 
     def play_until_human_or_end(self) -> None:
         """Drive scripted/inkling seats until the hero must act or hand ends."""
-        guard = 0
-        while not self.table.hand_over:
-            if self.table.next_to_act() == self.hero_idx:
-                return
-            changed = self.step()
-            guard += 1
-            if guard > 10000:
-                raise RuntimeError("arena step loop did not terminate")
-            if changed:
-                return
+        try:
+            guard = 0
+            while not self.table.hand_over:
+                if self.table.next_to_act() == self.hero_idx:
+                    return
+                changed = self.step()
+                guard += 1
+                if guard > 10000:
+                    raise RuntimeError("arena step loop did not terminate")
+                if changed:
+                    return
+        finally:
+            self._sync_clock()
 
     def next_hand(self) -> None:
         self.table.button = self.table.seat_after(self.table.button)
         self.start_hand()
         self.play_until_human_or_end()
 
+    # -- human shot clock ------------------------------------------------------
+
+    def _sync_clock(self) -> None:
+        """Start the hero's clock when a new hero decision point appears.
+
+        Keyed on (hand, history length): reconnecting or re-polling never
+        restarts the clock, but every new decision point gets a fresh one.
+        """
+        turn = None if self.table.hand_over else self.table.next_to_act()
+        if turn != self.hero_idx:
+            self._clock_key = None
+            self._clock_started = None
+            return
+        key = (self.table.hand_number, len(self.table.history))
+        if key != self._clock_key:
+            self._clock_key = key
+            self._clock_started = self.clock()
+
+    def clock_remaining(self) -> Optional[float]:
+        """Seconds left on the hero's shot clock, or None when not running."""
+        self._sync_clock()
+        if self.config.shot_clock_secs <= 0 or self._clock_started is None:
+            return None
+        elapsed = self.clock() - self._clock_started
+        return max(0.0, self.config.shot_clock_secs - elapsed)
+
+    def enforce_clock(self, force: bool = False) -> bool:
+        """Auto-act for the hero once the shot clock has run out.
+
+        The timeout action is check when legal, otherwise fold.  ``force``
+        applies it even if the clock has not yet measured zero (used when the
+        CLI's blocking read has already waited out the clock).  Returns True
+        when an automatic action was applied.
+        """
+        remaining = self.clock_remaining()
+        if remaining is None or (remaining > 0 and not force):
+            return False
+        legal = self.table.legal_actions(self.hero_idx)
+        action = "check" if legal["check"] else "fold"
+        self.clock_timeouts += 1
+        if self.current_record is not None:
+            self.current_record.setdefault("clock_timeouts", []).append({
+                "seat": self.config.hero_name, "street": self.table.street,
+                "action": action})
+        self.apply_hero_action(action)
+        if not self.table.hand_over:
+            self.play_until_human_or_end()
+        return True
+
     # -- web UI hooks ----------------------------------------------------------
 
     def web_state(self) -> Dict[str, Any]:
-        if self.table.street == "idle" or self.table.hand_over:
-            self.next_hand()
-        state = self.table.public_state(self.hero_idx)
-        state["hud"] = {s.name: self.hud.stats(s.name)
-                        for s in self.table.seats}
-        stats = self.client.stats.summary()
-        last = (self.current_record or {}).get("decisions", [])[-1:] \
-            if self.current_record else []
-        last_txt = ""
-        if last:
-            d = last[0]
-            last_txt = (f"last Inkling decision: {d['action']} "
-                        f"{d['amount'] or ''} in {d['latency_ms']}ms "
-                        f"({'fallback: ' + d['reason'] if d['fallback'] else 'model'})")
-        state["telemetry"] = (
-            f"Inkling: {stats['decisions']} decisions · "
-            f"mean {stats['mean_latency_ms']}ms · p95 {stats['p95_latency_ms']}ms · "
-            f"timeouts {stats['timeouts']} · fallbacks {stats['fallbacks']} "
-            f"{last_txt}")
-        return _json_safe(state)
+        with self.lock:
+            self.enforce_clock()
+            if self.table.street == "idle" or self.table.hand_over:
+                self.next_hand()
+            state = self.table.public_state(self.hero_idx)
+            state["hud"] = {s.name: self.hud.stats(s.name)
+                            for s in self.table.seats}
+            remaining = self.clock_remaining()
+            state["clock"] = {
+                "shot_clock_secs": self.config.shot_clock_secs,
+                "remaining_secs": None if remaining is None
+                else round(remaining, 1),
+            }
+            stats = self.client.stats.summary()
+            last = (self.current_record or {}).get("decisions", [])[-1:] \
+                if self.current_record else []
+            last_txt = ""
+            if last:
+                d = last[0]
+                last_txt = (f"last Inkling decision: {d['action']} "
+                            f"{d['amount'] or ''} in {d['latency_ms']}ms "
+                            f"({'fallback: ' + d['reason'] if d['fallback'] else 'model'})")
+            state["telemetry"] = (
+                f"Inkling: {stats['decisions']} decisions · "
+                f"mean {stats['mean_latency_ms']}ms · "
+                f"p50 {stats['p50_latency_ms']}ms · "
+                f"p95 {stats['p95_latency_ms']}ms · "
+                f"timeouts {stats['timeouts']} · fallbacks {stats['fallbacks']} "
+                f"{last_txt}")
+            return _json_safe(state)
 
     def web_action(self, action: str, amount: Any) -> None:
-        if self.table.hand_over or self.table.street == "idle":
-            raise LegalActionError("no hand in progress")
-        turn = self.table.next_to_act()
-        if turn != self.hero_idx:
-            raise LegalActionError("not the hero's turn")
-        amt: Optional[int]
-        try:
-            amt = int(amount) if amount is not None else None
-        except (TypeError, ValueError):
-            raise LegalActionError(f"illegal amount {amount!r}")
-        self.apply_hero_action(action, amt)
-        if not self.table.hand_over:
-            self.play_until_human_or_end()
+        with self.lock:
+            if self.enforce_clock():
+                raise LegalActionError(
+                    "shot clock expired: automatic action applied")
+            if self.table.hand_over or self.table.street == "idle":
+                raise LegalActionError("no hand in progress")
+            turn = self.table.next_to_act()
+            if turn != self.hero_idx:
+                raise LegalActionError("not the hero's turn")
+            amt: Optional[int]
+            try:
+                amt = int(amount) if amount is not None else None
+            except (TypeError, ValueError):
+                raise LegalActionError(f"illegal amount {amount!r}")
+            self.apply_hero_action(action, amt)
+            if not self.table.hand_over:
+                self.play_until_human_or_end()
 
-    def export_text(self, fmt: str) -> str:
+    def export_text(self, fmt: str, viewer_only: bool = False) -> str:
+        """Render an export.  ``viewer_only`` is set for HTTP exports, which
+        must not reveal cards or policy the seated human is not entitled to."""
+        with self.lock:
+            return self._export_text(fmt, viewer_only)
+
+    def _export_text(self, fmt: str, viewer_only: bool) -> str:
+        hero_name = self.config.hero_name
         if fmt == "jsonl":
             if self.logger is not None and self.logger.path.exists():
-                return self.logger.path.read_text(encoding="utf-8")
-            return "".join(json.dumps(r, sort_keys=True) + "\n"
-                           for r in self.hand_records)
+                lines = [line for line in
+                         self.logger.path.read_text(encoding="utf-8").splitlines()
+                         if line.strip()]
+                if viewer_only:
+                    lines = [json.dumps(viewer_safe_record(json.loads(line),
+                                                           hero_name),
+                                        sort_keys=True) for line in lines]
+                return "".join(line + "\n" for line in lines)
+            records = self.hand_records
+            if viewer_only:
+                records = [viewer_safe_record(r, hero_name) for r in records]
+            return "".join(json.dumps(r, sort_keys=True) + "\n" for r in records)
         if fmt == "txt":
+            records = self.hand_records
+            if viewer_only:
+                records = [viewer_safe_record(r, hero_name) for r in records]
             return "".join(
                 hand_to_pokerstars(r, self.config.big_blind,
                                    self.config.small_blind)
-                for r in self.hand_records)
+                for r in records)
         if fmt == "summary":
             return json.dumps(self.session_summary(), indent=2, sort_keys=True)
         if fmt == "report":
@@ -2050,6 +2282,23 @@ class Arena:
                 out, self.session_summary())
             return report_path.read_text(encoding="utf-8")
         raise ValueError(f"unknown export format {fmt!r}")
+
+    def export_pokerstars(self, path: str | Path) -> Path:
+        """Write the full session (operator copy, all dealt cards) as a
+        PokerStars hand history via the pokerstars_export pipeline."""
+        with self.lock:
+            names = [s.name for s in self.table.seats]
+            records = [hand_to_evaluator_record(
+                r, self.config.small_blind, self.config.big_blind)
+                for r in self.hand_records]
+            exporter = pokerstars_export.Exporter(
+                hero=self.config.hero_name, hero_seat=self.hero_idx,
+                table="Inkling Live Arena", seat_names=names)
+            text = exporter.export(records)
+            out = Path(path)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+            return out
 
 
 # ---------------------------------------------------------------------------
@@ -2082,21 +2331,28 @@ _PAGE = """<!DOCTYPE html>
  <div class="panel" id="hud"></div>
  <div class="panel lat" id="telemetry"></div>
  <div class="panel">
-   <a href="/api/export?format=jsonl">session JSONL</a> ·
-   <a href="/api/export?format=txt">PokerStars .txt</a> ·
-   <a href="/api/export?format=summary">summary.json</a> ·
-   <a href="/api/export?format=report">report.md</a>
+   <a data-export="jsonl" href="#">session JSONL</a> ·
+   <a data-export="txt" href="#">PokerStars .txt</a> ·
+   <a data-export="summary" href="#">summary.json</a> ·
+   <a data-export="report" href="#">report.md</a>
  </div>
 </div>
 <script>
+const TOKEN=decodeURIComponent(((location.hash||'').match(/token=([^&]+)/)||[])[1]||'');
 let state=null;
+document.querySelectorAll('a[data-export]').forEach(function(a){
+ a.href='/api/export?format='+a.dataset.export+'&token='+encodeURIComponent(TOKEN);});
 async function refresh(){
- const r=await fetch('/api/state');state=await r.json();render();}
+ const r=await fetch('/api/state',{headers:{'X-Seat-Token':TOKEN}});
+ if(!r.ok){document.getElementById('table').textContent='seat token rejected: open the URL printed by the arena';return;}
+ state=await r.json();render();}
 function render(){
  const t=document.getElementById('table');
  let h='<div>Hand #'+state.hand_number+' · '+state.street+' · pot '+state.pot+
        ' · bet '+state.current_bet+' · button '+state.button+'</div>';
  h+='<div class="board">'+(state.board||'&nbsp;')+'</div>';
+ if(state.clock&&state.clock.remaining_secs!=null){
+  h+='<div>your shot clock: '+state.clock.remaining_secs+'s</div>';}
  for(const s of state.seats){
   h+='<div class="seat '+(s.name===state.to_act?'active':'')+
      (s.name===state.viewer?' hero':'')+'">';
@@ -2127,7 +2383,7 @@ async function sendAmount(){
  await post({action:sel.trim(),amount:parseInt(v,10)});}
 async function post(body){
  const r=await fetch('/api/action',{method:'POST',
-  headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  headers:{'Content-Type':'application/json','X-Seat-Token':TOKEN},body:JSON.stringify(body)});
  if(!r.ok){const e=await r.json().catch(function(){return {};});
   alert(e.error||'error');}
  await refresh();}
@@ -2136,8 +2392,19 @@ refresh();setInterval(refresh,3000);
 """
 
 
-def build_web_server(arena: Arena, port: int = 8765) -> ThreadingHTTPServer:
-    """Build (not start) a localhost-only HTTP server exposing the arena."""
+def build_web_server(
+    arena: Arena,
+    port: int = 8765,
+    seat_token: Optional[str] = None,
+) -> ThreadingHTTPServer:
+    """Build (not start) a localhost-only HTTP server exposing the arena.
+
+    When ``seat_token`` is given, every data route requires it as the
+    ``X-Seat-Token`` header or ``token`` query parameter (constant-time
+    compare).  The CLI always passes the hero token.  The Host header must be
+    a loopback name, which blocks DNS-rebinding pages from reaching the seat.
+    """
+    allowed_hosts: set = set()  # filled once the real bound port is known
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args: Any) -> None:  # silence default logging
@@ -2147,41 +2414,70 @@ def build_web_server(arena: Arena, port: int = 8765) -> ThreadingHTTPServer:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_error_json(self, code: int, message: str) -> None:
+            self._send(code, json.dumps({"error": message}).encode("utf-8"),
+                       "application/json")
+
+        def _gate(self, parsed: Any, needs_token: bool) -> bool:
+            """Enforce Host and (for data routes) seat-token checks."""
+            if self.headers.get("Host", "") not in allowed_hosts:
+                self._send_error_json(403, "host not allowed")
+                return False
+            if not needs_token or seat_token is None:
+                return True
+            supplied = self.headers.get("X-Seat-Token") or \
+                (parse_qs(parsed.query).get("token") or [""])[0]
+            if not hmac.compare_digest(supplied.encode("utf-8"),
+                                       seat_token.encode("utf-8")):
+                self._send_error_json(403, "invalid seat token")
+                return False
+            return True
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             if parsed.path in ("/", "/index.html"):
-                self._send(200, _PAGE.encode("utf-8"),
-                           "text/html; charset=utf-8")
+                if self._gate(parsed, needs_token=False):
+                    self._send(200, _PAGE.encode("utf-8"),
+                               "text/html; charset=utf-8")
             elif parsed.path == "/api/state":
+                if not self._gate(parsed, needs_token=True):
+                    return
                 state = arena.web_state()
                 self._send(200, json.dumps(state).encode("utf-8"),
                            "application/json")
             elif parsed.path == "/api/export":
+                if not self._gate(parsed, needs_token=True):
+                    return
                 fmt = (parse_qs(parsed.query).get("format") or ["summary"])[0]
                 try:
-                    text = arena.export_text(fmt)
+                    text = arena.export_text(fmt, viewer_only=True)
                 except ValueError as exc:
-                    self._send(400, json.dumps({"error": str(exc)}).encode(),
-                               "application/json")
+                    self._send_error_json(400, str(exc))
                     return
                 self._send(200, text.encode("utf-8"),
                            "text/plain; charset=utf-8")
             else:
-                self._send(404, b'{"error":"not found"}', "application/json")
+                self._send_error_json(404, "not found")
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             if parsed.path != "/api/action":
-                self._send(404, b'{"error":"not found"}', "application/json")
+                self._send_error_json(404, "not found")
+                return
+            if not self._gate(parsed, needs_token=True):
                 return
             length = int(self.headers.get("Content-Length") or 0)
             try:
                 body = json.loads(self.rfile.read(length) or b"{}")
             except json.JSONDecodeError:
-                self._send(400, b'{"error":"bad json"}', "application/json")
+                self._send_error_json(400, "bad json")
+                return
+            if not isinstance(body, dict):
+                self._send_error_json(400, "body must be a JSON object")
                 return
             try:
                 arena.web_action(str(body.get("action", "")),
@@ -2190,10 +2486,11 @@ def build_web_server(arena: Arena, port: int = 8765) -> ThreadingHTTPServer:
                 self._send(200, json.dumps(state).encode("utf-8"),
                            "application/json")
             except LegalActionError as exc:
-                self._send(400, json.dumps({"error": str(exc)}).encode(),
-                           "application/json")
+                self._send_error_json(400, str(exc))
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    bound = server.server_address[1]  # port 0 picks a free port
+    allowed_hosts.update({f"127.0.0.1:{bound}", f"localhost:{bound}"})
     return server
 
 
@@ -2289,8 +2586,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="ask Inkling for an optional probability "
                              "distribution over legal actions and sample it; "
                              "proposals are logged, never shown to humans")
+    parser.add_argument("--shot-clock-secs", dest="shot_clock_secs",
+                        type=parse_shot_clock, default=30.0,
+                        help="human action clock in seconds; on expiry the "
+                             "arena checks if legal, else folds. 0 disables")
+    parser.add_argument("--export-pokerstars", dest="export_pokerstars",
+                        default=None, metavar="PATH",
+                        help="write the full session as a PokerStars hand "
+                             "history on exit (operator copy)")
     parser.add_argument("--out", default="results/live_arena")
     return parser
+
+
+def parse_shot_clock(text: str) -> float:
+    """Human action clock in seconds; 0 disables it."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"bad shot clock {text!r}")
+    if not math.isfinite(value) or value < 0.0:
+        raise argparse.ArgumentTypeError("shot clock must be >= 0 seconds")
+    return value
 
 
 def config_from_args(args: argparse.Namespace) -> ArenaConfig:
@@ -2301,7 +2617,39 @@ def config_from_args(args: argparse.Namespace) -> ArenaConfig:
         model=args.model, reasoning_effort=args.effort,
         decision_timeout=args.timeout, out_dir=args.out,
         temperature=args.temperature, top_p=args.top_p,
-        mixed_strategy=args.mixed_strategy)
+        mixed_strategy=args.mixed_strategy,
+        shot_clock_secs=args.shot_clock_secs)
+
+
+def read_hero_line(arena: Arena, prompt: str) -> Optional[str]:
+    """Read the hero's action line while the shot clock runs.
+
+    Returns None when the clock expires before a line arrives.  With no clock
+    running this is a plain ``input()``.
+    """
+    remaining = arena.clock_remaining()
+    if remaining is None:
+        return input(prompt)
+    print(prompt, end="", flush=True)
+    ready, _, _ = select.select([sys.stdin], [], [], remaining)
+    if not ready:
+        print()
+        return None
+    line = sys.stdin.readline()
+    if line == "":
+        raise EOFError
+    return line.rstrip("\n")
+
+
+def _finish_session(arena: Arena, args: argparse.Namespace) -> None:
+    """Session-end exports: summary/report/hand history, plus PokerStars."""
+    paths = arena.export_session()
+    print("session exported:", paths)
+    if args.export_pokerstars:
+        out = arena.export_pokerstars(args.export_pokerstars)
+        print("pokerstars hand history:", out)
+    if arena.logger is not None:
+        arena.logger.close()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2312,57 +2660,72 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     arena.open_log(Path(config.out_dir) / "session.jsonl")
 
     if args.ui == "web":
-        server = build_web_server(arena, port=args.port)
-        print(f"Inkling Live Arena: http://127.0.0.1:{args.port} "
-              "(local only, Ctrl-C to stop)")
+        server = build_web_server(arena, port=args.port,
+                                  seat_token=arena.hero_token)
+        bound = server.server_address[1]
+        print(f"Inkling Live Arena: http://127.0.0.1:{bound}/"
+              f"#token={arena.hero_token}")
+        print("  (local only; the token in the URL is the hero seat's login. "
+              "Ctrl-C to stop)")
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
-            paths = arena.export_session()
-            print("session exported:", paths)
+            _finish_session(arena, args)
             server.server_close()
         return 0
 
     # Interactive CLI mode.
     print(f"Live arena: {config.seat_kinds} | blinds "
           f"{config.small_blind}/{config.big_blind} | stack "
-          f"{config.starting_stack} | mode {config.stack_mode}")
+          f"{config.starting_stack} | mode {config.stack_mode} | "
+          f"shot clock {config.shot_clock_secs:g}s")
     arena.next_hand()
-    while True:
-        table = arena.table
-        if table.hand_over:
-            for r in table.showdown_results:
-                print(f"  >> {r['seat']} wins {r['wins']} "
-                      f"({r.get('hand', '')})")
-            if args.hands and arena.hands_played >= args.hands:
+    try:
+        while True:
+            arena.enforce_clock()
+            table = arena.table
+            if table.hand_over:
+                for r in table.showdown_results:
+                    print(f"  >> {r['seat']} wins {r['wins']} "
+                          f"({r.get('hand', '')})")
+                if args.hands and arena.hands_played >= args.hands:
+                    break
+                arena.next_hand()
+                continue
+            state = table.public_state(arena.hero_idx)
+            print(f"\n--- Hand #{state['hand_number']} {state['street']} "
+                  f"pot {state['pot']} board [{state['board']}] ---")
+            for s in state["seats"]:
+                cards = "---" if s["folded"] else (s["hole"] or "??")
+                print(f"  {s['name']:<16} stack {s['stack']:>6} "
+                      f"bet {s['bet_this_street']:>5} "
+                      f"{'BTN ' if s['is_button'] else '    '}{cards}")
+            turn = table.next_to_act()
+            if turn != arena.hero_idx:
+                arena.play_until_human_or_end()
+                continue
+            print("  legal:", ", ".join(state["legal"]))
+            remaining = arena.clock_remaining()
+            if remaining is not None:
+                print(f"  shot clock: {remaining:.0f}s")
+            raw = read_hero_line(arena, "your action> ")
+            if raw is None:
+                arena.enforce_clock(force=True)
+                print("  !! shot clock expired: automatic action applied")
+                continue
+            raw = raw.strip()
+            if raw in ("quit", "exit", "q"):
                 break
-            arena.next_hand()
-            continue
-        state = table.public_state(arena.hero_idx)
-        print(f"\n--- Hand #{state['hand_number']} {state['street']} "
-              f"pot {state['pot']} board [{state['board']}] ---")
-        for s in state["seats"]:
-            cards = "---" if s["folded"] else (s["hole"] or "??")
-            print(f"  {s['name']:<16} stack {s['stack']:>6} "
-                  f"bet {s['bet_this_street']:>5} "
-                  f"{'BTN ' if s['is_button'] else '    '}{cards}")
-        turn = table.next_to_act()
-        if turn != arena.hero_idx:
-            arena.play_until_human_or_end()
-            continue
-        print("  legal:", ", ".join(state["legal"]))
-        raw = input("your action> ").strip()
-        if raw in ("quit", "exit", "q"):
-            break
-        try:
-            action, amount = parse_cli_action(raw)
-            arena.apply_hero_action(action, amount)
-        except (LegalActionError, ValueError) as exc:
-            print(f"  !! {exc}")
-    paths = arena.export_session()
-    print("session exported:", paths)
+            try:
+                action, amount = parse_cli_action(raw)
+                arena.apply_hero_action(action, amount)
+            except (LegalActionError, ValueError) as exc:
+                print(f"  !! {exc}")
+    except EOFError:
+        pass  # stdin closed: end the session cleanly
+    _finish_session(arena, args)
     return 0
 
 

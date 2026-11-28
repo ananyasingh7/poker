@@ -1345,5 +1345,537 @@ class CliSamplingArgsTests(unittest.TestCase):
         self.assertEqual(args.top_p, 1.0)
 
 
+# ---------------------------------------------------------------------------
+# Hardening: card privacy, shot clock, reconnect, export integrity
+# ---------------------------------------------------------------------------
+
+import random  # noqa: E402
+import re as _re  # noqa: E402
+from decimal import Decimal  # noqa: E402
+from unittest import mock  # noqa: E402
+
+from live_table_arena import (  # noqa: E402
+    InklingStats,
+    Table as _Table,
+    cards_str,
+    hand_to_evaluator_record,
+    nearest_rank_percentile,
+    viewer_safe_record,
+)
+
+_CARD_RE = _re.compile(r"\b[2-9TJQKA][cdhs]\b")
+
+
+def _card_tokens(obj):
+    """Every card-looking token in the string values of a JSON-able object."""
+    found = set()
+
+    def walk(value):
+        if isinstance(value, str):
+            found.update(_CARD_RE.findall(value))
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(obj)
+    return found
+
+
+def _board_tokens(arena):
+    return _card_tokens(cards_str(arena.table.board)) if arena.table.board \
+        else set()
+
+
+def _hero_tokens(arena):
+    return {card_str(c) for c in arena.table.seats[arena.hero_idx].hole}
+
+
+def _others_hidden_tokens(arena):
+    """Other seats' hole cards that are still hidden right now."""
+    hidden = set()
+    for i, seat in enumerate(arena.table.seats):
+        if i != arena.hero_idx:
+            hidden |= {card_str(c) for c in seat.hole}
+    return hidden - _board_tokens(arena) - _hero_tokens(arena)
+
+
+@contextmanager
+def _running_web(arena, token):
+    server = build_web_server(arena, port=0, seat_token=token)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _http(base, path, token=None, body=None, host=None):
+    """Return (status, text); HTTP error codes are returned, not raised."""
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(base + path, data=data,
+                                 method="POST" if body is not None else "GET")
+    req.add_header("Content-Type", "application/json")
+    if token is not None:
+        req.add_header("X-Seat-Token", token)
+    if host is not None:
+        req.add_header("Host", host)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        text = exc.read().decode("utf-8")
+        exc.close()
+        return exc.code, text
+
+
+class _FakeClock:
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, secs):
+        self.now += secs
+
+
+def _arena_with(seats=("human", "inkling", "tight"), seed=21, out_dir=None,
+                shot_clock=0.0, token=None, clock=None, endpoint=None):
+    config = ArenaConfig(
+        seat_kinds=list(seats), seed=seed,
+        endpoint=endpoint or "http://127.0.0.1:9",
+        model="inkling:free", decision_timeout=2.0,
+        out_dir=out_dir or "results/test_arena",
+        shot_clock_secs=shot_clock, seat_token=token)
+    return Arena(config, clock=clock or time.monotonic)
+
+
+class CardPrivacyTests(unittest.TestCase):
+    def test_seat_never_sees_hidden_cards_mid_hand(self):
+        """Walk a hand; at every decision point the hero's engine view and the
+        HTTP JSON contain no other seat's still-hidden cards."""
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            arena = _arena_with(out_dir=tmp, endpoint=endpoint,
+                                token="secret-token")
+            arena.open_log(Path(tmp) / "session.jsonl")
+            self.addCleanup(lambda: arena.logger and arena.logger.close())
+            with _running_web(arena, "secret-token") as base:
+                arena.start_hand()
+                decision_points = 0
+                while not arena.table.hand_over:
+                    hidden = _others_hidden_tokens(arena)
+                    engine_view = arena.table.public_state(arena.hero_idx)
+                    self.assertFalse(_card_tokens(engine_view) & hidden,
+                                     "engine view leaked hidden cards")
+                    status, text = _http(base, "/api/state",
+                                         token="secret-token")
+                    self.assertEqual(status, 200)
+                    self.assertFalse(_card_tokens(json.loads(text)) & hidden,
+                                     "HTTP view leaked hidden cards")
+                    decision_points += 1
+                    if arena.table.next_to_act() == arena.hero_idx:
+                        legal = arena.table.legal_actions(arena.hero_idx)
+                        arena.apply_hero_action(
+                            "check" if legal["check"] else "call")
+                    else:
+                        arena.step()
+                self.assertGreater(decision_points, 3)
+
+    def test_folded_hole_cards_stay_hidden_after_fold_win(self):
+        table = _Table([Seat("hero", kind="human"),
+                        Seat("Inkling", kind="inkling")],
+                       rng=random.Random(4))
+        table.start_hand()
+        table.apply_action(0, "fold")  # heads-up: the button acts first
+        self.assertTrue(table.hand_over)
+        state = table.public_state(0)
+        inkling = next(s for s in state["seats"] if s["name"] == "Inkling")
+        self.assertEqual(inkling["hole"], "")
+        self.assertEqual(state["viewer_hole"], cards_str(table.seats[0].hole))
+
+    def test_showdown_reveals_only_contesting_seats(self):
+        table = _Table([Seat("hero", kind="human"),
+                        Seat("Inkling", kind="inkling"),
+                        Seat("tight", kind="scripted")],
+                       rng=random.Random(9))
+        table.start_hand()
+        table.apply_action(0, "fold")  # hero folds preflop
+        while not table.hand_over:
+            turn = table.next_to_act()
+            legal = table.legal_actions(turn)
+            table.apply_action(turn, "check" if legal["check"] else "call")
+        state = table.public_state(1)
+        holes = {s["name"]: s["hole"] for s in state["seats"]}
+        self.assertEqual(holes["Inkling"], cards_str(table.seats[1].hole))
+        self.assertEqual(holes["tight"], cards_str(table.seats[2].hole))
+        # The folded hero's cards stay hidden from the other seats.
+        self.assertEqual(holes["hero"], "")
+
+    def test_http_rejects_missing_or_wrong_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arena = _arena_with(out_dir=tmp, token="tok-123")
+            with _running_web(arena, "tok-123") as base:
+                status, body = _http(base, "/api/state")
+                self.assertEqual(status, 403)
+                self.assertNotIn("seats", body)
+                status, _ = _http(base, "/api/state", token="wrong")
+                self.assertEqual(status, 403)
+                status, _ = _http(base, "/api/export?format=summary")
+                self.assertEqual(status, 403)
+                status, _ = _http(base, "/api/action", token="wrong",
+                                  body={"action": "fold"})
+                self.assertEqual(status, 403)
+                status, body = _http(base, "/api/state", token="tok-123")
+                self.assertEqual(status, 200)
+                self.assertIn("seats", json.loads(body))
+
+    def test_host_header_must_be_loopback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arena = _arena_with(out_dir=tmp, token="tok-123")
+            with _running_web(arena, "tok-123") as base:
+                port = base.rsplit(":", 1)[1]
+                status, _ = _http(base, "/", host=f"evil.example:{port}")
+                self.assertEqual(status, 403)
+                status, _ = _http(base, "/", host=f"localhost:{port}")
+                self.assertEqual(status, 200)
+
+    def test_http_exports_hide_unshown_cards_per_hand(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            arena = _arena_with(out_dir=tmp, endpoint=endpoint,
+                                token="tok-x", seed=33)
+            arena.open_log(Path(tmp) / "session.jsonl")
+            self.addCleanup(lambda: arena.logger and arena.logger.close())
+            drive_arena(arena, hands=6)
+            with _running_web(arena, "tok-x") as base:
+                status, txt = _http(base, "/api/export?format=txt&token=tok-x")
+                self.assertEqual(status, 200)
+                blocks = txt.split("PokerStars Hand #")[1:]
+                self.assertEqual(len(blocks), len(arena.hand_records))
+                for block, record in zip(blocks, arena.hand_records):
+                    shown = set(record.get("showdown_seats", []))
+                    board = _card_tokens(record["final_board"])
+                    for d in record["dealt"]:
+                        if d["name"] in shown or d["name"] == "hero":
+                            continue
+                        leaked = _card_tokens(d["hole"]) - board
+                        self.assertFalse(
+                            _card_tokens(block) & leaked - _card_tokens(
+                                "".join(h for h in [record["final_board"]])),
+                            f"txt export leaked {d['name']}'s cards")
+                status, jsonl = _http(base,
+                                      "/api/export?format=jsonl&token=tok-x")
+                self.assertEqual(status, 200)
+                self.assertNotIn("strategy", jsonl)
+                self.assertNotIn("pot_awards", jsonl)
+                for line, record in zip(jsonl.splitlines(),
+                                        arena.hand_records):
+                    names = [d["name"] for d in json.loads(line)["dealt"]]
+                    shown = set(record.get("showdown_seats", []))
+                    self.assertTrue(set(names) <= {"hero"} | shown)
+
+    def test_viewer_safe_record_strips_policy_audit(self):
+        record = {
+            "hand_number": 1, "showdown_seats": ["Inkling"],
+            "dealt": [{"name": "hero", "hole": "As Kd"},
+                      {"name": "Inkling", "hole": "Qh Qc"},
+                      {"name": "tight", "hole": "2c 7d"}],
+            "decisions": [{"seat": "Inkling", "action": "call",
+                           "strategy": [{"action": "call", "prob": 1.0}],
+                           "strategy_rejected": 1, "sampled": True}],
+        }
+        safe = viewer_safe_record(record, "hero")
+        self.assertEqual([d["name"] for d in safe["dealt"]],
+                         ["hero", "Inkling"])
+        self.assertEqual(safe["decisions"],
+                         [{"seat": "Inkling", "action": "call"}])
+        self.assertEqual(len(record["dealt"]), 3)  # operator copy untouched
+
+
+class ShotClockTests(unittest.TestCase):
+    def test_clock_reports_remaining_time(self):
+        clock = _FakeClock()
+        arena = _arena_with(seats=("human", "inkling"), shot_clock=30.0,
+                            clock=clock)
+        arena.start_hand()
+        arena.play_until_human_or_end()
+        self.assertEqual(arena.table.next_to_act(), arena.hero_idx)
+        self.assertAlmostEqual(arena.clock_remaining(), 30.0)
+        clock.advance(12)
+        self.assertAlmostEqual(arena.clock_remaining(), 18.0)
+        self.assertFalse(arena.enforce_clock())
+
+    def test_expired_clock_folds_when_check_not_legal(self):
+        clock = _FakeClock()
+        arena = _arena_with(seats=("human", "inkling"), shot_clock=30.0,
+                            clock=clock)
+        arena.start_hand()
+        arena.play_until_human_or_end()
+        # Heads-up SB facing the big blind: check is illegal, so fold.
+        clock.advance(31)
+        self.assertTrue(arena.enforce_clock())
+        self.assertTrue(arena.table.hand_over)
+        hero_actions = [h["action"] for h in arena.table.history
+                        if h.get("type") == "action" and h["seat"] == "hero"]
+        self.assertEqual(hero_actions, ["folds"])
+        self.assertEqual(arena.clock_timeouts, 1)
+
+    def test_expired_clock_checks_when_legal(self):
+        clock = _FakeClock()
+        arena = _arena_with(seats=("human", "inkling"), shot_clock=30.0,
+                            clock=clock)
+        arena.start_hand()
+        arena.play_until_human_or_end()
+        arena.apply_hero_action("call")
+        arena.play_until_human_or_end()
+        self.assertEqual(arena.table.next_to_act(), arena.hero_idx)
+        self.assertTrue(arena.table.legal_actions(arena.hero_idx)["check"])
+        clock.advance(31)
+        self.assertTrue(arena.enforce_clock())
+        self.assertFalse(arena.table.hand_over)
+        self.assertEqual(arena.table.history[-1]["action"], "checks")
+        self.assertEqual(arena.current_record["clock_timeouts"][-1]["action"],
+                         "check")
+
+    def test_zero_disables_clock(self):
+        clock = _FakeClock()
+        arena = _arena_with(seats=("human", "inkling"), shot_clock=0,
+                            clock=clock)
+        arena.start_hand()
+        arena.play_until_human_or_end()
+        self.assertIsNone(arena.clock_remaining())
+        clock.advance(10_000)
+        self.assertFalse(arena.enforce_clock())
+        self.assertFalse(arena.enforce_clock(force=True))
+
+    def test_late_web_action_after_expiry_is_rejected(self):
+        clock = _FakeClock()
+        arena = _arena_with(seats=("human", "inkling"), shot_clock=30.0,
+                            clock=clock)
+        arena.start_hand()
+        arena.play_until_human_or_end()
+        clock.advance(45)
+        with self.assertRaises(LegalActionError):
+            arena.web_action("call", None)
+        self.assertTrue(arena.table.hand_over)  # the timeout fold applied
+
+    def test_reconnect_restores_state_without_resetting_clock(self):
+        clock = _FakeClock()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            arena = _arena_with(seats=("human", "inkling"), out_dir=tmp,
+                                endpoint=endpoint, clock=clock,
+                                token="rc-token", shot_clock=30.0)
+            arena.start_hand()
+            arena.play_until_human_or_end()
+            with _running_web(arena, "rc-token") as base:
+                _, first = _http(base, "/api/state", token="rc-token")
+                first = json.loads(first)
+                clock.advance(10)
+                # A new connection (new tab or device) with the seat token.
+                _, second = _http(base, "/api/state", token="rc-token")
+                second = json.loads(second)
+                for key in ("hand_number", "street", "board", "pot",
+                            "current_bet", "to_act", "legal", "seats",
+                            "viewer_hole", "button"):
+                    self.assertEqual(first[key], second[key], key)
+                self.assertAlmostEqual(first["clock"]["remaining_secs"], 30.0)
+                self.assertAlmostEqual(second["clock"]["remaining_secs"], 20.0)
+                self.assertEqual(second["to_act"], "hero")
+
+    def test_clock_restarts_for_each_new_decision(self):
+        clock = _FakeClock()
+        arena = _arena_with(seats=("human", "inkling"), shot_clock=30.0,
+                            clock=clock)
+        arena.start_hand()
+        arena.play_until_human_or_end()
+        clock.advance(25)
+        arena.apply_hero_action("call")
+        arena.play_until_human_or_end()
+        self.assertAlmostEqual(arena.clock_remaining(), 30.0)
+
+
+class LatencyTelemetryTests(unittest.TestCase):
+    def test_nearest_rank_percentiles(self):
+        values = [10.0 * k for k in range(1, 11)]  # 10..100
+        self.assertEqual(nearest_rank_percentile(values, 50), 50.0)
+        self.assertEqual(nearest_rank_percentile(values, 95), 100.0)
+        self.assertEqual(nearest_rank_percentile([], 50), 0.0)
+        self.assertEqual(nearest_rank_percentile([7.0], 95), 7.0)
+
+    def test_inkling_stats_report_p50_and_p95(self):
+        stats = InklingStats(latencies_ms=[float(x) for x in range(1, 21)])
+        summary = stats.summary()
+        self.assertEqual(summary["p50_latency_ms"], 10.0)
+        self.assertEqual(summary["p95_latency_ms"], 19.0)
+        self.assertEqual(summary["mean_latency_ms"], 10.5)
+
+
+class ActionLoggingTests(unittest.TestCase):
+    def test_hero_action_logged_exactly_once(self):
+        """Regression: actions used to be written to history twice, which
+        corrupted the PokerStars export and the preflop HUD counts."""
+        arena = _arena_with(seats=("human", "inkling"))
+        arena.start_hand()
+        arena.play_until_human_or_end()
+        arena.apply_hero_action("fold")
+        actions = [h for h in arena.table.history if h.get("type") == "action"]
+        self.assertEqual([a["action"] for a in actions], ["folds"])
+
+    def test_every_engine_action_logged_exactly_once(self):
+        calls = []
+        original = _Table.apply_action
+
+        def counting(table_self, seat_idx, action, amount=None):
+            calls.append(action)
+            return original(table_self, seat_idx, action, amount)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint, \
+                mock.patch.object(_Table, "apply_action", counting):
+            arena = _arena_with(out_dir=tmp, endpoint=endpoint, seed=5)
+            drive_arena(arena, hands=1)
+        logged = arena.hand_records[0]["actions"]
+        self.assertEqual(len(logged), len(calls))
+        self.assertGreater(len(calls), 2)
+
+
+class PokerStarsEndToEndTests(unittest.TestCase):
+    """Export a live session and check it parses and reconciles chips."""
+
+    _COMMIT = _re.compile(
+        r"^(?P<name>.+?): (?P<verb>posts small blind|posts big blind|calls|"
+        r"bets) \$(?P<amt>[\d.]+)")
+    _RAISE = _re.compile(r"^(?P<name>.+?): raises \$[\d.]+ to \$(?P<to>[\d.]+)")
+    _REFUND = _re.compile(r"^Uncalled bet \(\$(?P<amt>[\d.]+)\) returned to (?P<name>.+)$")
+    _WIN = _re.compile(r"^(?P<name>.+?) collected \$(?P<amt>[\d.]+) from ")
+
+    @classmethod
+    def _chip_deltas(cls, block):
+        """Per-player net chips parsed from one PokerStars hand block."""
+        committed, won, street_commit = {}, {}, {}
+        for line in block.splitlines():
+            if line.startswith("*** "):
+                street_commit = {}
+                continue
+            if m := cls._COMMIT.match(line):
+                name, amount = m["name"], Decimal(m["amt"])
+                committed[name] = committed.get(name, Decimal(0)) + amount
+                street_commit[name] = street_commit.get(name, Decimal(0)) + amount
+            elif m := cls._RAISE.match(line):
+                name, to = m["name"], Decimal(m["to"])
+                added = to - street_commit.get(name, Decimal(0))
+                committed[name] = committed.get(name, Decimal(0)) + added
+                street_commit[name] = to
+            elif m := cls._REFUND.match(line):
+                name = m["name"]
+                committed[name] = committed.get(name, Decimal(0)) - \
+                    Decimal(m["amt"])
+            elif m := cls._WIN.match(line):
+                name = m["name"]
+                won[name] = won.get(name, Decimal(0)) + Decimal(m["amt"])
+        names = set(committed) | set(won)
+        return {n: won.get(n, Decimal(0)) - committed.get(n, Decimal(0))
+                for n in names}
+
+    def test_exported_hand_histories_parse_and_match_chip_deltas(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            arena = _arena_with(out_dir=tmp, endpoint=endpoint, seed=12)
+            drive_arena(arena, hands=12)
+            out = arena.export_pokerstars(Path(tmp) / "hands.txt")
+            text = out.read_text(encoding="utf-8")
+            blocks = text.split("PokerStars Hand #")[1:]
+            self.assertEqual(len(blocks), len(arena.hand_records))
+            for block_text, record in zip(blocks, arena.hand_records):
+                block = "PokerStars Hand #" + block_text
+                self.assertTrue(block.startswith(
+                    f"PokerStars Hand #{record['hand_number']}:"))
+                self.assertIn("*** SUMMARY ***", block)
+                seat_lines = [ln for ln in block.splitlines()
+                              if _re.match(r"^Seat \d+: .* in chips\)$", ln)]
+                self.assertEqual(len(seat_lines), 3)
+                deltas = self._chip_deltas(block)
+                for name, chips in record["net"].items():
+                    self.assertEqual(
+                        deltas.get(name, Decimal(0)), Decimal(chips),
+                        f"hand {record['hand_number']} {name} mismatch")
+
+    def test_operator_export_uses_real_seat_names(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            arena = _arena_with(out_dir=tmp, endpoint=endpoint, seed=12)
+            drive_arena(arena, hands=2)
+            text = arena.export_pokerstars(Path(tmp) / "h.txt").read_text()
+            self.assertIn("Dealt to hero [", text)
+            self.assertIn("Inkling", text)
+            self.assertNotIn("Player2", text)
+
+    def test_evaluator_record_conversion_shape(self):
+        arena = _arena_with(seats=("human", "inkling"), seed=3)
+        drive_arena(arena, hands=1)
+        converted = hand_to_evaluator_record(arena.hand_records[0], 50, 100)
+        self.assertEqual(converted["version"], 1)
+        self.assertEqual(len(converted["holes"]), 2)
+        self.assertEqual(converted["rules"],
+                         {"small_blind": 50, "big_blind": 100})
+        kinds = {e["event"] for e in converted["events"]}
+        self.assertIn("blind", kinds)
+        self.assertIn("award", kinds)
+
+
+class ChipConservationTests(unittest.TestCase):
+    """Regression: net results used post-blind stacks, so blinds vanished."""
+
+    def test_net_sums_to_zero_every_hand(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock_openai_server() as endpoint:
+            arena = _arena_with(out_dir=tmp, endpoint=endpoint, seed=8,
+                                seats=("human", "inkling", "tight", "lag"))
+            drive_arena(arena, hands=15)
+            for record in arena.hand_records:
+                self.assertEqual(sum(record["net"].values()), 0,
+                                 f"hand {record['hand_number']} not zero-sum")
+            total = sum(sum(r["net"].values()) for r in arena.hand_records)
+            self.assertEqual(total, 0)
+
+
+class CliShotClockArgsTests(unittest.TestCase):
+    def test_shot_clock_defaults_to_thirty_seconds(self):
+        args = arena_mod.build_arg_parser().parse_args([])
+        self.assertEqual(args.shot_clock_secs, 30.0)
+        self.assertEqual(config_from_args_for_test(args).shot_clock_secs, 30.0)
+
+    def test_zero_disables_and_flows_into_config(self):
+        args = arena_mod.build_arg_parser().parse_args(
+            ["--shot-clock-secs", "0"])
+        self.assertEqual(config_from_args_for_test(args).shot_clock_secs, 0.0)
+
+    def test_negative_or_nonfinite_shot_clock_rejected(self):
+        parser = arena_mod.build_arg_parser()
+        for bad in ("-1", "nan", "inf", "soon"):
+            with self.assertRaises(SystemExit):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    parser.parse_args(["--shot-clock-secs", bad])
+
+    def test_export_pokerstars_flag(self):
+        args = arena_mod.build_arg_parser().parse_args(
+            ["--export-pokerstars", "/tmp/x.txt"])
+        self.assertEqual(args.export_pokerstars, "/tmp/x.txt")
+        self.assertIsNone(arena_mod.build_arg_parser().parse_args(
+            []).export_pokerstars)
+
+
+def config_from_args_for_test(args):
+    return arena_mod.config_from_args(args)
+
+
 if __name__ == "__main__":
     unittest.main()

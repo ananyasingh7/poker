@@ -359,9 +359,14 @@ def run_training(
     _write_metrics_prefix(metrics_path, metric_rows)
 
     service = service_factory(base_model)
-    client = service.create_lora_training_client(
-        base_model=base_model, rank=lora_rank, load_state_path=load_state_path
-    )
+    if load_state_path is None:
+        client = service.create_lora_training_client(
+            base_model=base_model, rank=lora_rank
+        )
+    else:
+        client = service.create_training_client_from_state(
+            load_state_path, base_model=base_model
+        )
     info = client.get_info()
     model_name = getattr(
         getattr(getattr(info, "model_data", None), "model", None), "name", None
@@ -428,9 +433,10 @@ def run_training(
         datums = [datum_builder(p) for p in payloads]
 
         fb = client.forward_backward(datums, "cross_entropy")
-        opt = client.optim_step(
-            _adam_params(lr) if _tinker is not None else {"learning_rate": lr}
-        )
+        if _tinker is not None:
+            opt = client.optim_step(adam_params=_adam_params(lr))
+        else:
+            opt = client.optim_step({"learning_rate": lr})
         outputs = fb.result().loss_fn_outputs if hasattr(fb.result(), "loss_fn_outputs") else fb.result()["loss_fn_outputs"]
         opt.result()
 

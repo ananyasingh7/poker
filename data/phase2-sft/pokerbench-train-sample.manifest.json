@@ -1,0 +1,21 @@
+{
+  "file": "data/phase2-sft/pokerbench-train-sample.jsonl",
+  "rows_written": 5000,
+  "seed": 20261128,
+  "sha256": "6319b1d6629a0d361c869f0536bbbd7917694634bc184947ebf174495e7b096f",
+  "source": "data/phase2-sft/pokerbench-train-dedup.jsonl",
+  "strata": {
+    "river/bet": 500,
+    "river/call": 500,
+    "river/check": 500,
+    "river/fold": 500,
+    "river/raise": 500,
+    "turn/bet": 500,
+    "turn/call": 500,
+    "turn/check": 500,
+    "turn/fold": 500,
+    "turn/raise": 500
+  },
+  "test_input": "hf:RZ412/PokerBench",
+  "total": 5000
+}

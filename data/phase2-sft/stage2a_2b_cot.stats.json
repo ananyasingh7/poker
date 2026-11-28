@@ -1,0 +1,34 @@
+{
+  "by_action": {
+    "call": 1511,
+    "check": 1986,
+    "fold": 1842,
+    "raise_to": 2688
+  },
+  "by_source": {
+    "pokerbench_train": 4324,
+    "rust_lab": 3703
+  },
+  "by_street": {
+    "flop": 947,
+    "preflop": 1342,
+    "river": 3136,
+    "turn": 2602
+  },
+  "rejected": {
+    "duplicates": 1575
+  },
+  "tokenized": {
+    "dropped": {
+      "over_max_length": 0,
+      "render_error": 0
+    },
+    "max_length": 2048,
+    "renderer": "tml_v0",
+    "rows": 8027,
+    "sha256": "65231d6f116dbb22af528fce0d0926ffd0f31fb049f6c97a5768a8521f1abde8",
+    "tokenizer_model": "thinkingmachines/Inkling-2-Mini",
+    "tokens_out": "data/phase2-sft/stage2a_2b_cot.tokens.jsonl"
+  },
+  "total": 8027
+}

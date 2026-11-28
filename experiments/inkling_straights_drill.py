@@ -138,7 +138,7 @@ def message_row(system, view, answer):
 def deal_rows(rng, board, hole, win):
     """One pricing row (cards_only format, no answer in the prompt) and one hand-read row."""
     while True:
-        pot = rng.randint(120, 1800) / 10
+        pot = rng.randint(12, 180)
         bet = round(pot * rng.uniform(0.3, 1.0), 1)
         percent = rng.randint(50, 950) / 10
         gap = payoff("bet", percent / 100, win, pot, bet) - payoff("check", percent / 100, win, pot, bet)

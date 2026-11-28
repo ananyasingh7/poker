@@ -7,6 +7,8 @@ while zero external calls happen.
 """
 
 from contextlib import contextmanager
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -1013,6 +1015,334 @@ class CardHelperTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_card("AsKd")
         self.assertEqual(len(make_deck()), 52)
+
+
+# ---------------------------------------------------------------------------
+# Temperature / top-p / mixed-strategy sampling (offline: chat() is faked)
+# ---------------------------------------------------------------------------
+
+# Facing a bet: check is illegal, call/raise/allin available.
+FACING_BET = {"fold": True, "check": False, "call": 100, "call_allin": None,
+              "bet": None, "raise": (200, 10000), "allin": 10000}
+# Free action: check/bet available, fold and call illegal.
+FREE_ACTION = {"fold": False, "check": True, "call": None, "call_allin": None,
+               "bet": (100, 5000), "raise": None, "allin": 5000}
+
+
+def _client(**kwargs):
+    kwargs.setdefault("sample_seed", 1)
+    return arena_mod.InklingClient("http://127.0.0.1:8000", "inkling:free",
+                                   **kwargs)
+
+
+def _fake_reply(client, content):
+    """Replace the HTTP call so decide() sees ``content`` as the model reply."""
+    seen = {}
+
+    def chat(system, user):
+        seen["user"] = user
+        return content, 1.0
+
+    client.chat = chat
+    return seen
+
+
+class MixedStrategyParseTests(unittest.TestCase):
+    def test_legal_distribution_is_renormalised(self):
+        client = _client(mixed_strategy=True)
+        distribution, rejected = client._parse_strategy(
+            {"strategy": [{"action": "check", "prob": 0.2},
+                          {"action": "bet", "amount": 300, "prob": 0.6}]},
+            FREE_ACTION)
+        self.assertEqual(rejected, 0)
+        probs = {(e["action"], e["amount"]): e["prob"] for e in distribution}
+        self.assertAlmostEqual(probs[("check", None)], 0.25)
+        self.assertAlmostEqual(probs[("bet", 300)], 0.75)
+        self.assertAlmostEqual(sum(probs.values()), 1.0)
+
+    def test_illegal_actions_are_filtered_and_counted(self):
+        client = _client(mixed_strategy=True)
+        # 'check' is illegal facing a bet and 'yell' is not an action at all.
+        distribution, rejected = client._parse_strategy(
+            {"strategy": [{"action": "check", "prob": 0.5},
+                          {"action": "call", "prob": 0.3},
+                          {"action": "yell", "prob": 0.2}]},
+            FACING_BET)
+        self.assertEqual(rejected, 2)
+        self.assertEqual([(e["action"], e["amount"]) for e in distribution],
+                         [("call", 100)])
+        self.assertAlmostEqual(distribution[0]["prob"], 1.0)
+
+    def test_bad_probabilities_are_dropped(self):
+        client = _client(mixed_strategy=True)
+        distribution, rejected = client._parse_strategy(
+            {"strategy": [{"action": "call", "prob": "lots"},
+                          {"action": "fold", "prob": -0.4},
+                          {"action": "call", "prob": float("nan")},
+                          {"action": "fold", "prob": None},
+                          "not-an-object",
+                          {"action": "raise", "amount": 500, "prob": 1.0}]},
+            FACING_BET)
+        self.assertEqual(rejected, 5)
+        self.assertEqual([(e["action"], e["amount"]) for e in distribution],
+                         [("raise", 500)])
+
+    def test_zero_weight_entries_and_duplicates(self):
+        client = _client(mixed_strategy=True)
+        distribution, rejected = client._parse_strategy(
+            {"strategy": [{"action": "raise_to", "amount": 400, "prob": 0.25},
+                          {"action": "raise", "amount": 400, "prob": 0.25},
+                          {"action": "call", "prob": 0.0},
+                          {"action": "call", "prob": 0.5}]},
+            FACING_BET)
+        self.assertEqual(rejected, 0)
+        probs = {(e["action"], e["amount"]): e["prob"] for e in distribution}
+        self.assertEqual(set(probs), {("raise", 400), ("call", 100)})
+        self.assertAlmostEqual(probs[("raise", 400)], 0.5)
+        self.assertAlmostEqual(probs[("call", 100)], 0.5)
+
+    def test_amounts_are_clamped_into_legal_range(self):
+        client = _client(mixed_strategy=True)
+        distribution, _ = client._parse_strategy(
+            {"strategy": [{"action": "raise", "amount": 999999999, "prob": 1}]},
+            FACING_BET)
+        self.assertEqual(distribution[0]["amount"], 10000)
+
+    def test_no_strategy_key_or_empty_total_returns_none(self):
+        client = _client(mixed_strategy=True)
+        self.assertEqual(client._parse_strategy({"action": "call"}, FACING_BET),
+                         (None, 0))
+        self.assertEqual(
+            client._parse_strategy({"strategy": "check 0.5"}, FREE_ACTION),
+            (None, 0))
+        distribution, rejected = client._parse_strategy(
+            {"strategy": [{"action": "fold", "prob": 1.0}]}, FREE_ACTION)
+        self.assertIsNone(distribution)
+        self.assertEqual(rejected, 1)
+
+
+class MixedStrategyDecideTests(unittest.TestCase):
+    def test_mixed_reply_is_sampled_and_proposal_recorded(self):
+        client = _client(mixed_strategy=True, sample_seed=3)
+        _fake_reply(client, json.dumps({"strategy": [
+            {"action": "check", "prob": 0.4},
+            {"action": "bet", "amount": 300, "prob": 0.6}]}))
+        decision = client.decide("facts", FREE_ACTION)
+        self.assertFalse(decision.fallback)
+        self.assertTrue(decision.sampled)
+        self.assertIn((decision.action, decision.amount),
+                      {("check", None), ("bet", 300)})
+        self.assertEqual(sorted(e["action"] for e in decision.strategy),
+                         ["bet", "check"])
+        self.assertAlmostEqual(sum(e["prob"] for e in decision.strategy), 1.0)
+
+    def test_single_action_json_is_backward_compatible(self):
+        client = _client(mixed_strategy=True)
+        _fake_reply(client, '{"action": "call", "amount": 0, "rationale": "x"}')
+        decision = client.decide("facts", FACING_BET)
+        self.assertFalse(decision.fallback)
+        self.assertFalse(decision.sampled)
+        self.assertIsNone(decision.strategy)
+        self.assertEqual((decision.action, decision.amount), ("call", 100))
+
+    def test_unusable_strategy_falls_back_to_single_action_field(self):
+        client = _client(mixed_strategy=True)
+        _fake_reply(client, json.dumps({
+            "strategy": [{"action": "fold", "prob": 1.0}],
+            "action": "check"}))
+        decision = client.decide("facts", FREE_ACTION)
+        self.assertFalse(decision.fallback)
+        self.assertFalse(decision.sampled)
+        self.assertEqual(decision.action, "check")
+        self.assertEqual(decision.strategy_rejected, 1)
+
+    def test_unusable_strategy_without_action_is_safe_fallback(self):
+        client = _client(mixed_strategy=True)
+        _fake_reply(client, '{"strategy": [{"action": "yell", "prob": 1}]}')
+        decision = client.decide("facts", FACING_BET)
+        self.assertTrue(decision.fallback)
+        self.assertEqual(decision.action, "fold")
+
+    def test_strategy_ignored_when_mixed_mode_is_off(self):
+        client = _client(mixed_strategy=False)
+        _fake_reply(client, json.dumps({"strategy": [
+            {"action": "call", "prob": 1.0}]}))
+        decision = client.decide("facts", FACING_BET)
+        self.assertTrue(decision.fallback)
+        self.assertIsNone(decision.strategy)
+        self.assertFalse(decision.sampled)
+
+    def test_instruction_only_sent_in_mixed_mode(self):
+        plain = _client(mixed_strategy=False)
+        seen_plain = _fake_reply(plain, '{"action": "check"}')
+        plain.decide("facts", FREE_ACTION)
+        self.assertEqual(seen_plain["user"], "facts")
+
+        mixed = _client(mixed_strategy=True)
+        seen_mixed = _fake_reply(mixed, '{"action": "check"}')
+        mixed.decide("facts", FREE_ACTION)
+        self.assertTrue(seen_mixed["user"].startswith("facts"))
+        self.assertIn('"strategy"', seen_mixed["user"])
+
+
+class SeededSamplingTests(unittest.TestCase):
+    STRATEGY = json.dumps({"strategy": [
+        {"action": "check", "prob": 0.5},
+        {"action": "bet", "amount": 300, "prob": 0.5}]})
+
+    def _actions(self, sample_seed, draws=60):
+        client = _client(mixed_strategy=True, sample_seed=sample_seed)
+        _fake_reply(client, self.STRATEGY)
+        return [client.decide("facts", FREE_ACTION).action
+                for _ in range(draws)]
+
+    def test_same_seed_reproduces_action_sequence(self):
+        self.assertEqual(self._actions(42), self._actions(42))
+
+    def test_different_seed_changes_sequence(self):
+        self.assertNotEqual(self._actions(42), self._actions(43))
+
+    def test_sampling_frequencies_track_distribution(self):
+        client = _client(mixed_strategy=True, sample_seed=9)
+        distribution = [{"action": "call", "amount": 100, "prob": 0.25},
+                        {"action": "raise", "amount": 400, "prob": 0.75}]
+        counts = {"call": 0, "raise": 0}
+        for _ in range(4000):
+            action, _amount = client._sample_strategy(distribution)
+            counts[action] += 1
+        self.assertAlmostEqual(counts["call"] / 4000, 0.25, delta=0.03)
+
+    def test_sampler_shortfall_uses_last_entry(self):
+        client = _client(mixed_strategy=True)
+        client.sample_rng = type("Fixed", (), {"random": lambda self: 0.999999})()
+        distribution = [{"action": "check", "amount": None, "prob": 0.4999},
+                        {"action": "bet", "amount": 300, "prob": 0.5}]
+        self.assertEqual(client._sample_strategy(distribution),
+                         ("bet", 300))
+
+    def test_sampling_does_not_change_dealt_cards(self):
+        def holes(mixed):
+            config = ArenaConfig(seat_kinds=["human", "inkling"], seed=7,
+                                 endpoint="http://127.0.0.1:8000",
+                                 model="inkling:free", mixed_strategy=mixed)
+            arena = Arena(config)
+            arena.start_hand()
+            return [seat.hole for seat in arena.table.seats]
+
+        self.assertEqual(holes(False), holes(True))
+
+
+class SamplingControlsTests(unittest.TestCase):
+    def test_invalid_temperature_and_top_p_rejected(self):
+        with self.assertRaises(ValueError):
+            _client(temperature=-0.1)
+        with self.assertRaises(ValueError):
+            _client(temperature=2.5)
+        with self.assertRaises(ValueError):
+            _client(top_p=0.0)
+        with self.assertRaises(ValueError):
+            _client(top_p=1.5)
+
+    def test_temperature_and_top_p_forwarded_when_set(self):
+        seen = {}
+
+        class Capture(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                seen["payload"] = json.loads(self.rfile.read(length))
+                body = json.dumps({
+                    "choices": [{"message": {"role": "assistant",
+                                             "content": "{}"}}],
+                    "usage": {}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Capture)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+            client = arena_mod.InklingClient(endpoint, "inkling:free",
+                                             temperature=0.5, top_p=0.9)
+            client.chat("sys", "user")
+            self.assertEqual(seen["payload"]["temperature"], 0.5)
+            self.assertEqual(seen["payload"]["top_p"], 0.9)
+            client = arena_mod.InklingClient(endpoint, "inkling:free")
+            client.chat("sys", "user")
+            self.assertEqual(seen["payload"]["temperature"], 0.0)
+            self.assertNotIn("top_p", seen["payload"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_hand_log_keeps_proposal_but_live_state_does_not(self):
+        config = ArenaConfig(seat_kinds=["human", "inkling"], seed=11,
+                             endpoint="http://127.0.0.1:8000",
+                             model="inkling:free", mixed_strategy=True)
+        arena = Arena(config)
+        _fake_reply(arena.client, json.dumps({"strategy": [
+            {"action": "check", "prob": 0.5},
+            {"action": "call", "prob": 0.5}]}))
+        drive_arena(arena, hands=2)
+        # Audit log: completed hands carry the proposed distribution + sample.
+        logged = [d for r in arena.hand_records for d in r.get("decisions", [])
+                  if "strategy" in d]
+        self.assertTrue(logged)
+        for decision in logged:
+            self.assertTrue(decision["sampled"])
+            self.assertIn("prob", decision["strategy"][0])
+        # Live player view: no proposal text leaks through the web state.
+        state = arena.web_state()
+        self.assertNotIn("strategy", json.dumps(state))
+        self.assertNotIn('"prob"', json.dumps(state))
+        self.assertNotIn("prob", state["telemetry"])
+
+
+class CliSamplingArgsTests(unittest.TestCase):
+    def test_defaults_are_deterministic(self):
+        args = arena_mod.build_arg_parser().parse_args([])
+        self.assertEqual(args.temperature, 0.0)
+        self.assertIsNone(args.top_p)
+        self.assertFalse(args.mixed_strategy)
+        config = arena_mod.config_from_args(args)
+        self.assertEqual(config.temperature, 0.0)
+        self.assertIsNone(config.top_p)
+        self.assertFalse(config.mixed_strategy)
+
+    def test_stochastic_flags_flow_into_config(self):
+        args = arena_mod.build_arg_parser().parse_args(
+            ["--temperature", "0.5", "--top-p", "0.9", "--mixed-strategy",
+             "--seed", "7"])
+        config = arena_mod.config_from_args(args)
+        self.assertEqual(config.temperature, 0.5)
+        self.assertEqual(config.top_p, 0.9)
+        self.assertTrue(config.mixed_strategy)
+        self.assertEqual(config.seed, 7)
+        arena = Arena(config)
+        self.assertEqual(arena.client.temperature, 0.5)
+        self.assertEqual(arena.client.top_p, 0.9)
+        self.assertTrue(arena.client.mixed_strategy)
+
+    def test_out_of_range_values_rejected_by_cli(self):
+        parser = arena_mod.build_arg_parser()
+        for argv in (["--temperature", "3"], ["--temperature", "-1"],
+                     ["--temperature", "warm"], ["--top-p", "0"],
+                     ["--top-p", "1.2"]):
+            with self.subTest(argv=argv), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                parser.parse_args(argv)
+
+    def test_top_p_of_one_is_accepted(self):
+        args = arena_mod.build_arg_parser().parse_args(["--top-p", "1"])
+        self.assertEqual(args.top_p, 1.0)
 
 
 if __name__ == "__main__":

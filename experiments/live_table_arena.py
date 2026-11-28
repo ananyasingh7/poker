@@ -37,6 +37,9 @@ CLI usage::
         --model thinkingmachines/Inkling-2-Mini:peft:65536:free
     python experiments/live_table_arena.py --ui web --port 8765 \\
         --seats human,inkling,tight,loose_passive,lag,calling_station
+Stochastic play (opt-in; default stays deterministic at temperature 0)::
+    python experiments/live_table_arena.py --temperature 0.5 --top-p 0.9 \\
+        --mixed-strategy --seed 7
 """
 
 from __future__ import annotations
@@ -96,6 +99,8 @@ __all__ = [
     "Arena",
     "build_web_server",
     "parse_cli_action",
+    "build_arg_parser",
+    "config_from_args",
     "main",
 ]
 
@@ -322,6 +327,13 @@ class DecisionRecord:
     fallback: bool = False
     reason: str = ""
     raw: str = ""
+    # Mixed-strategy audit fields: the legal, renormalised proposal the action
+    # was sampled from (None for single-action replies), how many proposed
+    # entries were discarded as illegal/malformed, and whether the action came
+    # from sampling a distribution.
+    strategy: Optional[List[Dict[str, Any]]] = None
+    strategy_rejected: int = 0
+    sampled: bool = False
 
 
 class Table:
@@ -1078,6 +1090,17 @@ def build_facts(
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
+# Appended to the facts block in --mixed-strategy mode.  The model may still
+# answer with the single-action JSON; the strategy form is optional.
+MIXED_STRATEGY_INSTRUCTION = (
+    "\nOptional mixed strategy: if you are indifferent between lines or want to "
+    "balance your play, you may instead reply with a distribution over LEGAL "
+    'actions, e.g. {"strategy": [{"action": "check", "prob": 0.4}, '
+    '{"action": "raise", "amount": 18, "prob": 0.6}]}. Each prob is your '
+    "probability for that action and should sum to 1. Otherwise reply with the "
+    "single-action JSON above."
+)
+
 
 def extract_json_object(text: str) -> Optional[Dict[str, Any]]:
     """Extract a JSON object from a model reply (think-block/fence aware)."""
@@ -1146,6 +1169,9 @@ class InklingClient:
         timeout: float = 15.0,
         max_tokens: int = 512,
         temperature: float = 0.0,
+        top_p: Optional[float] = None,
+        mixed_strategy: bool = False,
+        sample_seed: Optional[int] = None,
     ) -> None:
         require_local_endpoint(endpoint)  # hard gate: localhost only
         if not model or not model.strip():
@@ -1154,10 +1180,19 @@ class InklingClient:
         self.model = model.strip()
         if reasoning_effort not in ("none", "low", "medium", "high"):
             raise ValueError(f"bad reasoning_effort {reasoning_effort!r}")
+        if not 0.0 <= float(temperature) <= 2.0:
+            raise ValueError(f"temperature must be in [0, 2], got {temperature!r}")
+        if top_p is not None and not 0.0 < float(top_p) <= 1.0:
+            raise ValueError(f"top_p must be in (0, 1], got {top_p!r}")
         self.reasoning_effort = reasoning_effort
         self.timeout = float(timeout)
         self.max_tokens = max_tokens
-        self.temperature = temperature
+        self.temperature = float(temperature)
+        self.top_p = None if top_p is None else float(top_p)
+        self.mixed_strategy = bool(mixed_strategy)
+        # Dedicated RNG for sampling mixed strategies, separate from the table
+        # RNG so enabling stochastic play never changes the dealt cards.
+        self.sample_rng = random.Random(sample_seed)
         self.stats = InklingStats()
 
     # -- transport -------------------------------------------------------------
@@ -1186,6 +1221,8 @@ class InklingClient:
             "reasoning_effort": self.reasoning_effort,
             "chat_template_kwargs": {"reasoning_effort": self.reasoning_effort},
         }
+        if self.top_p is not None:
+            payload["top_p"] = self.top_p
         started = time.monotonic()
         data = self._post_json("/v1/chat/completions", payload)
         latency_ms = (time.monotonic() - started) * 1000.0
@@ -1212,18 +1249,31 @@ class InklingClient:
         started = time.monotonic()
         raw = ""
         latency_ms = 0.0
+        user_text = facts + MIXED_STRATEGY_INSTRUCTION if self.mixed_strategy \
+            else facts
         try:
-            raw, latency_ms = self.chat(system, facts)
+            raw, latency_ms = self.chat(system, user_text)
             self.stats.latencies_ms.append(latency_ms)
             obj = extract_json_object(raw)
             if obj is None:
                 raise LegalActionError("no JSON object in reply")
+            rejected = 0
+            if self.mixed_strategy:
+                distribution, rejected = self._parse_strategy(obj, legal)
+                if distribution is not None:
+                    action, amount = self._sample_strategy(distribution)
+                    return DecisionRecord(
+                        seat=seat_name, street="", action=action,
+                        amount=amount, latency_ms=latency_ms, fallback=False,
+                        raw=raw, strategy=distribution,
+                        strategy_rejected=rejected, sampled=True)
+            # Single-action reply (or a mixed reply with no usable strategy).
             action = str(obj.get("action", "")).strip().lower()
             record = self._canonicalise(action, obj.get("amount"), legal)
             return DecisionRecord(
                 seat=seat_name, street="", action=record[0],
                 amount=record[1], latency_ms=latency_ms, fallback=False,
-                raw=raw)
+                raw=raw, strategy_rejected=rejected)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = f"endpoint error / timeout: {exc}"
         except Exception as exc:  # malformed / illegal / unexpected
@@ -1245,6 +1295,62 @@ class InklingClient:
         return DecisionRecord(seat=seat_name, street="", action=action,
                               amount=amount, latency_ms=latency_ms,
                               fallback=True, reason=reason, raw=raw)
+
+    def _parse_strategy(
+        self,
+        obj: Dict[str, Any],
+        legal: Dict[str, Any],
+    ) -> Tuple[Optional[List[Dict[str, Any]]], int]:
+        """Filter a proposed mixed strategy to legal actions and renormalise.
+
+        Each ``{"action", "amount", "prob"}`` entry is canonicalised exactly like
+        a single action (so ``raise_to`` aliases work and out-of-range amounts
+        clamp), entries that are illegal or have a bad probability are dropped
+        and counted, and duplicate actions are merged.  Returns
+        ``(distribution, rejected_count)``; ``distribution`` is ``None`` when the
+        reply has no usable strategy, so the caller falls back to the
+        single-action fields.
+        """
+        entries = obj.get("strategy")
+        if not isinstance(entries, list):
+            return None, 0
+        weights: Dict[Tuple[str, Optional[int]], float] = {}
+        rejected = 0
+        for entry in entries:
+            try:
+                if not isinstance(entry, dict):
+                    raise LegalActionError("strategy entry is not an object")
+                prob = float(entry.get("prob"))
+                if not math.isfinite(prob) or prob < 0.0:
+                    raise LegalActionError(f"bad prob {entry.get('prob')!r}")
+                action, amount = self._canonicalise(
+                    str(entry.get("action", "")).strip().lower(),
+                    entry.get("amount"), legal)
+            except (LegalActionError, TypeError, ValueError):
+                rejected += 1
+                continue
+            key = (action, amount)
+            weights[key] = weights.get(key, 0.0) + prob
+        total = sum(weights.values())
+        if total <= 0.0:
+            return None, rejected
+        distribution = [
+            {"action": action, "amount": amount, "prob": weight / total}
+            for (action, amount), weight in weights.items() if weight > 0.0]
+        return distribution, rejected
+
+    def _sample_strategy(
+        self, distribution: List[Dict[str, Any]],
+    ) -> Tuple[str, Optional[int]]:
+        """Draw one action from a renormalised distribution (seeded RNG)."""
+        draw = self.sample_rng.random()
+        cumulative = 0.0
+        for entry in distribution:
+            cumulative += entry["prob"]
+            if draw < cumulative:
+                return entry["action"], entry["amount"]
+        # Floating-point shortfall: the last entry absorbs the remainder.
+        return distribution[-1]["action"], distribution[-1]["amount"]
 
     def _canonicalise(
         self,
@@ -1592,6 +1698,9 @@ class ArenaConfig:
     out_dir: str = "results/live_arena"
     hero_name: str = "hero"
     inkling_name: str = "Inkling"
+    temperature: float = 0.0
+    top_p: Optional[float] = None
+    mixed_strategy: bool = False
 
 
 def _json_safe(obj: Any) -> Any:
@@ -1635,7 +1744,9 @@ class Arena:
         self.client = InklingClient(
             config.endpoint, config.model,
             reasoning_effort=config.reasoning_effort,
-            timeout=config.decision_timeout)
+            timeout=config.decision_timeout,
+            temperature=config.temperature, top_p=config.top_p,
+            mixed_strategy=config.mixed_strategy, sample_seed=config.seed)
         self.opponents: Dict[int, ScriptedOpponent] = {
             i: make_scripted_opponent(
                 s.script, rng=random.Random((config.seed or 0) + i))
@@ -1737,11 +1848,18 @@ class Arena:
     def _record_decision(self, decision: DecisionRecord) -> None:
         record = self.current_record
         if record is not None:
-            record.setdefault("decisions", []).append({
+            entry: Dict[str, Any] = {
                 "seat": decision.seat, "street": decision.street,
                 "action": decision.action, "amount": decision.amount,
                 "latency_ms": round(decision.latency_ms, 1),
-                "fallback": decision.fallback, "reason": decision.reason})
+                "fallback": decision.fallback, "reason": decision.reason}
+            # Audit-only: the proposed distribution lives in the hand log, never
+            # in web_state()/telemetry shown to the human during live play.
+            if decision.strategy is not None or decision.strategy_rejected:
+                entry["strategy"] = decision.strategy
+                entry["strategy_rejected"] = decision.strategy_rejected
+                entry["sampled"] = decision.sampled
+            record.setdefault("decisions", []).append(entry)
 
     def _finish_hand(self) -> None:
         table = self.table
@@ -2118,7 +2236,29 @@ def parse_cli_action(
     raise ValueError(f"unknown action {word!r}")
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def parse_temperature(text: str) -> float:
+    """Sampling temperature in [0, 2]; 0 keeps play deterministic."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"bad temperature {text!r}")
+    if not 0.0 <= value <= 2.0:
+        raise argparse.ArgumentTypeError("temperature must be in [0, 2]")
+    return value
+
+
+def parse_top_p(text: str) -> float:
+    """Nucleus-sampling cutoff in (0, 1]."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"bad top-p {text!r}")
+    if not 0.0 < value <= 1.0:
+        raise argparse.ArgumentTypeError("top-p must be in (0, 1]")
+    return value
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Live human-vs-Inkling elite table arena (local only).")
     parser.add_argument("--ui", choices=("cli", "web"), default="cli")
@@ -2136,16 +2276,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--effort", default="none",
                         choices=("none", "low", "medium"))
     parser.add_argument("--timeout", type=float, default=15.0)
-    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None,
+                        help="seeds the deal and the mixed-strategy sampler")
+    parser.add_argument("--temperature", type=parse_temperature, default=0.0,
+                        help="Inkling sampling temperature in [0, 2]; 0 is "
+                             "deterministic, ~0.3-0.7 for stochastic play")
+    parser.add_argument("--top-p", dest="top_p", type=parse_top_p, default=None,
+                        help="nucleus sampling cutoff in (0, 1]; unset = "
+                             "endpoint default")
+    parser.add_argument("--mixed-strategy", dest="mixed_strategy",
+                        action="store_true",
+                        help="ask Inkling for an optional probability "
+                             "distribution over legal actions and sample it; "
+                             "proposals are logged, never shown to humans")
     parser.add_argument("--out", default="results/live_arena")
-    args = parser.parse_args(argv)
+    return parser
 
-    config = ArenaConfig(
+
+def config_from_args(args: argparse.Namespace) -> ArenaConfig:
+    return ArenaConfig(
         seat_kinds=args.seats.split(","), small_blind=args.blinds[0],
         big_blind=args.blinds[1], starting_stack=args.stack,
         stack_mode=args.mode, seed=args.seed, endpoint=args.endpoint,
         model=args.model, reasoning_effort=args.effort,
-        decision_timeout=args.timeout, out_dir=args.out)
+        decision_timeout=args.timeout, out_dir=args.out,
+        temperature=args.temperature, top_p=args.top_p,
+        mixed_strategy=args.mixed_strategy)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    config = config_from_args(args)
     arena = Arena(config)
     arena.open_log(Path(config.out_dir) / "session.jsonl")
 

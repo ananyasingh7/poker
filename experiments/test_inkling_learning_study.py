@@ -197,7 +197,8 @@ class ArmConfigTests(unittest.TestCase):
 
 class SeedGuardTests(unittest.TestCase):
     def test_sealed_and_historical_seeds_are_refused(self):
-        blocked = [41, 80, 901, 21, 40, 1410000, 1410047, 1420000, 1420047,
+        blocked = [41, 80, 901, 21, 40, 1140000, 1140095,
+                   1410000, 1410047, 1420000, 1420047,
                    1430000, 1430047, 1210000, 1270399, 1440000, 1460239, 225001]
         for seed in blocked:
             with self.subTest(seed=seed), self.assertRaises(ValueError) as caught:
@@ -687,8 +688,9 @@ class AnalysisTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             build_synthetic_runs(root / "runs", seeds)
-            code = study.main(["--analyze-only", "--runs", str(root / "runs"),
-                               "--out", str(root / "out"), "--draws", "100"])
+            with redirect_stdout(io.StringIO()):
+                code = study.main(["--analyze-only", "--runs", str(root / "runs"),
+                                   "--out", str(root / "out"), "--draws", "100"])
             self.assertEqual(code, 0)
             self.assertTrue((root / "out" / "analysis.json").is_file())
 
@@ -769,7 +771,8 @@ class PlanAndExecuteTests(unittest.TestCase):
                  patch.object(study, "run_segment", fake_run_segment), \
                  patch.object(study, "post_json",
                               side_effect=AssertionError("probes already recorded")), \
-                 patch.object(study, "serving", lambda *a, **k: _nullcontext()):
+                 patch.object(study, "serving", lambda *a, **k: _nullcontext()), \
+                 redirect_stdout(io.StringIO()):
                 study.main(["--execute", "--seeds", "3000001",
                             "--directions", "sham_stationary_h40",
                             "--arms", "fresh_obs_notes", "frozen_notes_h40",
@@ -811,7 +814,8 @@ class PlanAndExecuteTests(unittest.TestCase):
                  patch.object(study, "run_segment",
                               side_effect=AssertionError("segments are complete")), \
                  patch.object(study, "post_json", fake_post_json), \
-                 patch.object(study, "serving", lambda *a, **k: _nullcontext()):
+                 patch.object(study, "serving", lambda *a, **k: _nullcontext()), \
+                 redirect_stdout(io.StringIO()):
                 study.main(["--execute", "--seeds", "3000001",
                             "--directions", "sham_stationary_h40",
                             "--arms", "fresh_obs_notes", "frozen_notes_h40",
@@ -853,7 +857,8 @@ class PlanAndExecuteTests(unittest.TestCase):
                  patch.object(study, "run_segment", fake_run_segment), \
                  patch.object(study, "post_json",
                               side_effect=AssertionError("probes must wait")), \
-                 patch.object(study, "serving", lambda *a, **k: _nullcontext()):
+                 patch.object(study, "serving", lambda *a, **k: _nullcontext()), \
+                 redirect_stdout(io.StringIO()):
                 study.main(["--execute", "--seeds", "3000001",
                             "--directions", "sham_stationary_h40",
                             "--arms", "fresh_obs_notes",
@@ -877,7 +882,8 @@ class PlanAndExecuteTests(unittest.TestCase):
                               side_effect=AssertionError("nothing is pending")), \
                  patch.object(study, "post_json",
                               side_effect=AssertionError("oracle is not probed")), \
-                 patch.object(study, "serving", lambda *a, **k: _nullcontext()):
+                 patch.object(study, "serving", lambda *a, **k: _nullcontext()), \
+                 redirect_stdout(io.StringIO()):
                 study.main(base + ["--directions", "sham_stationary_h40",
                                    "--arms", "oracle_cheat_sheet"])
                 manifest = json.loads((runs / "manifest.json").read_text())

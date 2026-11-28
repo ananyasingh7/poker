@@ -197,6 +197,7 @@ SEALED_SEEDS = (
     (21, 40),        # phase-0 local table bench
     (41, 80),        # notes-vs-oracle study (12)
     (901, 901),      # local smoke seed
+    (1_140_000, 1_140_095),  # overnight study (11-inkling-overnight) registered seeds
     (1_210_000, 1_270_399),  # own-choice study: modules, memory, exam, baselines
     (1_410_000, 1_410_047),  # sleep study: abrupt
     (1_420_000, 1_420_047),  # sleep study: gradual

@@ -1,0 +1,29 @@
+{
+  "file": "data/phase2-sft/stage2b-notes-every5-cot.jsonl",
+  "input": "data/phase2-sft/stage2b-traces-notes-every5.jsonl",
+  "max_class_share": 0.55,
+  "schema": "policy.v1",
+  "sha256": "b91db2ee08c1b45af88124ac4322a3c6efdeee81b13b8adc25b9bd8002a3cad8",
+  "stage": "stage2b",
+  "stats": {
+    "by_action": {
+      "call": 532,
+      "check": 703,
+      "fold": 801,
+      "raise_to": 713
+    },
+    "by_source": {
+      "rust_lab": 2749
+    },
+    "by_street": {
+      "flop": 625,
+      "preflop": 1286,
+      "river": 367,
+      "turn": 471
+    },
+    "rejected": {
+      "duplicates": 0
+    },
+    "total": 2749
+  }
+}

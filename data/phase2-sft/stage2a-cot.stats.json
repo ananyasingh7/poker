@@ -1,0 +1,21 @@
+{
+  "by_action": {
+    "call": 820,
+    "check": 946,
+    "fold": 816,
+    "raise_to": 1742
+  },
+  "by_source": {
+    "pokerbench_train": 4324
+  },
+  "by_street": {
+    "river": 2500,
+    "turn": 1824
+  },
+  "rejected": {
+    "board size 0 does not match street turn": 363,
+    "board size 3 does not match street turn": 312,
+    "duplicates": 1
+  },
+  "total": 4324
+}

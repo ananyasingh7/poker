@@ -120,6 +120,12 @@ class FakeService:
         self.created_clients.append(client)
         return client
 
+    def create_training_client_from_state(self, path, base_model=None):
+        """Mock of tinker 0.39+ resume: creates a client from a state path."""
+        return self.create_lora_training_client(
+            base_model=base_model, rank=16, load_state_path=path
+        )
+
 
 class FakeClock:
     """Injects an explicit sequence of datetimes; returns the last one if exhausted."""

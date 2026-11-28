@@ -6,15 +6,24 @@ the Slumbot opponent are exercised through in-memory fakes (subclasses /
 overrides of the transport methods); no socket is opened by any test.
 
 Covers:
-- Slumbot state parsing across all 4 streets (preflop blinds through river)
-- legal action mapping (min-raise, all-in caps, SB preflop restrictions)
-- action-string formatting round-trips
-- reasoning-trace extraction for reasoning_effort=none and reasoning_effort=low
+- Slumbot state parsing across all 4 streets (unspaced protocol strings:
+  'ck/', 'b20000c///', 'b200c/kk/kb200', ...), preflop BB option, all-in
+  runout completeness
+- exact NLHE bet legality (any size in [min_to, max_to] + short all-in),
+  standard candidate sizings
+- action-string formatting round-trips (canonical unspaced strings)
+- reasoning-trace extraction (reasoning_effort=none / low; unclosed <​think>
+  rejected; last JSON object wins; probability filtering)
 - mixed-strategy sampling determinism (seeded RNG)
-- local-only LLM URL guard (remote endpoints are refused)
+- local-only LLM URL guard, no-proxy/no-redirect transport, llama-server
+  chat_template_kwargs payload
 - Slumbot opponent URL guard (only https://slumbot.com/api or a localhost mock)
+- the REAL Slumbot wire protocol (token / incr / cumulative action /
+  client_pos / hole_cards / board / winnings-only-when-over / error_msg)
+- pot odds = price / (pot + price) and scaffold.rs-style draw facts
 - mbb/hand, bb/100 and bootstrap-CI calculation (determinism included)
-- resumable session runner against a faked Slumbot + fake local model
+- resumable session runner: summary includes resumed payoffs; per-hand RNG
+  deterministic from (seed, hand_index)
 """
 
 from __future__ import annotations
@@ -38,11 +47,14 @@ from slumbot_eval import (
     LocalLLMClient,
     SlumbotSession,
     bb_per_100,
+    bet_bounds,
+    bet_candidates,
     bootstrap_ci,
     format_action_string,
+    is_legal_action,
     legal_actions,
-    made_hand_facts,
     mbb_from_payoff,
+    made_hand_facts,
     parse_action,
     parse_action_string,
     render_prompt,
@@ -54,7 +66,7 @@ from training_guard import require_local_endpoint
 
 
 # ---------------------------------------------------------------------------
-# Slumbot state parsing across all four streets
+# Slumbot state parsing across all four streets (unspaced protocol strings)
 # ---------------------------------------------------------------------------
 
 
@@ -63,16 +75,17 @@ class TestParsePreflop(unittest.TestCase):
         state = parse_action_string("")
         self.assertEqual(state.street, 0)
         self.assertFalse(state.complete)
+        self.assertEqual(state.hero_client_pos, 1)
         # SB 50 / BB 100 seeded for the correct players; hero acts first.
         self.assertEqual(state.contributions[0]["hero"], SB)
         self.assertEqual(state.contributions[0]["villain"], BB)
         self.assertEqual(state.total_pot(), SB + BB)
 
-    def test_villain_first_swaps_blinds(self):
-        state = parse_action_string("", hero_acts_first_preflop=False)
+    def test_client_pos_zero_swaps_blinds(self):
+        state = parse_action_string("", hero_client_pos=0)
         self.assertEqual(state.contributions[0]["hero"], BB)
         self.assertEqual(state.contributions[0]["villain"], SB)
-        self.assertFalse(state.hero_next)
+        self.assertFalse(state.hero_next)  # villain (SB) acts first
 
     def test_sb_cannot_check_preflop(self):
         state = parse_action_string("")
@@ -81,31 +94,37 @@ class TestParsePreflop(unittest.TestCase):
         self.assertIn("f", legal_actions(state, "hero"))
         self.assertIn("b200", legal_actions(state, "hero"))  # min-raise over blinds
 
-    def test_preflop_call_closes_street(self):
-        state = parse_action_string("c")
-        self.assertEqual(state.street, 1)
-        self.assertEqual(state.contributions[0]["hero"], BB)
-        self.assertEqual(state.total_pot(), 2 * BB)
-        # Postflop the other player (villain) acts first.
-        self.assertFalse(state.hero_next)
-
     def test_preflop_raise_then_call(self):
-        state = parse_action_string("b300 c")
+        state = parse_action_string("b300c")
         self.assertEqual(state.street, 1)
         self.assertEqual(state.contributions[0]["hero"], 300)
         self.assertEqual(state.contributions[0]["villain"], 300)
         self.assertEqual(state.total_pot(), 600)
-        self.assertFalse(state.hero_next)
+        self.assertFalse(state.hero_next)  # villain (BB) acts first postflop
 
-    def test_preflop_min_raise(self):
-        state = parse_action_string("b200")
-        # Villain (BB) faces 200; the raise increment is 100, so the minimum
-        # re-raise is to 300 total.
-        self.assertIn("b300", legal_actions(state, "villain"))
-        self.assertNotIn("b250", legal_actions(state, "villain"))
+    def test_sb_limp_keeps_bb_option(self):
+        state = parse_action_string("c")
+        self.assertEqual(state.street, 0)  # preflop NOT over
+        self.assertFalse(state.hero_next)  # the big blind has the option
+        self.assertTrue(is_legal_action(state, "villain", "k"))
+        self.assertFalse(is_legal_action(state, "villain", "c"))  # nothing to call
+        self.assertIn("b200", legal_actions(state, "villain"))  # min-raise over blinds
+        self.assertEqual(state.total_pot(), 2 * BB)
+
+    def test_sb_limp_then_bb_check(self):
+        state = parse_action_string("ck")
+        self.assertEqual(state.street, 1)
+        self.assertEqual(state.total_pot(), 2 * BB)
+        self.assertFalse(state.hero_next)  # BB (villain) acts first postflop
+
+    def test_sb_limp_then_bb_raise(self):
+        state = parse_action_string("cb300")
+        self.assertEqual(state.street, 0)
+        self.assertTrue(state.hero_next)  # hero (SB) faces 300 with 100 in
+        self.assertEqual(state.call_price("hero"), 200)
 
     def test_min_raise_chain(self):
-        state = parse_action_string("b200 b500")
+        state = parse_action_string("b200b500")
         # Hero re-raised to 500 (increment 300); the BB's min raise-to is 800.
         self.assertIn("b800", legal_actions(state, "hero"))
 
@@ -117,118 +136,173 @@ class TestParsePreflop(unittest.TestCase):
 
 class TestParsePostflop(unittest.TestCase):
     def test_flop_check_check(self):
-        state = parse_action_string("c k k")
+        state = parse_action_string("ck/kk")
         self.assertEqual(state.street, 2)  # turn
         self.assertEqual(state.total_pot(), 2 * BB)
-        # Turn: hero (the other first actor) acts first.
-        self.assertTrue(state.hero_next)
+        # The BB (villain) acts first on EVERY postflop street.
+        self.assertFalse(state.hero_next)
 
     def test_flop_bet_call_to_turn(self):
-        state = parse_action_string("c b600 c")
+        # flop: villain (BB) checks, hero bets 600, villain calls
+        state = parse_action_string("ck/kb600c")
         self.assertEqual(state.street, 2)
         self.assertEqual(state.contributions[1]["villain"], 600)
         self.assertEqual(state.contributions[1]["hero"], 600)
         self.assertEqual(state.total_pot(), 2 * BB + 1200)
-
-    def test_first_check_does_not_close_flop(self):
-        state = parse_action_string("c k")
-        self.assertEqual(state.street, 1)
-        self.assertTrue(state.hero_next)  # hero must still act on the flop
+        self.assertFalse(state.hero_next)  # BB (villain) is first on the turn
 
     def test_facing_bet_check_is_illegal(self):
-        state = parse_action_string("c b600")
+        state = parse_action_string("ck/b600")
         self.assertNotIn("k", legal_actions(state, "hero"))
         self.assertEqual(state.call_price("hero"), 600)
 
     def test_full_hand_to_river_showdown(self):
-        state = parse_action_string("b200 c b600 c k b1200 c k b2000 c")
+        state = parse_action_string("b200c/kb600c/kb1200c/kb2000c")
         self.assertTrue(state.complete)  # river betting closed: showdown
         self.assertEqual(state.street, len(STREET_NAMES))
         self.assertIsNone(state.folded_player)
         self.assertEqual(state.total_pot(), 400 + 1200 + 2400 + 4000)
 
-    def test_turn_and_river_bet_calls(self):
-        state = parse_action_string("c b400 c b800 c b1600 c")
-        self.assertTrue(state.complete)
-        self.assertEqual(state.total_pot(), 200 + 800 + 1600 + 3200)
-
     def test_river_close_completes_hand(self):
-        state = parse_action_string("c k k k k k k")
+        state = parse_action_string("ck/kk/kk/kk")
+        # preflop ck; flop/turn/river: BB (villain) first on each street
         self.assertTrue(state.complete)
         self.assertIsNone(state.folded_player)
 
     def test_mid_hand_fold(self):
-        state = parse_action_string("b200 c b600 f")
+        # preflop: hero bets 200, villain calls; flop: villain bets 600, hero folds
+        state = parse_action_string("b200c/b600f")
         self.assertTrue(state.complete)
         self.assertEqual(state.folded_player, "hero")
         self.assertEqual(state.street, 1)
 
+    def test_first_flop_check_does_not_close_flop(self):
+        state = parse_action_string("ck/k")
+        self.assertEqual(state.street, 1)
+        self.assertTrue(state.hero_next)  # hero must still act on the flop
+
+    def test_all_in_runout_is_complete(self):
+        for history in ("b20000c", "b20000c///"):
+            state = parse_action_string(history)
+            self.assertTrue(state.complete, history)
+            self.assertEqual(legal_actions(state), [], history)
+
+    def test_street_mismatch_rejected(self):
+        with self.assertRaises(ValueError):
+            parse_action_string("c/kk")  # preflop still open (BB option)
+
 
 class TestLegalActions(unittest.TestCase):
-    def test_first_bets_is_one_big_blind(self):
-        state = parse_action_string("c k")
+    def test_first_bet_minimum_is_one_big_blind(self):
+        state = parse_action_string("ck/k")
         self.assertIn("b100", legal_actions(state, "hero"))
 
+    def test_full_bet_range_legality(self):
+        state = parse_action_string("ck/k")
+        # Pot is 200; any size in [100, all-in] is legal NLHE sizing.
+        for amount in ("b100", "b250", "b300", "b600", "b19900"):
+            self.assertTrue(is_legal_action(state, "hero", amount), amount)
+        self.assertFalse(is_legal_action(state, "hero", "b99"))
+        self.assertFalse(is_legal_action(state, "hero", "b19901"))
+
+    def test_facing_bet_full_range_legality(self):
+        state = parse_action_string("ck/b600")
+        min_to, max_to = bet_bounds(state, "hero")
+        self.assertEqual(min_to, 1200)  # call 600 + raise 600
+        self.assertEqual(max_to, 19900)  # hero all-in
+        for amount in ("b1200", "b1600", "b2600", "b19900"):
+            self.assertTrue(is_legal_action(state, "hero", amount), amount)
+        self.assertFalse(is_legal_action(state, "hero", "b1199"))
+        self.assertFalse(is_legal_action(state, "hero", "b19901"))
+        # The short all-in when it is below the min-raise: hero faces a bet
+        # that leaves less than a min-raise behind.
+        state = parse_action_string("b19900")
+        min_to, max_to = bet_bounds(state, "villain")
+        self.assertEqual(max_to, 20000)  # villain all-in
+        self.assertTrue(is_legal_action(state, "villain", "b20000"))
+
+    def test_standard_candidate_sizings(self):
+        state = parse_action_string("ck/k")
+        candidates = bet_candidates(state, "hero")
+        self.assertIn(100, candidates)  # min bet
+        self.assertIn(200, candidates)  # ~pot (pot is 200)
+        # Facing a bet: min-raise and ~half-pot raise appear.
+        state = parse_action_string("ck/b600")
+        candidates = bet_candidates(state, "hero")
+        self.assertIn(1200, candidates)  # min-raise
+        self.assertIn(1300, candidates)  # call 600 + ~half-pot raise (700)
+        self.assertIn(2000, candidates)  # call 600 + pot-size raise
+
     def test_all_in_cap(self):
-        # Hero shoves to 19,900 over the blinds; the villain can only fold,
-        # call, or shove for exactly 20,000.
         state = parse_action_string("b19900")
         actions = legal_actions(state, "villain")
         self.assertIn("f", actions)
         self.assertIn("c", actions)
         self.assertIn("b20000", actions)  # all-in
         self.assertNotIn("b30000", actions)
-        self.assertNotIn("b39700", actions)  # min-raise is not affordable
 
     def test_min_raise_over_bet(self):
-        state = parse_action_string("c b600")
+        state = parse_action_string("ck/b600")
         actions = legal_actions(state, "hero")
         self.assertIn("b1200", actions)  # call 600 + raise 600
         self.assertNotIn("b900", actions)
 
     def test_pot_odds_and_spr(self):
-        state = parse_action_string("c b600")
-        self.assertAlmostEqual(state.pot_odds("hero"), (800 + 600) / 600)
+        state = parse_action_string("ck/b600")
+        # pot = 200 + 600; call price 600; required equity = 600 / (800 + 600)
+        self.assertAlmostEqual(state.pot_odds("hero"), 600 / (800 + 600))
         self.assertAlmostEqual(state.spr("hero"), (STACK - BB) / 800)
+
+    def test_pot_odds_zero_when_nothing_to_call(self):
+        state = parse_action_string("ck/kk")
+        self.assertEqual(state.pot_odds("hero"), 0.0)
 
     def test_no_actions_when_complete(self):
         state = parse_action_string("f")
         self.assertEqual(legal_actions(state), [])
 
     def test_no_actions_after_river_close(self):
-        state = parse_action_string("c k k k k k k")
+        state = parse_action_string("ck/kk/kk/kk")
         self.assertEqual(legal_actions(state), [])
 
     def test_illegal_tokens_rejected(self):
         with self.assertRaises(ValueError):
             parse_action_string("x100")
         with self.assertRaises(ValueError):
-            parse_action_string("b50")  # below min bet
+            parse_action_string("b99")  # below min bet
         with self.assertRaises(ValueError):
             parse_action_string("k")  # cannot check facing the big blind
         with self.assertRaises(ValueError):
-            parse_action_string("f k")  # action after a complete hand
+            parse_action_string("fk")  # action after a complete hand
         with self.assertRaises(ValueError):
-            parse_action_string("c b600 b700")  # raise below the min raise
+            parse_action_string("ck/kb600b700")  # raise below the min raise
+        with self.assertRaises(ValueError):
+            parse_action_string("ck//kb600c")  # empty street mid-hand
+        with self.assertRaises(ValueError):
+            parse_action_string("kckk")  # BB cannot check first preflop
 
 
 class TestFormatRoundTrip(unittest.TestCase):
     def test_round_trip_preflop(self):
-        state = parse_action_string("b300 c")
-        self.assertEqual(format_action_string(state), "b300 c")
+        state = parse_action_string("b300c")
+        self.assertEqual(format_action_string(state), "b300c/")
 
     def test_round_trip_multi_street(self):
-        history = "b200 c/b600 c/k b1200 c/k b2000 c"
+        history = "b200c/kb600c/kb1200c/kb2000c"
         state = parse_action_string(history)
         self.assertEqual(format_action_string(state), history)
 
-    def test_round_trip_normalizes_whitespace(self):
-        state = parse_action_string("  b300   c /  k  b900 c ")
-        self.assertEqual(format_action_string(state), "b300 c/k b900 c")
+    def test_round_trip_trailing_empty_street(self):
+        state = parse_action_string("ck/")
+        self.assertEqual(format_action_string(state), "ck/")
+
+    def test_round_trip_tolerates_whitespace(self):
+        state = parse_action_string(" b300 c / k b900 c ")
+        self.assertEqual(format_action_string(state), "b300c/kb900c/")
 
 
 # ---------------------------------------------------------------------------
-# Made-hand and draw facts
+# Made-hand and draw facts (scaffold.rs semantics)
 # ---------------------------------------------------------------------------
 
 
@@ -238,6 +312,7 @@ class TestMadeHandFacts(unittest.TestCase):
         self.assertEqual(facts["street"], "preflop")
         self.assertEqual(facts["made_hand"], "preflop")
         self.assertFalse(facts["flush_draw"])
+        self.assertEqual(facts["straight_completing_ranks"], 0)
 
     def test_flop_pair(self):
         facts = made_hand_facts("As Kd", "Ad 7c 2h")
@@ -251,32 +326,58 @@ class TestMadeHandFacts(unittest.TestCase):
         facts = made_hand_facts("As Kd", "Ad Ac 2h 2c")
         self.assertEqual(facts["made_hand"], "full house")
 
-    def test_flush_draw(self):
-        facts = made_hand_facts("As Ks", "2s 7s 9h")
-        self.assertTrue(facts["flush_draw"])
+    def test_flush_draw_requires_hole_card(self):
+        self.assertTrue(made_hand_facts("As Ks", "2s 7s 9h")["flush_draw"])
+        # Board-only 4-flush (no hole card of the suit) is not a draw.
+        self.assertFalse(made_hand_facts("Ah Kd", "2s 7s 9s")["flush_draw"])
 
     def test_no_flush_draw(self):
-        facts = made_hand_facts("As Kd", "2s 7s 9h")
-        self.assertFalse(facts["flush_draw"])
+        self.assertFalse(made_hand_facts("As Kd", "2s 7s 9h")["flush_draw"])
 
     def test_made_flush_is_not_a_draw(self):
         facts = made_hand_facts("As Ks", "2s 7s 9s")
         self.assertEqual(facts["made_hand"], "flush")
         self.assertFalse(facts["flush_draw"])
 
+    def test_no_draws_on_river(self):
+        facts = made_hand_facts("As Ks", "2s 7s 9s Jd 3c")
+        self.assertEqual(facts["street"], "river")
+        self.assertFalse(facts["flush_draw"])
+        self.assertEqual(facts["straight_completing_ranks"], 0)
+        self.assertFalse(facts["open_ended_straight_draw"])
+        self.assertFalse(facts["gutshot_draw"])
+
     def test_open_ended_straight_draw(self):
         facts = made_hand_facts("6s 7d", "8h 9c 2s")
+        self.assertEqual(facts["straight_completing_ranks"], 2)
         self.assertTrue(facts["open_ended_straight_draw"])
         self.assertFalse(facts["gutshot_draw"])
 
     def test_gutshot_draw(self):
         facts = made_hand_facts("6s 7d", "9h Tc 2s")
+        self.assertEqual(facts["straight_completing_ranks"], 1)
         self.assertFalse(facts["open_ended_straight_draw"])
         self.assertTrue(facts["gutshot_draw"])
+
+    def test_wheel_gutshot_ace_low(self):
+        # As + 3,4 on board: adding the 2 completes A-2-3-4-5 (ace plays low).
+        facts = made_hand_facts("As 2d", "3h 4c 9s")
+        self.assertEqual(facts["straight_completing_ranks"], 1)
+        self.assertTrue(facts["gutshot_draw"])
+        facts = made_hand_facts("As 2d", "4h 5c 9s")
+        self.assertEqual(facts["straight_completing_ranks"], 1)
+        self.assertTrue(facts["gutshot_draw"])
+
+    def test_wheel_oesd_ace_low(self):
+        # 2,3 in hand + 4,5 on board: the ace OR the 6 completes -> OESD.
+        facts = made_hand_facts("2d 3c", "4h 5s 9c")
+        self.assertEqual(facts["straight_completing_ranks"], 2)
+        self.assertTrue(facts["open_ended_straight_draw"])
 
     def test_made_straight_is_not_a_draw(self):
         facts = made_hand_facts("6s 7d", "8h 9c Tc")
         self.assertEqual(facts["made_hand"], "straight")
+        self.assertEqual(facts["straight_completing_ranks"], 0)
         self.assertFalse(facts["open_ended_straight_draw"])
         self.assertFalse(facts["gutshot_draw"])
 
@@ -296,11 +397,15 @@ class TestMadeHandFacts(unittest.TestCase):
             made_hand_facts("As Kd", "2s 3h 4c 5d 9h")["street"], "river"
         )
 
+    def test_duplicate_cards_rejected(self):
+        with self.assertRaises(ValueError):
+            made_hand_facts("As Kd", "As 3h 4c")
+
     def test_invalid_inputs(self):
         with self.assertRaises(ValueError):
             made_hand_facts("As", "2s 3h 4c")  # HUNL = exactly two hole cards
         with self.assertRaises(ValueError):
-            made_hand_facts("As Kd", "2s 3h 4c 5d 6h 7c")  # 6-card board
+            made_hand_facts("As Kd", "2s 3h")  # not a street
         with self.assertRaises(ValueError):
             made_hand_facts("As Kd", "XX 3h 4c")  # bad card
 
@@ -342,6 +447,20 @@ class TestParseAction(unittest.TestCase):
         self.assertEqual(decision.probabilities, {"c": 0.6, "b600": 0.4})
         self.assertIn("mix", decision.reasoning)
 
+    def test_unclosed_think_rejected(self):
+        with self.assertRaises(ValueError):
+            parse_action('<think>{"action": "c"}')  # truncated reasoning
+        with self.assertRaises(ValueError):
+            parse_action("<think>reasoning stuff never closed and {\"action\": \"c\"}")
+
+    def test_last_json_object_wins(self):
+        response = (
+            "<think>first idea {\"action\": \"k\"} then better</think>"
+            '{"action": "b600"}'
+        )
+        decision = parse_action(response)
+        self.assertEqual(decision.action, "b600")
+
     def test_bare_action_string(self):
         decision = parse_action("k")
         self.assertEqual(decision.action, "k")
@@ -354,9 +473,16 @@ class TestParseAction(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_action("I am not sure what to do here!")
 
-    def test_illegal_action_rejected(self):
+    def test_illegal_action_rejected_by_predicate(self):
         with self.assertRaises(ValueError):
-            parse_action('{"action": "b99999"}', allowed=["k", "c", "b1200"])
+            parse_action('{"action": "b1199"}', allowed=lambda a: a in ("b1200", "c"))
+
+    def test_probability_mass_on_illegal_actions_dropped(self):
+        decision = parse_action(
+            '{"action": "c", "probabilities": {"c": 0.6, "b1199": 0.4}}',
+            allowed=lambda a: a in ("c", "b1200"),
+        )
+        self.assertEqual(decision.probabilities, {"c": 0.6})
 
     def test_json_embedded_in_prose(self):
         decision = parse_action('Sure! My move: {"action": "k"} hope that helps')
@@ -375,7 +501,7 @@ class TestMixedSampling(unittest.TestCase):
         second = sample_mixed_action(decision, ["c", "b600"], random.Random(7))
         self.assertEqual(first, second)
 
-    def test_different_seed_can_differ(self):
+    def test_distinct_seeds_can_differ(self):
         decision = LLMDecision(action="c", probabilities={"c": 0.5, "b600": 0.5})
         results = {
             sample_mixed_action(decision, ["c", "b600"], random.Random(seed))
@@ -397,11 +523,8 @@ class TestMixedSampling(unittest.TestCase):
         }
         self.assertEqual(results, {"b600"})
 
-    def test_renormalized_over_legal_actions(self):
-        # Probability mass on an illegal action must be dropped entirely.
-        decision = LLMDecision(
-            action="k", probabilities={"k": 0.5, "b600": 0.5, "f": 0.9}
-        )
+    def test_renormalized_over_candidates(self):
+        decision = LLMDecision(action="k", probabilities={"k": 0.5, "b600": 0.5, "f": 0.9})
         results = {
             sample_mixed_action(decision, ["k", "b600"], random.Random(seed))
             for seed in range(50)
@@ -534,56 +657,70 @@ class FakeLocalLLM(LocalLLMClient):
         super().__init__(endpoint, "inkling-test:free")
         self.replies = list(replies)
         self.prompts: list[str] = []
+        self.payloads: list[dict[str, Any]] = []
+
+    def _post_json(self, path, payload):  # noqa: D102 - fake transport
+        self.payloads.append({"path": path, **payload})
+        raise AssertionError("FakeLocalLLM must not hit the network in tests")
 
     def chat(self, prompt, temperature=0.0, max_tokens=256, seed=None):
         self.prompts.append(prompt)
-        return self.replies.pop(0), 1, 1, 0.0
+        return self.replies.pop(0), "", 1, 1, 0.0
 
 
 def full_hand_script() -> dict[int, dict[str, Any]]:
-    """A scripted full hand: hero calls preflop and flop, then checks down.
+    """A scripted hand in the REAL Slumbot wire protocol.
 
-    Hero is the SB (acts first preflop). Slumbot bets the flop, then checks
-    turn and river. Hero wins 150 chips at showdown.
+    Hero is client_pos 1 (SB: first preflop, second postflop — the BB,
+    Slumbot, acts first on EVERY postflop street).
+    Hero limps, the BB checks preflop and the flop, hero bets the flop,
+    the BB calls, hero checks the turn, the BB checks the turn back and
+    checks the river, hero checks the river: showdown. Hero wins 150 chips.
+
+    Responses:
+      new_hand: action '', client_pos 1, hole_cards ['As','Kd'], board []
+      act #1 (hero 'c' limp): bot checks preflop AND checks the flop
+        (it is first postflop) -> action 'ck/k', board ['2s','3h','4c']
+      act #2 (hero flop 'b600'): bot calls; the turn opens with the bot,
+        which checks -> 'ck/kb600c/k', board gets the turn card
+      act #3 (hero turn 'k'): bot checks the river (first on the river)
+        -> 'ck/kb600c/kk/k', board gets the river card
+      act #4 (hero river 'k'): showdown -> 'ck/kb600c/kk/kk', winnings 150
     """
     return {
         0: {
             "new_hand": {
-                "error": "",
-                "message": "",
-                "hole_cards": "As Kd",
-                "board_cards": "",
-                "bot_actions": [],
-                "winnings": 0,
+                "error_msg": "",
+                "token": "tok-0",
+                "client_pos": 1,
+                "hole_cards": ["As", "Kd"],
+                "board": [],
+                "action": "",
             },
-            # Responses to each hero action, in order.
             "acts": [
-                {  # hero "c" preflop -> Slumbot bets the flop
-                    "error": "",
-                    "message": "",
-                    "bot_actions": ["b300"],
-                    "board_cards": "2s 3h 4c",
-                    "winnings": 0,
+                {
+                    "error_msg": "",
+                    "token": "tok-1",
+                    "action": "ck/k",
+                    "board": ["2s", "3h", "4c"],
                 },
-                {  # hero "c" flop -> no bot action, hero acts first on turn
-                    "error": "",
-                    "message": "",
-                    "bot_actions": [],
-                    "board_cards": "2s 3h 4c Jh",
-                    "winnings": 0,
+                {
+                    "error_msg": "",
+                    "token": "tok-2",
+                    "action": "ck/kb600c/k",
+                    "board": ["2s", "3h", "4c", "Jh"],
                 },
-                {  # hero "k" turn -> Slumbot checks back and checks the river
-                    "error": "",
-                    "message": "",
-                    "bot_actions": ["k", "k"],
-                    "board_cards": "2s 3h 4c Jh",
-                    "winnings": 0,
+                {
+                    "error_msg": "",
+                    "token": "tok-3",
+                    "action": "ck/kb600c/kk/k",
+                    "board": ["2s", "3h", "4c", "Jh", "9d"],
                 },
-                {  # hero "k" river -> showdown
-                    "error": "",
-                    "message": "",
-                    "bot_actions": [],
-                    "board_cards": "2s 3h 4c Jh 9d",
+                {
+                    "error_msg": "",
+                    "token": "tok-4",
+                    "action": "ck/kb600c/kk/kk",
+                    "board": ["2s", "3h", "4c", "Jh", "9d"],
                     "winnings": 150,
                 },
             ],
@@ -597,15 +734,32 @@ class FakeSession(SlumbotSession):
     def __init__(self, client, script: dict[int, dict[str, Any]], **kwargs):
         super().__init__(client, "http://127.0.0.1:59999/api", **kwargs)
         self.script = script
+        self._consumed: dict[int, int] = {}
 
     def _opponent_post(self, path, payload):  # noqa: D102 - fake transport
-        seed_script = self.script[payload["seed"]]
+        if path == "new_hand":
+            # new_hand carries no index: pick the scripted hand that has not
+            # been started yet (or the one with the fewest consumed acts on
+            # replay), which mirrors one new_hand per played hand index.
+            if self._consumed:
+                index = min(
+                    self._consumed, key=lambda k: (self._consumed[k], k)
+                )
+            else:
+                index = min(self.script)
+        else:
+            index = payload.get("hand_index", 0)
+        if index not in self._consumed:
+            self._consumed[index] = 0
+        seed_script = self.script[index]
         if path == "new_hand":
             return dict(seed_script["new_hand"])
         acts = seed_script["acts"]
-        if not acts:
-            raise AssertionError(f"Unexpected extra act call for seed {payload['seed']}")
-        return acts.pop(0)
+        consumed = self._consumed[index]
+        if consumed >= len(acts):
+            raise AssertionError(f"Unexpected extra act call: {payload}")
+        self._consumed[index] = consumed + 1
+        return dict(acts[consumed])
 
 
 # ---------------------------------------------------------------------------
@@ -614,22 +768,38 @@ class FakeSession(SlumbotSession):
 
 
 class TestSessionRunner(unittest.TestCase):
+    def _fake(self, replies: list[str], script=None) -> FakeSession:
+        return FakeSession(
+            FakeLocalLLM(replies),
+            script if script is not None else full_hand_script(),
+            out_path=None,
+            seed=0,
+            mixed_sampling=False,
+        )
+
     def test_full_hand_plays_and_records(self):
-        # Hero: call, call, check, check (all legal in the scripted spots).
-        client = FakeLocalLLM(['{"action": "c"}', '{"action": "c"}', '{"action": "k"}', '{"action": "k"}'])
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "hands.jsonl"
             session = FakeSession(
-                client, full_hand_script(), out_path=out, seed=0, mixed_sampling=False
+                FakeLocalLLM([
+                    '{"action": "c"}',      # preflop limp
+                    '{"action": "b600"}',   # flop bet
+                    '{"action": "k"}',      # turn check
+                    '{"action": "k"}',      # river check
+                ]),
+                full_hand_script(),
+                out_path=out,
+                seed=0,
+                mixed_sampling=False,
             )
             summary = session.run(1)
             lines = out.read_text().strip().splitlines()
             self.assertEqual(len(lines), 1)
             record = json.loads(lines[0])
-            self.assertEqual(record["seed"], 0)
-            self.assertEqual(record["hole_cards"], "As Kd")
-            self.assertEqual(record["board"], "2s 3h 4c Jh 9d")
-            self.assertEqual(record["actions"], "c b300 c k k k k")
+            self.assertEqual(record["hand_index"], 0)
+            self.assertEqual(record["hole_cards"], ["As", "Kd"])
+            self.assertEqual(record["board"], ["2s", "3h", "4c", "Jh", "9d"])
+            self.assertEqual(record["action"], "ck/kb600c/kk/kk")
             self.assertEqual(record["payoff_chips"], 150)
             self.assertEqual(record["payoff_mbb"], 1500.0)
             self.assertEqual(len(record["steps"]), 4)
@@ -641,20 +811,41 @@ class TestSessionRunner(unittest.TestCase):
             self.assertEqual(summary["played"], 1)
             self.assertEqual(summary["hands"], 1)
             self.assertAlmostEqual(summary["mean_mbb"], 1500.0)
-            # The prompts carried the parsed state facts.
-            first_prompt = client.prompts[0]
+            # The prompts carried the parsed state facts and history.
+            first_prompt = session.client.prompts[0]
             self.assertIn("preflop", first_prompt)
             self.assertIn("As Kd", first_prompt)
-            self.assertIn("Call price: 50", first_prompt)
+            self.assertIn("Call price: 50", first_prompt)  # SB facing the BB
+            self.assertIn("Action so far: (none)", first_prompt)
 
-    def test_resume_from_disk_skips_http(self):
+    def test_session_token_is_forwarded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "hands.jsonl"
+            script = full_hand_script()
+            session = FakeSession(
+                FakeLocalLLM([
+                    '{"action": "c"}',      # preflop limp
+                    '{"action": "b600"}',   # flop bet
+                    '{"action": "k"}',      # turn check
+                    '{"action": "k"}',      # river check
+                ]),
+                script,
+                out_path=out,
+                seed=0,
+                mixed_sampling=False,
+            )
+            session.run(1)
+            # The token chain from new_hand ('tok-0') through every act
+            # response was stored; the last token seen is 'tok-4'.
+            self.assertEqual(session._token, "tok-4")
+
+    def test_resume_from_disk_includes_prior_payoffs(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "hands.jsonl"
             out.write_text(
                 json.dumps(
                     {
-                        "hand_id": "h0-00000000",
-                        "seed": 0,
+                        "hand_index": 0,
                         "payoff_chips": 150,
                         "payoff_mbb": 1500.0,
                         "error": None,
@@ -663,63 +854,85 @@ class TestSessionRunner(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            # No script at all: any HTTP call would raise a KeyError and fail.
+            # Second hand script (index 1): hero folds preflop, loses the SB.
+            script = {
+                1: {
+                    "new_hand": {
+                        "error_msg": "",
+                        "token": "tok-b",
+                        "client_pos": 0,  # hero is the big blind
+                        "hole_cards": ["7c", "2d"],
+                        "board": [],
+                        "action": "b200",
+                    },
+                    "acts": [
+                        {
+                            "error_msg": "",
+                            "token": "tok-c",
+                            "action": "b200f",
+                            "board": [],
+                            "winnings": -100,
+                        }
+                    ],
+                }
+            }
             session = FakeSession(
-                FakeLocalLLM([]), {}, out_path=out, seed=0, mixed_sampling=False
-            )
-            summary = session.run(1)
-            self.assertEqual(summary["played"], 0)
-            self.assertEqual(summary["resume_skipped"], 1)
-            self.assertEqual(client_prompts(session), [])
-
-    def test_resume_replays_missing_seed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "hands.jsonl"
-            script = full_hand_script()
-            session = FakeSession(
-                FakeLocalLLM(['{"action": "c"}', '{"action": "c"}', '{"action": "k"}', '{"action": "k"}']),
+                FakeLocalLLM(['{"action": "f"}']),
                 script,
                 out_path=out,
                 seed=0,
                 mixed_sampling=False,
             )
-            session.run(1)
-            # Extend the script with a second hand (seed 1): hero folds.
-            script[1] = {
+            summary = session.run(2)
+            self.assertEqual(summary["played"], 1)  # only index 1 was played
+            self.assertEqual(summary["resume_skipped"], 1)
+            self.assertEqual(summary["hands"], 2)
+            # Summary includes the resumed hand's payoff: (1500 + -1000) / 2.
+            self.assertAlmostEqual(summary["mean_mbb"], 250.0)
+            lines = out.read_text().strip().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(json.loads(lines[1])["hand_index"], 1)
+
+    def test_per_hand_rng_deterministic_across_runs(self):
+        # Same seed + hand index => identical mixed-strategy sampling.
+        client_a = FakeLocalLLM([
+            '{"action": "c", "probabilities": {"c": 0.5, "b200": 0.5}}'
+        ])
+        client_b = FakeLocalLLM([
+            '{"action": "c", "probabilities": {"c": 0.5, "b200": 0.5}}'
+        ])
+        script = {
+            0: {
                 "new_hand": {
-                    "error": "",
-                    "message": "",
-                    "hole_cards": "7c 2d",
-                    "board_cards": "",
-                    "bot_actions": [],
-                    "winnings": 0,
+                    "error_msg": "",
+                    "token": "tok-r",
+                    "client_pos": 1,
+                    "hole_cards": ["Qd", "Qh"],
+                    "board": [],
+                    "action": "",
                 },
                 "acts": [
                     {
-                        "error": "",
-                        "message": "",
-                        "bot_actions": [],
-                        "board_cards": "",
-                        "winnings": -50,
+                        "error_msg": "",
+                        "token": "tok-r2",
+                        "action": "b200c",
+                        "board": [],
+                        "winnings": 0,
                     }
                 ],
             }
-            session2 = FakeSession(
-                FakeLocalLLM(['{"action": "f"}']), script, out_path=out, seed=0,
-                mixed_sampling=False,
-            )
-            summary = session2.run(2)
-            self.assertEqual(summary["played"], 1)  # only seed 1 was played
-            self.assertEqual(summary["resume_skipped"], 1)
-            lines = out.read_text().strip().splitlines()
-            self.assertEqual(len(lines), 2)
-            second = json.loads(lines[1])
-            self.assertEqual(second["seed"], 1)
-            self.assertEqual(second["payoff_chips"], -50)
+        }
+        session_a = FakeSession(client_a, script, seed=0, mixed_sampling=True)
+        session_b = FakeSession(client_b, script, seed=0, mixed_sampling=True)
+        record_a = session_a.play_hand(0)
+        record_b = session_b.play_hand(0)
+        self.assertEqual(
+            record_a["steps"][0]["action"], record_b["steps"][0]["action"]
+        )
 
     def test_slumbot_error_propagates(self):
         script = full_hand_script()
-        script[0]["acts"][0]["error"] = "Malformed action"
+        script[0]["acts"][0]["error_msg"] = "Malformed action"
         session = FakeSession(
             FakeLocalLLM(['{"action": "c"}']), script, seed=0, mixed_sampling=False
         )
@@ -738,20 +951,56 @@ class TestSessionRunner(unittest.TestCase):
 
     def test_prompt_carries_state_facts(self):
         # Hero is the BB; the villain SB opened with b300 over the blinds.
-        state = parse_action_string("b300", hero_acts_first_preflop=False)
+        state = parse_action_string("b300", hero_client_pos=0)
         prompt = render_prompt(state, "As Kd", "")
         self.assertIn("Call price: 200", prompt)
         self.assertIn("Pot: 400 chips", prompt)
         self.assertIn("b500", prompt)  # min raise-to
         self.assertIn("Made hand: preflop", prompt)
-        self.assertIn("f, c, b500, b20000", prompt)
+        self.assertIn("f, c, b500", prompt)
+        self.assertIn("Required equity (pot odds): 0.333", prompt)
 
 
-def client_prompts(session: FakeSession) -> list[str]:
-    prompts: list[str] = []
-    if hasattr(session.client, "prompts"):
-        prompts = session.client.prompts
-    return prompts
+class TestLLMPayloadShape(unittest.TestCase):
+    def test_chat_template_kwargs_forwarded(self):
+        client = LocalLLMClient(
+            "http://127.0.0.1:9800", "inkling", reasoning_effort="low"
+        )
+        seen: dict[str, Any] = {}
+
+        def fake_post(path, payload):
+            seen.update(payload, path=path)
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"action": "k"}',
+                            "reasoning_content": "chain of thought",
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+            }
+
+        client._post_json = fake_post  # type: ignore[method-assign]
+        content, reasoning_content, p, c, _ = client.chat("hi")
+        self.assertEqual(content, '{"action": "k"}')
+        self.assertEqual(reasoning_content, "chain of thought")
+        self.assertEqual(seen["reasoning_effort"], "low")
+        self.assertEqual(
+            seen["chat_template_kwargs"],
+            {"enable_thinking": True, "reasoning_effort": "low"},
+        )
+        # reasoning_effort=none disables thinking in the template kwargs.
+        client_none = LocalLLMClient(
+            "http://127.0.0.1:9800", "inkling", reasoning_effort="none"
+        )
+        client_none._post_json = fake_post  # type: ignore[method-assign]
+        client_none.chat("hi")
+        self.assertEqual(
+            seen["chat_template_kwargs"],
+            {"enable_thinking": False, "reasoning_effort": "none"},
+        )
 
 
 if __name__ == "__main__":

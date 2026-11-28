@@ -7,20 +7,21 @@ checkpoint against the free public Slumbot HUNL CFR API
 200 bb stacks (20,000 chips), 50/100 blinds) so we can measure ungameable
 external mbb/hand performance at zero LLM cost.
 
-Cost / safety contract (mirrors ``training_guard`` + ``pokerbench_eval``):
+Wire protocol (matches ericgjackson/slumbot2019 ``sample_api.py``):
 
-1. The LLM (hero) is served by a strictly *local* endpoint —
-   ``http://127.0.0.1:PORT`` / ``localhost`` / ``::1`` only — validated via
-   :func:`training_guard.require_local_endpoint` at construction and again
-   before every request (defense in depth).
-2. The opponent (Slumbot) is a *free* public API: its base URL must be
-   strictly ``https://slumbot.com/api`` (https scheme, slumbot.com host,
-   /api path). A ``localhost`` mock URL is accepted only for tests; any
-   other hostname is refused.
-3. Slumbot plays for free; the LLM endpoint is local, so a full run costs
-   zsh.00 in LLM spend.
+- ``POST /api/new_hand`` with ``{}`` initially or ``{"token": token}`` to
+  continue a session; ``POST /api/act`` with ``{"token": token,
+  "incr": action_str}`` where ``incr`` is just the new action(s).
+- Both responses carry: ``token`` (session token, persist it), ``action``
+  (the *cumulative, unspaced* concatenated action string, e.g.
+  ``''``, ``'b200'``, ``'b200c/kk/kb200'``), ``client_pos`` (per-hand int:
+  1 = small blind, acts first preflop and second postflop; 0 = big blind,
+  acts second preflop and first postflop), ``hole_cards`` (2-card list),
+  ``board`` (0/3/4/5-card list), optional ``bot_hole_cards`` at showdown,
+  and ``winnings`` (int) *only once the hand is over*. Errors arrive as
+  ``error_msg`` (``error`` checked too for robustness).
 
-Slumbot action-string protocol (task spec)::
+Slumbot action-string protocol::
 
     k        check
     c        call
@@ -29,27 +30,50 @@ Slumbot action-string protocol (task spec)::
              total the bettor has put into the *current* street)
     '/'      street separator (preflop / flop / turn / river)
 
-One token per player action, alternating across players; on each street the
-first token belongs to that street's first actor. Preflop the first actor is
-the small blind (who starts with 50 posted vs. the big blind's 100, so the
-SB may fold, call or raise but never check); postflop the *other* player
-acts first. Blinds are implicit (as in Slumbot), never written as tokens.
+Tokens are concatenated without spaces (``'b200c/kk/kk/kb200'``,
+``'ck/'``, ``'b20000c///'``). One token per player action, alternating;
+on each street the first token belongs to that street's first actor
+(preflop: the small blind; postflop: the big blind). Blinds are implicit,
+never written as tokens. A trailing ``'/'`` marks a street with no action
+yet; empty streets also appear on all-in runouts (``'b20000c///'``).
 
-Example: ``"b300/kc"`` — preflop the SB (first actor) bets 300 over the
-blinds and the BB calls; on the flop the BB (now first actor) checks and the
-SB checks back.
+Betting rules implemented exactly: preflop the big blind keeps the option
+after a small-blind limp (``'ck/'``), a call only closes a street when the
+other player has already acted this street, an all-in call ends all
+betting (the hand runs out: ``complete``, no legal actions), and any
+integer bet in ``[min_to, max_to]`` is legal (plus the short all-in
+``b<max_to>``) — not just min-raise and all-in.
+
+Cost / safety contract (mirrors ``training_guard`` + ``pokerbench_eval``):
+
+1. The LLM (hero) is served by a strictly *local* endpoint —
+   ``http://127.0.0.1:PORT`` / ``localhost`` / ``::1`` only — validated via
+   :func:`training_guard.require_local_endpoint` at construction and again
+   before every request (defense in depth). Requests use a no-proxy,
+   no-redirect opener so they can never be bounced off localhost.
+2. The opponent (Slumbot) is a *free* public API: its base URL must be
+   strictly ``https://slumbot.com/api`` (https scheme, slumbot.com host,
+   /api path). A ``localhost`` mock URL is accepted only for tests; any
+   other hostname is refused.
+3. Slumbot plays for free; the LLM endpoint is local, so a full run costs
+   zsh.00 in LLM spend.
 
 Metrics: mean mbb/hand (1 big blind = 100 chips; 1 mbb = 0.001 bb), bb/100,
 and a percentile bootstrap 95% CI over per-hand results. Per-hand records
-are appended to a JSONL file; re-invoking the runner skips hand seeds
-already present, so an interrupted run can simply be re-run.
+are appended to a JSONL file keyed by ``hand_index`` (0..hands-1); re-running
+the runner replays every missing index and *includes* the already-recorded
+hands' payoffs in the final summary, so an interrupted run can simply be
+re-invoked and the metrics stay over the full range. Each hand's mixed-strategy
+RNG is derived deterministically from ``(seed, hand_index)`` so fresh and
+resumed runs sample identically.
 
 Reasoning traces: ``reasoning_effort=none`` models answer directly with a
-JSON object (an ``action`` / ``move`` / ``bet`` key);
-``reasoning_effort=low`` models may wrap the same object in a
-``<​think>...<​/think>`` block, which is stripped and kept separately as a
-reasoning trace. Mixed strategies may return action probabilities, which can
-be sampled with a deterministic seeded RNG.
+JSON object (an ``action`` / ``move`` key); ``reasoning_effort=low`` models
+wrap the same object in ``<​think>...<​/think>`` blocks — unclosed blocks are
+rejected (never parsed) and the *last* JSON object after ``<​/think>`` wins.
+``reasoning_content`` from llama-server (``--reasoning-format deepseek``) is
+kept as part of the trace. ``chat_template_kwargs`` is sent to match the
+local serving stack.
 
 CLI usage::
 
@@ -68,10 +92,11 @@ import random
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from urllib.parse import urlparse
 
 # Make sibling imports work both as a script and as a plain module import.
@@ -90,8 +115,11 @@ __all__ = [
     "SlumbotState",
     "parse_action_string",
     "format_action_string",
-    "made_hand_facts",
+    "is_legal_action",
+    "bet_bounds",
+    "bet_candidates",
     "legal_actions",
+    "made_hand_facts",
     "render_prompt",
     "LLMDecision",
     "LocalLLMClient",
@@ -185,9 +213,11 @@ class SlumbotState:
     ``contributions[s]`` is the per-player chips committed on street ``s``
     (players keyed as ``"hero"`` and ``"villain"``; the LLM is the hero,
     Slumbot the villain). ``street`` indexes :data:`STREET_NAMES`. The hand
-    is ``complete`` once someone folds or the river betting closes.
-    ``street_tokens[s]`` keeps the raw parsed tokens so
-    :func:`format_action_string` can round-trip them exactly.
+    is ``complete`` once someone folds, the river betting closes, or an
+    all-in ends all betting. ``street_tokens[s]`` keeps the raw parsed
+    tokens so :func:`format_action_string` can round-trip them exactly.
+    ``hero_client_pos`` mirrors the API's ``client_pos``: 1 = hero is the
+    small blind (acts first preflop), 0 = hero is the big blind.
     """
 
     street: int = 0
@@ -200,7 +230,7 @@ class SlumbotState:
         default_factory=lambda: {s: BB for s in range(len(STREET_NAMES))}
     )
     hero_next: bool = True
-    hero_acts_first_preflop: bool = True
+    hero_client_pos: int = 1
     complete: bool = False
     folded_player: str | None = None
 
@@ -208,6 +238,11 @@ class SlumbotState:
 
     def other(self, player: str) -> str:
         return "villain" if player == "hero" else "hero"
+
+    def _first_actor(self, street: int) -> str:
+        """Who acts first on `street` (client_pos 1 preflop, 0 postflop)."""
+        sb_player = "hero" if self.hero_client_pos == 1 else "villain"
+        return sb_player if street == 0 else self.other(sb_player)
 
     def total_pot(self) -> int:
         return sum(sum(street.values()) for street in self.contributions)
@@ -231,23 +266,16 @@ class SlumbotState:
         """Total street contribution of an all-in by `player`."""
         return self.contributions[self.street].get(player, 0) + self.stack(player)
 
-    def min_bet_size(self) -> int:
-        """Minimum *new* bet (chips) on the current street: one big blind."""
-        return BB
-
-    def min_raise_to(self, player: str) -> int:
-        """Minimum legal total street contribution for a raise by `player`."""
-        outstanding = self.last_bet()
-        return outstanding + self.min_raise_increment[self.street]
-
     def street_name(self) -> str:
         return STREET_NAMES[min(self.street, len(STREET_NAMES) - 1)]
 
     def pot_odds(self, player: str) -> float:
+        """Required equity to call, matching ``src/scaffold.rs``:
+        ``price / (pot + price)`` — 0.0 when there is nothing to call."""
         price = self.call_price(player)
         if price <= 0:
-            return float("inf")
-        return (self.total_pot() + price) / price
+            return 0.0
+        return price / (self.total_pot() + price)
 
     def spr(self, player: str) -> float:
         pot = self.total_pot()
@@ -262,46 +290,113 @@ class SlumbotState:
             self.complete = True
             self.street = len(STREET_NAMES)  # sentinel: hand over
             return
-        previous_first = self.street_first_actor[self.street]
         self.street += 1
-        # Postflop the *other* player acts first.
-        next_first = self.other(previous_first) if self.street > 0 else previous_first
-        self.street_first_actor[self.street] = next_first
-        self.hero_next = next_first == "hero"
+        first = self._first_actor(self.street)
+        self.street_first_actor[self.street] = first
+        self.hero_next = first == "hero"
+        # An all-in call (or all-in bet already matched) leaves someone with
+        # zero chips behind: no more betting is possible, the hand runs out.
+        if self.stack("hero") == 0 or self.stack("villain") == 0:
+            self.complete = True
 
-    # -- legality -----------------------------------------------------------
+    # -- exact bet legality -------------------------------------------------
+
+    def bet_bounds(self, player: str) -> tuple[int, int]:
+        """(min_to, max_to) total street contributions for a bet/raise.
+
+        Facing a bet: ``min_to = last_bet + increment`` (the min-raise).
+        Facing no bet: ``min_to = contribution + BB`` (minimum bet is one
+        big blind). ``max_to`` is the all-in total.
+        """
+        contribution = self.contributions[self.street].get(player, 0)
+        max_to = contribution + self.stack(player)
+        if self.call_price(player) > 0:
+            min_to = self.last_bet() + self.min_raise_increment[self.street]
+        else:
+            min_to = contribution + BB
+        return min_to, max_to
+
+    def is_legal_action(self, player: str, action: str) -> bool:
+        """Exact NLHE legality for one protocol action string."""
+        if self.complete or self.street >= len(STREET_NAMES):
+            return False
+        if action == "f":
+            return self.call_price(player) > 0
+        if action == "k":
+            return self.call_price(player) == 0
+        if action == "c":
+            return self.call_price(player) > 0
+        match = re.match(r"^b(\d+)$", action)
+        if not match:
+            return False
+        amount = int(match.group(1))
+        if amount > self.last_bet():
+            min_to, max_to = self.bet_bounds(player)
+            # Any size in [min_to, max_to], plus the short all-in b<max_to>.
+            return amount <= max_to and (amount >= min_to or amount == max_to)
+        return False
+
+    def bet_candidates(self, player: str) -> list[int]:
+        """Standard candidate bet/raise sizings (min, ~half pot, ~pot, all-in),
+        clamped into the legal range and de-duplicated."""
+        min_to, max_to = self.bet_bounds(player)
+        price = self.call_price(player)
+        pot = self.total_pot()
+        contribution = self.contributions[self.street].get(player, 0)
+        if price > 0:
+            targets = [
+                min_to,
+                contribution + price + round((pot + price) / 2),
+                contribution + price + pot + price,
+                max_to,
+            ]
+        else:
+            targets = [min_to, round(pot / 2), pot, max_to]
+        candidates: list[int] = []
+        for target in targets:
+            clamped = min(int(target), max_to)
+            if (
+                clamped > self.last_bet()
+                and (clamped >= min_to or clamped == max_to)
+                and clamped not in candidates
+            ):
+                candidates.append(clamped)
+        return candidates
 
     def legal_actions_for(self, player: str) -> list[str]:
-        """Protocol action strings `player` may legally take right now."""
+        """Discrete actions plus standard candidate sizings for `player`."""
         if self.complete or self.street >= len(STREET_NAMES):
             return []
-        price = self.call_price(player)
-        if price > 0:
-            # Facing a bet (or the SB facing the BB): fold / call / raise.
-            actions = ["f", "c"]
-            min_to = self.min_raise_to(player)
-            cap = self.max_bet_to(player)
-            if min_to <= cap:
-                actions.append(f"b{min_to}")
-            if cap > self.last_bet():
-                actions.append(f"b{cap}")  # all-in
-            # De-duplicate while keeping order.
-            return list(dict.fromkeys(actions))
-        # Facing no bet: check or bet (min bet = one big blind).
-        actions = ["k"]
-        bet_to = self.contributions[self.street].get(player, 0) + self.min_bet_size()
-        if bet_to <= self.max_bet_to(player):
-            actions.append(f"b{bet_to}")
-        return actions
+        base = ["f", "c"] if self.call_price(player) > 0 else ["k"]
+        return base + [f"b{amount}" for amount in self.bet_candidates(player)]
 
 
 def _split_streets(history: str) -> list[list[str]]:
-    """Split an action string into per-street token lists."""
+    """Tokenize an (unspaced) Slumbot action string per street.
+
+    Streets may be empty (trailing ``'/'`` or all-in runouts); whitespace
+    between tokens is tolerated for convenience.
+    """
     streets: list[list[str]] = []
     for part in history.strip().split("/"):
-        tokens = [t for t in part.strip().split() if t]
-        if tokens:
-            streets.append(tokens)
+        tokens: list[str] = []
+        index = 0
+        while index < len(part):
+            char = part[index]
+            if char.isspace():
+                index += 1
+            elif char in "kcf":
+                tokens.append(char)
+                index += 1
+            elif char == "b":
+                match = re.match(r"b(\d+)", part[index:])
+                if not match:
+                    raise ValueError(f"Invalid bet token at {part[index:]!r}")
+                tokens.append(match.group(0))
+                index += len(match.group(0))
+            else:
+                raise ValueError(f"Invalid character {char!r} in action string")
+        streets.append(tokens)
     return streets
 
 
@@ -317,6 +412,9 @@ def _append_token(state: SlumbotState, token: str) -> None:
     street = state.street
     player = "hero" if state.hero_next else "villain"
     contribs = state.contributions[street]
+    # Blinds are implicit (no tokens), so a non-empty token list for the
+    # street means the *other* player has already acted this street.
+    already_acted = len(state.street_tokens.get(street, [])) > 0
 
     kind = match.group(1)
     if kind == "f":
@@ -327,50 +425,54 @@ def _append_token(state: SlumbotState, token: str) -> None:
     if kind == "k":
         if state.call_price(player) > 0:
             raise ValueError(f"Check {token!r} while facing a bet")
-        # The street closes only once *both* players have checked; the first
-        # player's check must leave the second player still to act.
-        already_acted = len(state.street_tokens.get(street, [])) > 0
         state.street_tokens.setdefault(street, []).append(token)
         state.hero_next = not state.hero_next
         if already_acted:
+            # Both players checked: street closes.
             state._advance_street()
         return
     if kind == "c":
         price = state.call_price(player)
+        if price <= 0:
+            raise ValueError(
+                f"Call {token!r} with nothing to call (use 'k' to check)"
+            )
         contribs[player] = contribs.get(player, 0) + price
         state.street_tokens.setdefault(street, []).append(token)
         state.hero_next = not state.hero_next
-        state._advance_street()
+        if already_acted:
+            # E.g. preflop SB raise -> BB call; the bettor has acted.
+            state._advance_street()
+        # Preflop SB limp ('c' facing the blind) keeps the BB option open:
+        # the street stays open until the big blind acts.
         return
     # Bet / raise: b<N> sets the total street contribution to N.
-    amount = int(match.group(2))
-    current = contribs.get(player, 0)
-    cap = state.max_bet_to(player)
-    if amount <= state.last_bet() or amount < state.min_raise_to(player) or amount > cap:
+    if not state.is_legal_action(player, token):
+        min_to, max_to = state.bet_bounds(player)
         raise ValueError(
             f"Illegal bet {token!r} for {player} on street {street} "
-            f"(legal range: min {max(state.min_raise_to(player), state.last_bet() + 1)}"
-            f", all-in {cap})"
+            f"(legal range: min {min_to}, all-in {max_to})"
         )
+    amount = int(match.group(2))
     state.min_raise_increment[street] = amount - state.last_bet()
     contribs[player] = amount
     state.street_tokens.setdefault(street, []).append(token)
     state.hero_next = not state.hero_next
 
 
-def parse_action_string(
-    history: str, hero_acts_first_preflop: bool = True
-) -> SlumbotState:
-    """Parse a Slumbot action string into a :class:`SlumbotState`.
+def parse_action_string(history: str, hero_client_pos: int = 1) -> SlumbotState:
+    """Parse a (cumulative, unspaced) Slumbot action string.
 
-    ``history`` like ``"b300/kc"``: preflop the SB (first actor) bet 300 and
-    the BB called; on the flop the BB (now first actor) checked and the SB
-    checked back. One token per player action, alternating; the first token
-    on each street belongs to that street's first actor.
+    ``history`` like ``'b200c/kk/kb200'``: one token per player action,
+    alternating; the first token on each street belongs to that street's
+    first actor (preflop: the small blind — the ``client_pos == 1`` player;
+    postflop: the big blind). Empty streets are allowed when the hand is
+    already complete (all-in runout) or at the trailing edge.
     """
-    state = SlumbotState()
-    state.hero_acts_first_preflop = bool(hero_acts_first_preflop)
-    preflop_first = "hero" if hero_acts_first_preflop else "villain"
+    if hero_client_pos not in (0, 1):
+        raise ValueError(f"client_pos must be 0 or 1, got {hero_client_pos!r}")
+    state = SlumbotState(hero_client_pos=int(hero_client_pos))
+    preflop_first = state._first_actor(0)
     state.street_first_actor[0] = preflop_first
     state.hero_next = preflop_first == "hero"
     # Seed the implicit blinds: the preflop first actor posts the SB, the
@@ -378,27 +480,62 @@ def parse_action_string(
     state.contributions[0][preflop_first] = SB
     state.contributions[0][state.other(preflop_first)] = BB
 
-    # Flatten so trailing actions after the hand ends are caught, not skipped.
-    all_tokens = [t for street_tokens in _split_streets(history) for t in street_tokens]
-    for index, token in enumerate(all_tokens):
-        _append_token(state, token)
-        if state.complete and index < len(all_tokens) - 1:
+    streets = _split_streets(history)
+    if not any(streets):
+        return state  # no actions yet: fresh hand with blinds posted
+    for index, tokens in enumerate(streets):
+        if not tokens:
+            if state.complete or index == len(streets) - 1:
+                continue
             raise ValueError(
-                f"Action {all_tokens[index + 1]!r} after the hand was already "
-                "complete (fold or river close)"
+                f"Empty street {index} in the middle of an active hand"
             )
+        if state.complete:
+            raise ValueError(
+                f"Action {tokens[0]!r} after the hand was already complete "
+                "(fold, river close, or all-in)"
+            )
+        if state.street != index:
+            raise ValueError(
+                f"Street mismatch: actions for street {index} but the hand "
+                f"is on street {state.street}"
+            )
+        for token in tokens:
+            _append_token(state, token)
     return state
 
 
 def format_action_string(state: SlumbotState) -> str:
-    """Round-trip a parsed state back to a whitespace-normalized string.
+    """Emit the canonical unspaced Slumbot string with '/' street separators.
 
     Tokens are preserved exactly as parsed, so checks (which leave no
-    contribution trace) round-trip faithfully.
+    contribution trace) round-trip faithfully. Streets up to the current
+    one are emitted, including a trailing empty street.
     """
+    last = min(state.street, len(STREET_NAMES) - 1)
     return "/".join(
-        " ".join(state.street_tokens[index]) for index in sorted(state.street_tokens)
+        "".join(state.street_tokens.get(index, [])) for index in range(last + 1)
     )
+
+
+def is_legal_action(state: SlumbotState, player: str, action: str) -> bool:
+    """Exact NLHE legality for `action` (protocol string) by `player`."""
+    return state.is_legal_action(player, action)
+
+
+def bet_bounds(state: SlumbotState, player: str) -> tuple[int, int]:
+    """Legal (min_to, max_to) total street contribution for a bet/raise."""
+    return state.bet_bounds(player)
+
+
+def bet_candidates(state: SlumbotState, player: str) -> list[int]:
+    """Standard candidate sizings (min, ~half pot, ~pot, all-in)."""
+    return state.bet_candidates(player)
+
+
+def legal_actions(state: SlumbotState, player: str = "hero") -> list[str]:
+    """Discrete actions plus standard candidate sizings for `player`."""
+    return state.legal_actions_for(player)
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +600,7 @@ def _rank5(cards: Sequence[str]) -> tuple[int, ...]:
 
 
 def best_seven_rank(cards: Sequence[str]) -> tuple[int, ...]:
-    """Best 5-of-7 rank (also handles 5- or 6-card boards pre-flop... n/a)."""
+    """Best 5-of-7 rank (also handles 5- or 6-card inputs)."""
     if len(cards) < 5:
         raise ValueError("Need at least 5 cards to rank a hand")
     return max(_rank5(combo) for combo in itertools.combinations(cards, 5))
@@ -473,57 +610,34 @@ def _category(rank: tuple[int, ...]) -> str:
     return _CATEGORIES[rank[0]]
 
 
-def _is_five_straight(window: set[int]) -> bool:
-    """True iff 5 distinct ranks form a straight (wheel included)."""
-    if len(window) != 5:
-        return False
-    ordered = sorted(window)
-    if ordered[-1] - ordered[0] == 4:
-        return True
-    return window == {14, 2, 3, 4, 5}
+def _rank_mask(cards: Sequence[str]) -> int:
+    """Bitmask: bit r set for rank r in 2..14 (the ace is bit 14)."""
+    mask = 0
+    for card in cards:
+        mask |= 1 << RANK_VALUE[card[0]]
+    return mask
 
 
-def _straight_extensions(ranks: set[int]) -> tuple[int, int]:
-    """(oed_count, gutshot_count) for 4-card runs among `ranks`.
-
-    A run {s..s+3} is an open-ender when a card on *either* end completes a
-    straight; when only one end completes, it is a gutshot. Single-gap
-    holdings (e.g. 6-7-9-T missing the 8) count as gutshots too.
-    """
-    oed = gut = 0
-    for start in range(2, 12):
-        run = set(range(start, start + 4))
-        if run <= ranks:
-            completions = 0
-            for missing in (start - 1, start + 4):
-                if 2 <= missing <= 14 and missing not in run:
-                    if _is_five_straight(run | {missing}):
-                        completions += 1
-            # The wheel gives a 2-3-4-5 run a second out (the ace).
-            if start == 2 and 14 not in run and _is_five_straight(run | {14}):
-                completions += 1
-            if completions >= 2:
-                oed += 1
-            elif completions == 1:
-                gut += 1
-        else:
-            # Single-gap gutshot: some 5-window shares exactly 4 ranks and
-            # the 4 shared ranks are *not* consecutive (that case is an
-            # open-ender, already counted above).
-            window = set(range(start, start + 5))
-            missing = window - ranks
-            present = sorted(window & ranks)
-            if (
-                len(missing) == 1
-                and len(present) == 4
-                and present[3] - present[0] != 3
-            ):
-                gut += 1
-    return oed, gut
+def _has_straight(mask: int) -> bool:
+    """True iff `mask` contains a 5-card straight; the ace plays low too
+    (mirrors ``src/scaffold.rs::has_straight``)."""
+    ranks = mask | (((mask >> 14) & 1) << 1)
+    for low in range(1, 11):
+        window = sum(1 << (low + offset) for offset in range(5))
+        if ranks & window == window:
+            return True
+    return False
 
 
 def made_hand_facts(hole_cards: str, board: str) -> dict[str, Any]:
-    """Made-hand + draw facts from hero's two hole cards and the board."""
+    """Made-hand + draw facts from hero's two hole cards and the board.
+
+    Draws are reported only on the flop and turn (nothing is left to draw
+    to on the river) and, matching ``src/scaffold.rs``, the flush draw must
+    use a hole card and ``straight_completing_ranks`` counts the ranks that
+    complete a straight *using a hole card* (the ace plays both high and
+    low). ``>= 2`` completing ranks is an open-ender, ``== 1`` a gutshot.
+    """
     hero = parse_cards(hole_cards)
     board_cards = parse_cards(board)
     if len(hero) != 2:
@@ -532,15 +646,17 @@ def made_hand_facts(hole_cards: str, board: str) -> dict[str, Any]:
         raise ValueError(
             f"Board must have 0, 3, 4, or 5 cards, got {board_cards!r}"
         )
-
     all_cards = hero + board_cards
+    if len(set(all_cards)) != len(all_cards):
+        raise ValueError(f"Duplicate card across hole cards and board: {all_cards!r}")
+
+    made_category: int | None = None
     facts: dict[str, Any] = {
         "street": STREET_NAMES[0 if not board_cards else len(board_cards) - 2],
         "hero_cards": hero,
         "board_cards": board_cards,
     }
-    made_category: int | None = None
-    if len(board_cards) >= 3:
+    if board_cards:
         best = best_seven_rank(all_cards)
         facts["made_hand"] = _category(best)
         facts["made_hand_category"] = best[0]
@@ -549,22 +665,35 @@ def made_hand_facts(hole_cards: str, board: str) -> dict[str, Any]:
         facts["made_hand"] = "preflop"
         facts["made_hand_category"] = None
 
-    suits: dict[str, int] = {}
-    for card in all_cards:
-        suits[card[1]] = suits.get(card[1], 0) + 1
-    # A flush is already made (or better) when 5+ cards share a suit.
-    facts["flush_draw"] = (
-        max(suits.values()) == 4
-        and (made_category is None or made_category < 5)
+    # Draws: flop and turn only; a made straight/flush is never a draw.
+    is_draw_street = len(board_cards) in (3, 4) and (
+        made_category is None or made_category not in (4, 5, 8)
     )
-
-    ranks = {RANK_VALUE[c[0]] for c in all_cards}
+    facts["flush_draw"] = False
+    facts["straight_completing_ranks"] = 0
     facts["open_ended_straight_draw"] = False
     facts["gutshot_draw"] = False
-    if len(board_cards) >= 3 and (made_category is None or made_category not in (4, 8)):
-        oed, gut = _straight_extensions(ranks)
-        facts["open_ended_straight_draw"] = oed > 0
-        facts["gutshot_draw"] = gut > 0
+    if is_draw_street:
+        suits: dict[str, int] = {}
+        for card in all_cards:
+            suits[card[1]] = suits.get(card[1], 0) + 1
+        facts["flush_draw"] = any(
+            count == 4 and any(c[1] == suit for c in hero)
+            for suit, count in suits.items()
+        )
+        mine = _rank_mask(all_cards)
+        table = _rank_mask(board_cards)
+        if _has_straight(mine):
+            facts["straight_completing_ranks"] = 0
+        else:
+            facts["straight_completing_ranks"] = sum(
+                1
+                for rank in range(2, 15)
+                if _has_straight(mine | (1 << rank))
+                and not _has_straight(table | (1 << rank))
+            )
+        facts["open_ended_straight_draw"] = facts["straight_completing_ranks"] >= 2
+        facts["gutshot_draw"] = facts["straight_completing_ranks"] == 1
 
     if board_cards:
         board_high = max(RANK_VALUE[c[0]] for c in board_cards)
@@ -583,32 +712,42 @@ def made_hand_facts(hole_cards: str, board: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def legal_actions(state: SlumbotState, player: str = "hero") -> list[str]:
-    """Protocol action strings legal for `player` in `state`."""
-    return state.legal_actions_for(player)
-
-
 def render_prompt(state: SlumbotState, hole_cards: str, board: str) -> str:
     """Render the model-facing prompt for the current decision."""
     facts = made_hand_facts(hole_cards, board)
     pot = state.total_pot()
     price = state.call_price("hero")
-    options = ", ".join(legal_actions(state))
+    allowed = legal_actions(state)
+    if price > 0:
+        min_to, max_to = bet_bounds(state, "hero")
+        sizing_line = (
+            f"Bet/raise range: {min_to}-{max_to} (all-in b{max_to}); "
+            f"standard sizings: {', '.join(allowed)}."
+        )
+    else:
+        min_to, max_to = bet_bounds(state, "hero")
+        sizing_line = (
+            f"Bet range: {min_to}-{max_to} (all-in b{max_to}); "
+            f"standard sizings: {', '.join(allowed)}."
+        )
     return (
         f"You are playing heads-up no-limit hold'em against Slumbot. "
         f"Blinds {SB}/{BB}, stacks {STACK} chips ({STACK // BB} big blinds).\n"
         f"Street: {state.street_name()}.\n"
         f"Hole cards: {hole_cards}\n"
         f"Board: {board if board else '(none)'}\n"
+        f"Action so far: {format_action_string(state) or '(none)'}\n"
         f"Made hand: {facts['made_hand']}\n"
         f"Flush draw: {facts['flush_draw']}; "
-        f"open-ended straight draw: {facts['open_ended_straight_draw']}; "
-        f"gutshot: {facts['gutshot_draw']}; overcards: {facts['overcards']}; "
-        f"paired board: {facts['pair_on_board']}.\n"
+        f"straight-completing ranks: {facts['straight_completing_ranks']} "
+        f"(open-ended: {facts['open_ended_straight_draw']}, "
+        f"gutshot: {facts['gutshot_draw']}); "
+        f"overcards: {facts['overcards']}; paired board: {facts['pair_on_board']}.\n"
         f"Pot: {pot} chips. Call price: {price} chips. "
-        f"Pot odds: {state.pot_odds('hero'):.2f}. "
+        f"Required equity (pot odds): {state.pot_odds('hero'):.3f}. "
         f"SPR: {state.spr('hero'):.2f}.\n"
-        f"Legal actions: {options}.\n"
+        f"Legal actions: {', '.join(allowed)}.\n"
+        f"{sizing_line}\n"
         'Reply with a JSON object: {"action": <legal action string>, '
         '"probabilities": {<legal action string>: <probability>}}. '
         "probabilities is optional; include it only for a mixed strategy."
@@ -616,12 +755,27 @@ def render_prompt(state: SlumbotState, hole_cards: str, board: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Local LLM client (strictly local)
+# Local LLM client (strictly local, no proxies, no redirects)
 # ---------------------------------------------------------------------------
 
-_JSON_ACTION_KEYS = ("action", "move", "bet", "raise_to")
+_JSON_ACTION_KEYS = ("action", "move")
 _JSON_DECODER = json.JSONDecoder()
-_THINK_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
+_THINK_RE = re.compile(r"<​think>(.*?)<​/think>", re.IGNORECASE | re.DOTALL)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Block redirects: a 'redirect' surfaces as an HTTPError instead, so a
+    compromised/broken local server can never bounce us off localhost."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+# No env proxies (ProxyHandler({})) and no redirects: requests stay strictly
+# on the local endpoint they were validated against.
+_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirect
+)
 
 
 @dataclass
@@ -634,23 +788,43 @@ class LLMDecision:
     raw: str = ""
 
 
-def parse_action(text: str, allowed: Sequence[str] | None = None) -> LLMDecision:
+def parse_action(
+    text: str, allowed: Sequence[str] | Callable[[str], bool] | None = None
+) -> LLMDecision:
     """Extract a clean action (and optional probabilities) from a response.
 
     ``reasoning_effort=none`` answers are a JSON object with an ``action``
     key; ``reasoning_effort=low`` answers wrap the same object in a
     ``<​think>...</​think>`` block, which is stripped and kept as the trace.
-    A bare action string (``"k"``, ``"b600"``) is also accepted. Raises
+    An *unclosed* ``<​think>`` block is rejected outright — JSON inside
+    truncated reasoning must never be parsed. When several JSON objects are
+    present, the *last* one after ``<​/think>`` wins. ``allowed`` is either
+    a sequence of legal actions or a predicate (exact legality). Raises
     :class:`ValueError` when no action — or no *legal* action — is found.
     """
-    body = (text or "").replace("\u200b", "").replace("\ufeff", "")
+    body = (text or "").replace("​", "").replace("﻿", "")
     reasoning = ""
-    think = _THINK_RE.search(body)
-    if think:
-        reasoning = think.group(1).strip()
-        body = (_THINK_RE.sub("", body)).strip()
+    lowered = body.lower()
+    if "<think>" in lowered:
+        start = lowered.index("<think>")
+        end = lowered.find("</think>", start)
+        if end == -1:
+            raise ValueError(
+                "Unclosed <think> block in model response; refusing to "
+                "parse JSON from truncated reasoning output."
+            )
+        reasoning = body[start + len("<think>"): end].strip()
+        body = (body[:start] + body[end + len("</think>"):]).strip()
 
-    decision: LLMDecision | None = None
+    predicate: Callable[[str], bool] | None = None
+    if allowed is not None:
+        if callable(allowed):
+            predicate = allowed
+        else:
+            allowed_tuple = tuple(allowed)
+            predicate = lambda a: a in allowed_tuple  # noqa: E731
+
+    best: LLMDecision | None = None
     index = 0
     while True:
         brace = body.find("{", index)
@@ -675,52 +849,59 @@ def parse_action(text: str, allowed: Sequence[str] | None = None) -> LLMDecision
                             probs[str(name).strip().lower()] = float(weight)
                         except (TypeError, ValueError):
                             continue
-                decision = LLMDecision(
+                # The LAST JSON object with an action key wins.
+                best = LLMDecision(
                     action=str(value).strip().lower(),
                     probabilities=probs,
                     reasoning=reasoning,
                     raw=text or "",
                 )
-                break
-        if decision:
-            break
-    if decision is None:
+        continue
+    if best is None:
         stripped = body.strip().lower()
         if re.match(r"^(k|c|f|b\d+)$", stripped):
-            decision = LLMDecision(
+            best = LLMDecision(
                 action=stripped, probabilities={}, reasoning=reasoning, raw=text or ""
             )
-    if decision is None:
+    if best is None:
         raise ValueError(f"No JSON action found in model response: {text[:200]!r}")
-    if allowed and decision.action not in allowed:
-        raise ValueError(
-            f"Illegal model action {decision.action!r}; allowed: {list(allowed)}"
-        )
-    return decision
+    if predicate is not None:
+        if not predicate(best.action):
+            raise ValueError(
+                f"Illegal model action {best.action!r} (rejected by the "
+                "exact legality predicate)"
+            )
+        # Probability mass on illegal actions is dropped entirely.
+        best.probabilities = {
+            name: weight
+            for name, weight in best.probabilities.items()
+            if predicate(name)
+        }
+    return best
 
 
 def sample_mixed_action(
-    decision: LLMDecision, allowed: Sequence[str], rng: random.Random
+    decision: LLMDecision, candidates: Sequence[str], rng: random.Random
 ) -> str:
     """Sample an action from ``decision.probabilities`` with a seeded RNG.
 
-    Probabilities are renormalized over the *legal* actions only; missing
+    Probabilities are renormalized over the candidate actions only; missing
     weights count as zero. Falls back to the model's own action when the
     probabilities are absent or do not sum to anything positive.
     """
     if not decision.probabilities:
         return decision.action
-    weights = [max(0.0, decision.probabilities.get(a, 0.0)) for a in allowed]
+    weights = [max(0.0, decision.probabilities.get(a, 0.0)) for a in candidates]
     total = sum(weights)
     if total <= 0.0:
         return decision.action
     roll = rng.random() * total
     cumulative = 0.0
-    for action, weight in zip(allowed, weights):
+    for action, weight in zip(candidates, weights):
         cumulative += weight
         if roll < cumulative:
             return action
-    return allowed[-1]
+    return candidates[-1]
 
 
 class LocalLLMClient:
@@ -728,9 +909,10 @@ class LocalLLMClient:
 
     The endpoint is validated with :func:`training_guard.require_local_endpoint`
     at construction and again before every request, so a misconfigured remote
-    URL can never fire. Only ``reasoning_effort`` of ``none`` or ``low`` is
-    supported; anything else is refused (they are not part of the benchmark
-    contract and would burn local GPU tokens for nothing).
+    URL can never fire. Requests go through a no-proxy, no-redirect opener.
+    ``reasoning_effort`` is limited to ``none`` or ``low`` and is forwarded
+    both top-level and via ``chat_template_kwargs`` to match the local
+    llama-server serving stack.
     """
 
     REASONING_EFFORTS = ("none", "low")
@@ -764,8 +946,15 @@ class LocalLLMClient:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
+        try:
+            with _OPENER.open(request, timeout=self.timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            # Includes refused redirects (see _NoRedirect).
+            raise RuntimeError(
+                f"Local LLM request to {url} failed: HTTP {exc.code} "
+                f"(redirects and remote hosts are refused)"
+            ) from exc
 
     def chat(
         self,
@@ -773,14 +962,24 @@ class LocalLLMClient:
         temperature: float = 0.0,
         max_tokens: int = 256,
         seed: int | None = None,
-    ) -> tuple[str, int, int, float]:
-        """One completion. Returns (content, prompt_tokens, completion_tokens, latency_ms)."""
+    ) -> tuple[str, str, int, int, float]:
+        """One completion.
+
+        Returns (content, reasoning_content, prompt_tokens,
+        completion_tokens, latency_ms). ``reasoning_content`` is the
+        separate reasoning field llama-server emits with
+        ``--reasoning-format deepseek`` (empty when absent).
+        """
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": temperature,
             "max_tokens": max_tokens,
             "reasoning_effort": self.reasoning_effort,
+            "chat_template_kwargs": {
+                "enable_thinking": self.reasoning_effort != "none",
+                "reasoning_effort": self.reasoning_effort,
+            },
         }
         if seed is not None:
             payload["seed"] = int(seed)
@@ -790,9 +989,11 @@ class LocalLLMClient:
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
         content = message.get("content") or ""
+        reasoning_content = message.get("reasoning_content") or ""
         usage = data.get("usage") or {}
         return (
             content,
+            reasoning_content,
             int(usage.get("prompt_tokens", 0)),
             int(usage.get("completion_tokens", 0)),
             latency_ms,
@@ -801,19 +1002,26 @@ class LocalLLMClient:
     def act(
         self,
         prompt: str,
-        allowed: Sequence[str],
+        allowed: Callable[[str], bool],
+        candidates: Sequence[str],
         rng: random.Random | None = None,
         temperature: float = 0.0,
         max_tokens: int = 256,
         seed: int | None = None,
     ) -> LLMDecision:
-        """Ask the model to act; optionally sample a mixed strategy."""
-        content, *_ = self.chat(
+        """Ask the model to act; optionally sample a mixed strategy.
+
+        ``allowed`` is the exact legality predicate; ``candidates`` are the
+        standard discrete sizings used for mixed-strategy sampling.
+        """
+        content, reasoning_content, *_ = self.chat(
             prompt, temperature=temperature, max_tokens=max_tokens, seed=seed
         )
         decision = parse_action(content, allowed=allowed)
+        trace = "\n".join(part for part in (reasoning_content, decision.reasoning) if part)
+        decision.reasoning = trace
         if rng is not None and decision.probabilities:
-            action = sample_mixed_action(decision, allowed, rng)
+            action = sample_mixed_action(decision, candidates, rng)
             if action != decision.action:
                 decision = LLMDecision(
                     action=action,
@@ -886,30 +1094,22 @@ def summarize_payoffs(payoffs: Sequence[float], *, seed: int = 0) -> dict[str, A
 
 
 def evaluate_action_result(state: SlumbotState, decision: LLMDecision) -> dict[str, Any]:
-    """Check the model action is legal for the parsed state (or record it)."""
+    """Summarize one model decision against the parsed state (for JSONL)."""
     allowed = legal_actions(state)
     return {
         "street": state.street_name(),
-        "allowed": allowed,
         "action": decision.action,
-        "legal": decision.action in allowed,
+        "legal": is_legal_action(state, "hero", decision.action),
+        "allowed": allowed,
+        "bet_range": list(bet_bounds(state, "hero")),
+        "reasoning": decision.reasoning,
         "mixed_probabilities": decision.probabilities or None,
     }
 
 
 # ---------------------------------------------------------------------------
-# Resumable session runner
+# Resumable session runner (real Slumbot wire protocol)
 # ---------------------------------------------------------------------------
-
-
-def hand_id(final_state: SlumbotState, hand_seed: int) -> str:
-    """Stable hand id: seed + a deterministic digest of the action string."""
-    stable = sum(
-        (i + 1) * sum(ord(c) for c in token)
-        for tokens in final_state.street_tokens.values()
-        for i, token in enumerate(tokens)
-    )
-    return f"h{hand_seed}-{stable % 10**8:08d}"
 
 
 class SlumbotSession:
@@ -918,9 +1118,16 @@ class SlumbotSession:
     Hero (the local model) acts through :class:`LocalLLMClient`; the
     opponent is the public Slumbot CFR API — strictly
     ``https://slumbot.com/api`` (a localhost mock is accepted only in
-    tests). Per-hand records are appended to a JSONL file; hand seeds
-    already present in the file are skipped on re-run, so an interrupted
-    session can simply be re-invoked.
+    tests). The wire protocol is the real one: ``{"token": ...}`` session
+    tokens, ``{"token": ..., "incr": ...}`` actions, cumulative ``action``
+    strings, ``client_pos`` per hand, ``hole_cards``/``board`` lists, and
+    ``winnings`` only when the hand is over.
+
+    Per-hand records are appended to a JSONL file keyed by ``hand_index``
+    (0..hands-1). Re-running skips recorded indices but *includes* their
+    payoffs in the summary, so metrics always cover the full requested
+    range. Each hand's mixed-strategy RNG is derived deterministically from
+    ``(seed, hand_index)`` so fresh and resumed runs sample identically.
     """
 
     MAX_DECISIONS_PER_HAND = 64  # loop safety cap
@@ -932,7 +1139,6 @@ class SlumbotSession:
         out_path: str | Path | None = None,
         *,
         seed: int = 0,
-        hero_acts_first_preflop: bool = True,
         temperature: float = 0.0,
         max_tokens: int = 256,
         mixed_sampling: bool = True,
@@ -942,15 +1148,14 @@ class SlumbotSession:
         self.opponent_base = require_slumbot_opponent(opponent_base).rstrip("/")
         self.out_path = Path(out_path) if out_path else None
         self.seed = int(seed)
-        self.hero_acts_first_preflop = bool(hero_acts_first_preflop)
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.mixed_sampling = bool(mixed_sampling)
         self.timeout = float(timeout)
-        self._rng = random.Random(self.seed)
-        self._played_seeds: set[int] = set()
+        self._token: str | None = None
+        self._recorded: dict[int, float] = {}
         if self.out_path and self.out_path.exists():
-            self._played_seeds = self._load_seed_set()
+            self._recorded = self._load_recorded()
 
     # -- opponent transport ------------------------------------------------
 
@@ -965,11 +1170,18 @@ class SlumbotSession:
         with urllib.request.urlopen(request, timeout=self.timeout) as response:
             return json.loads(response.read().decode("utf-8"))
 
+    @staticmethod
+    def _check_error(resp: dict[str, Any]) -> None:
+        message = resp.get("error_msg") or resp.get("error")
+        if message:
+            extra = f": {resp['message']}" if resp.get("message") else ""
+            raise RuntimeError(f"Slumbot API error: {message}{extra}")
+
     # -- resume ------------------------------------------------------------
 
-    def _load_seed_set(self) -> set[int]:
+    def _load_recorded(self) -> dict[int, float]:
         assert self.out_path is not None
-        seeds: set[int] = set()
+        recorded: dict[int, float] = {}
         with self.out_path.open("r", encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
@@ -979,12 +1191,10 @@ class SlumbotSession:
                     record = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if record.get("seed") is not None:
-                    seeds.add(int(record["seed"]))
-        return seeds
-
-    def _seed_done(self, hand_seed: int) -> bool:
-        return hand_seed in self._played_seeds
+                index = record.get("hand_index")
+                if index is not None and record.get("payoff_chips") is not None:
+                    recorded[int(index)] = float(record["payoff_chips"])
+        return recorded
 
     # -- persistence ---------------------------------------------------------
 
@@ -998,67 +1208,73 @@ class SlumbotSession:
 
     # -- one hand -----------------------------------------------------------
 
-    def play_hand(self, hand_seed: int) -> dict[str, Any]:
+    def play_hand(self, hand_index: int) -> dict[str, Any]:
         """Play one full hand against Slumbot. Returns the per-hand record."""
-        new_hand = self._opponent_post("new_hand", {"seed": hand_seed})
-        if new_hand.get("error"):
-            raise RuntimeError(
-                f"Slumbot new_hand error: {new_hand.get('error')}"
-                f"{': ' + new_hand['message'] if new_hand.get('message') else ''}"
-            )
-        hole_cards = new_hand.get("hole_cards", "")
-        board_cards = new_hand.get("board_cards", "")
-        actions: list[str] = list(new_hand.get("bot_actions") or [])
-        winnings = new_hand.get("winnings", 0)
+        # Per-hand deterministic RNG: identical in fresh and resumed runs.
+        rng = random.Random(f"slumbot:{self.seed}:{hand_index}".encode("utf-8"))
+
+        new_hand = self._opponent_post(
+            "new_hand", {} if self._token is None else {"token": self._token}
+        )
+        self._check_error(new_hand)
+        token = new_hand.get("token") or self._token
+        if token:
+            self._token = token
+        client_pos = int(new_hand.get("client_pos", 1))
+        hole_cards = list(new_hand.get("hole_cards", []))
+        board = list(new_hand.get("board", []))
+        action = str(new_hand.get("action", "") or "")
+        winnings = new_hand.get("winnings")
 
         steps: list[dict[str, Any]] = []
-        final_state = parse_action_string(
-            " ".join(actions), hero_acts_first_preflop=self.hero_acts_first_preflop
-        )
-        while not final_state.complete and len(steps) < self.MAX_DECISIONS_PER_HAND:
-            if not final_state.hero_next:
-                break  # waiting on Slumbot; its reply updates `actions`
-            allowed = legal_actions(final_state)
-            if not allowed:
+        error: str | None = None
+        while winnings is None:
+            state = parse_action_string(action, hero_client_pos=client_pos)
+            if state.complete:
                 break
-            prompt = render_prompt(final_state, hole_cards, board_cards)
+            if not state.hero_next:
+                error = (
+                    "protocol error: it is Slumbot's turn but no bot action "
+                    "arrived in the response"
+                )
+                break
+            candidates = legal_actions(state)
+            if not candidates:
+                error = "protocol error: no legal actions for the hero"
+                break
+            prompt = render_prompt(state, " ".join(hole_cards), " ".join(board))
             decision = self.client.act(
                 prompt,
-                allowed,
-                rng=self._rng if self.mixed_sampling else None,
+                allowed=lambda a: is_legal_action(state, "hero", a),
+                candidates=candidates,
+                rng=rng if self.mixed_sampling else None,
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
-                seed=hand_seed,
+                seed=self.seed,
             )
-            steps.append(evaluate_action_result(final_state, decision))
-            actions.append(decision.action)
+            steps.append(evaluate_action_result(state, decision))
             act_response = self._opponent_post(
-                "act", {"action": decision.action, "seed": hand_seed}
+                "act",
+                {"token": token, "incr": decision.action, "hand_index": hand_index},
             )
-            if act_response.get("error"):
-                raise RuntimeError(
-                    f"Slumbot act error: {act_response.get('error')}"
-                    f"{': ' + act_response['message'] if act_response.get('message') else ''}"
-                )
-            actions.extend(act_response.get("bot_actions") or [])
-            board_cards = act_response.get("board_cards", board_cards)
-            winnings = act_response.get("winnings", winnings)
-            final_state = parse_action_string(
-                " ".join(actions),
-                hero_acts_first_preflop=self.hero_acts_first_preflop,
-            )
+            self._check_error(act_response)
+            token = act_response.get("token") or token
+            if token:
+                self._token = token
+            action = str(act_response.get("action", action) or action)
+            board = list(act_response.get("board", board))
+            winnings = act_response.get("winnings")
 
-        payoff = int(winnings or 0)
+        payoff = int(winnings) if winnings is not None else 0
         return {
-            "hand_id": hand_id(final_state, hand_seed),
-            "seed": hand_seed,
+            "hand_index": int(hand_index),
             "hole_cards": hole_cards,
-            "board": board_cards,
-            "actions": " ".join(actions),
+            "board": board,
+            "action": action,
             "steps": steps,
             "payoff_chips": payoff,
             "payoff_mbb": mbb_from_payoff(payoff),
-            "error": None,
+            "error": error,
         }
 
     def run(
@@ -1068,16 +1284,21 @@ class SlumbotSession:
         resume: bool = True,
         sleep_seconds: float = 0.0,
     ) -> dict[str, Any]:
-        """Play `hands` hands (skipping ones already recorded), then summarize."""
+        """Play hand indices 0..hands-1, then summarize over ALL of them.
+
+        Recorded indices are skipped (no HTTP) but their payoffs are
+        included in the summary, so a resumed run's metrics cover the full
+        requested range rather than just the newly played hands.
+        """
         payoffs: list[float] = []
         played = 0
-        for index in range(int(hands)):
-            hand_seed = self.seed + index
-            if resume and self._seed_done(hand_seed):
+        for hand_index in range(int(hands)):
+            if resume and hand_index in self._recorded:
+                payoffs.append(self._recorded[hand_index])
                 continue
-            record = self.play_hand(hand_seed)
+            record = self.play_hand(hand_index)
             self._record(record)
-            self._played_seeds.add(hand_seed)
+            self._recorded[hand_index] = record["payoff_chips"]
             payoffs.append(record["payoff_chips"])
             played += 1
             if sleep_seconds > 0:
@@ -1105,7 +1326,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
         opponent_base=args.opponent_base or SLUMBOT_BASE,
         out_path=args.out,
         seed=args.seed,
-        hero_acts_first_preflop=not args.villain_first,
         temperature=args.temperature,
         max_tokens=args.max_tokens,
         mixed_sampling=not args.no_mixed_sampling,
@@ -1153,11 +1373,6 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--out", default=None, help="JSONL output path (resumable).")
     eval_parser.add_argument("--hands", type=int, default=100, help="Number of hands.")
     eval_parser.add_argument("--seed", type=int, default=0, help="Base seed.")
-    eval_parser.add_argument(
-        "--villain-first",
-        action="store_true",
-        help="Villain (Slumbot) acts first preflop.",
-    )
     eval_parser.add_argument("--temperature", type=float, default=0.0)
     eval_parser.add_argument("--max-tokens", type=int, default=256)
     eval_parser.add_argument(

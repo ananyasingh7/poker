@@ -36,7 +36,8 @@ EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_REFUSED = 2
 
-INTERMEDIATE_PATH_PATTERN = re.compile(r"^[^/]+/(?:weights|sampler_weights)/\d{6}$")
+# \A and \Z (not ^ and $): '$' also matches before a trailing newline. Grammar is ASCII-only and lowercase.
+INTERMEDIATE_PATH_PATTERN = re.compile(r"\A[a-z0-9._:-]+/(?:weights|sampler_weights)/[0-9]{6}\Z")
 
 
 @dataclass(frozen=True)
@@ -120,14 +121,23 @@ DeleteFn = Callable[[str], None]
 
 
 def find_keep_rule(body: str) -> KeepRule | None:
+    """Case-insensitive so an uppercase UUID cannot slip past a lowercase keep rule."""
+    lowered_body = body.lower()
     for rule in PROTECTED_KEEP_RULES:
-        if fnmatch.fnmatchcase(body, rule.glob):
+        if fnmatch.fnmatchcase(lowered_body, rule.glob.lower()):
             return rule
     return None
 
 
+def has_unsafe_characters(tinker_path: str) -> bool:
+    """Whitespace, control characters, and non-ASCII are rejected: URL parsers strip some of them (e.g. \\t, \\n)."""
+    return any(ch.isspace() or ord(ch) < 32 or ord(ch) >= 127 for ch in tinker_path)
+
+
 def classify(record: CheckpointRecord) -> Decision:
     """Keep-list first; then candidates must match the strict intermediate format; everything else is kept."""
+    if has_unsafe_characters(record.tinker_path):
+        return Decision(record, False, "unrecognized path (kept)")
     if not record.tinker_path.startswith(TINKER_SCHEME):
         return Decision(record, False, "unrecognized path (kept)")
     body = record.tinker_path[len(TINKER_SCHEME):]
@@ -253,8 +263,10 @@ def format_report(plan: CleanupPlan, source_label: str, will_execute: bool) -> s
 
 
 def build_parser() -> argparse.ArgumentParser:
+    # allow_abbrev=False: '--exec' or '--confirm' must not satisfy the two-flag destructive gate.
     parser = argparse.ArgumentParser(
-        description="Plan cleanup of intermediate Tinker checkpoints. Dry run unless both approval flags are given."
+        description="Plan cleanup of intermediate Tinker checkpoints. Dry run unless both approval flags are given.",
+        allow_abbrev=False,
     )
     source_group = parser.add_mutually_exclusive_group(required=False)
     source_group.add_argument("--list-json", type=Path, metavar="FILE", help="offline listing JSON (no SDK, no network)")
@@ -328,7 +340,11 @@ def main(
         source_label = "live Tinker listing (read-only)"
         if args.save_listing is not None:
             snapshot = [{"tinker_path": r.tinker_path, "size_bytes": r.size_bytes} for r in records]
-            args.save_listing.write_text(json.dumps({"checkpoints": snapshot}, indent=2) + "\n")
+            try:
+                args.save_listing.write_text(json.dumps({"checkpoints": snapshot}, indent=2) + "\n")
+            except OSError as error:
+                print(f"error: could not save listing; nothing was deleted: {error}", file=sys.stderr)
+                return EXIT_FAILURE
     else:
         try:
             records = load_records_from_json(args.list_json)

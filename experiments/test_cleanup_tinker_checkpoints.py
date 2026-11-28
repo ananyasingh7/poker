@@ -145,6 +145,68 @@ class ProtectedPatternTests(unittest.TestCase):
         self.assertTrue(required.issubset(globs), required - globs)
 
 
+class BypassRegressionTests(unittest.TestCase):
+    """Protected checkpoints must stay protected under URL-normalisation and encoding tricks."""
+
+    PROTECTED_BODIES = (
+        f"{RUN_E70}/weights/000140",
+        f"{RUN_E70}/sampler_weights/000140",
+        f"{RUN_5795}/weights/000048",
+        f"{RUN_5795}/sampler_weights/000048",
+        f"{RUN_8AEC}/weights/000010",
+        f"{RUN_8AEC}/sampler_weights/000010",
+    )
+
+    def variants(self, body: str) -> list[str]:
+        return [
+            tinker_path(body) + "\n",
+            tinker_path(body) + "\r",
+            tinker_path(body) + "\t",
+            tinker_path(body).replace("-", "\t-", 1),
+            tinker_path(body).replace("-", "\r-", 1),
+            tinker_path(body).upper(),
+            tinker_path(body.upper()),
+            tinker_path(body).replace("000140", "٠٠٠٠٢٠")
+            if "000140" in body
+            else tinker_path(body),
+        ]
+
+    def test_trailing_newline_tab_cr_and_uppercase_variants_are_kept(self) -> None:
+        for body in self.PROTECTED_BODIES:
+            for path in self.variants(body):
+                with self.subTest(path=repr(path)):
+                    self.assertFalse(classify(CheckpointRecord(tinker_path=path, size_bytes=5)).delete_candidate)
+
+    def test_forced_variants_abort_before_any_delete(self) -> None:
+        for body in self.PROTECTED_BODIES:
+            for path in self.variants(body):
+                with self.subTest(path=repr(path)):
+                    forged = Decision(CheckpointRecord(tinker_path=path, size_bytes=5), True, "forged")
+                    fake = FakeDelete()
+                    with self.assertRaises(ProtectedCheckpointError):
+                        execute_deletions([forged], fake)
+                    self.assertEqual(fake.calls, [])
+
+    def test_non_ascii_digits_are_kept(self) -> None:
+        path = tinker_path(f"{RUN_OTHER}/weights/٠٠٠٠٢٠")
+        self.assertFalse(classify(CheckpointRecord(tinker_path=path, size_bytes=5)).delete_candidate)
+
+    def test_ordinary_lowercase_intermediate_is_still_a_candidate(self) -> None:
+        self.assertTrue(classify(record(f"{RUN_OTHER}/weights/000020")).delete_candidate)
+
+    def test_abbreviated_flags_cannot_satisfy_the_gate(self) -> None:
+        for argv in (
+            ["--list-json", "x.json", "--exec", "--confirm-human-approval"],
+            ["--list-json", "x.json", "--execute", "--confirm"],
+            ["--list-json", "x.json", "--exec", "--conf"],
+        ):
+            with self.subTest(argv=argv):
+                fake = FakeDelete()
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    main(argv, delete_fn_factory=lambda: fake, live_fetcher=lambda: [])
+                self.assertEqual(fake.calls, [])
+
+
 class ExactAndScopedProtectionTests(unittest.TestCase):
     def test_exact_step_140_does_not_protect_neighbouring_steps(self) -> None:
         for body in (f"{RUN_E70}/weights/000120", f"{RUN_E70}/weights/000160", f"{RUN_E70}/sampler_weights/000200"):

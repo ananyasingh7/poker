@@ -46,7 +46,7 @@ Human shot clock (default 30s, 0 disables) and operator PokerStars export::
 Multi-human elite table (distinct private token URL per human seat)::
     python experiments/live_table_arena.py --ui web --human-seats 5
     python experiments/live_table_arena.py --ui web \\
-        --seats tight,inkling,lag,calling_station --human-seats 0,2
+        --seats human,inkling,human,tight,lag,calling_station --human-seats 0,2
 """
 
 from __future__ import annotations
@@ -1944,16 +1944,16 @@ def _resolve_seat_kinds(
         if idx >= len(raw):
             raise ValueError(
                 f"human seat index {idx} out of range for {len(raw)} seats")
+        if not _is_human_spec(raw[idx]):
+            raise ValueError(
+                f"seat {idx} is non-human ({raw[idx]!r}); cannot overwrite "
+                f"with human")
     for j, spec in enumerate(raw):
         if _is_human_spec(spec) and j not in idx_set:
             raise ValueError(
                 f"seat {j} is marked human in seat_kinds but omitted from "
                 f"human_seats {indices!r}")
-    resolved = list(raw)
-    for idx in indices:
-        if not _is_human_spec(resolved[idx]):
-            resolved[idx] = "human"
-    return resolved
+    return list(raw)
 
 
 def _validate_seat_name(name: str) -> str:

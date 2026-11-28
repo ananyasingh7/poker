@@ -1989,20 +1989,37 @@ class MultiHumanConfigAndTokenTests(unittest.TestCase):
         self.assertEqual(
             [s.name for s in a1.table.seats], ["hero_1", "Inkling", "hero_2"])
 
-        # Explicit indices overlaid onto an explicit --seats bot/Inkling lineup.
+        # Explicit indices matching an explicit --seats lineup keep every bot.
         cfg2 = arena_mod.config_from_args(parser.parse_args([
-            "--seats", "tight,inkling,lag,calling_station",
+            "--seats", "human,inkling,human,tight,lag,calling_station",
             "--human-seats", "0,2",
         ]))
         a2 = Arena(cfg2)
         self.assertEqual(a2.human_indices, [0, 2])
         self.assertEqual(
             [s.name for s in a2.table.seats],
-            ["hero_1", "Inkling", "hero_2", "calling_station"])
+            ["hero_1", "Inkling", "hero_2", "tight", "lag", "calling_station"])
 
-        # Single explicit non-zero human seat index via --human-seat-indices.
+        # Explicit indices pointing at non-human bot seats raise ValueError
+        # rather than silently dropping bots.
+        with self.assertRaisesRegex(ValueError, "non-human"):
+            arena_mod.config_from_args(parser.parse_args([
+                "--seats", "tight,inkling,lag,calling_station",
+                "--human-seats", "0,2",
+            ]))
+
+        # Single explicit non-zero human seat index (standalone and matching --seats).
+        cfg3_auto = arena_mod.config_from_args(
+            parser.parse_args(["--human-seat-indices", "2"]))
+        a3_auto = Arena(cfg3_auto)
+        self.assertEqual(a3_auto.human_indices, [2])
+        self.assertEqual(a3_auto.hero_idx, 2)
+        self.assertEqual(
+            [s.name for s in a3_auto.table.seats],
+            ["Inkling", "tight", "hero"])
+
         cfg3 = arena_mod.config_from_args(parser.parse_args([
-            "--seats", "tight,inkling,lag",
+            "--seats", "tight,inkling,human",
             "--human-seat-indices", "2",
         ]))
         a3 = Arena(cfg3)

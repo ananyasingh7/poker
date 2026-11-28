@@ -485,19 +485,23 @@ class Exporter:
         pots: list[dict] = []
         for award in awards:
             eligible = tuple(award.get("eligible", []))
+            winners = [int(w) for w in award.get("winners", [])]
+            if not winners:
+                raise ExportError("award has no winners")
             if pots and pots[-1]["eligible"] == eligible:
                 pot = pots[-1]
                 pot["amount"] += int(award.get("amount", 0))
                 for seat, share in zip(award.get("winners", []), award.get("shares", [])):
                     pot["shares"][int(seat)] = pot["shares"].get(int(seat), 0) + int(share)
-                if int(award.get("winners", [])[0]) not in pot["winners"]:
-                    pot["winners"].extend(int(w) for w in award.get("winners", []))
+                for winner in winners:
+                    if winner not in pot["winners"]:
+                        pot["winners"].append(winner)
             else:
                 pots.append(
                     {
                         "eligible": eligible,
                         "amount": int(award.get("amount", 0)),
-                        "winners": [int(w) for w in award.get("winners", [])],
+                        "winners": winners,
                         "shares": {
                             int(seat): int(share)
                             for seat, share in zip(

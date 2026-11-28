@@ -493,6 +493,72 @@ class SidePotTests(unittest.TestCase):
         self.assertIn("Seat 4: Player4 showed [Ah Kd] and won ($500.00) with a pair of Nines", text)
 
 
+def split_merge_record(swap: bool = False) -> dict:
+    """Two same-eligible award tiers whose winner lists differ (a malformed but
+    parseable record): merging must union the winners exactly once per seat."""
+    tiers = [
+        {"event": "award", "amount": 200, "eligible": [0, 1], "winners": [0], "shares": [200]},
+        {"event": "award", "amount": 100, "eligible": [0, 1], "winners": [1, 0], "shares": [50, 50]},
+    ]
+    if swap:
+        tiers.reverse()
+    return {
+        "version": 1,
+        "rules": {"small_blind": 1, "big_blind": 2},
+        "seed": 21,
+        "button": 0,
+        "initial_stacks": [200, 200],
+        "decisions": [],
+        "events": [
+            {"event": "blind", "seat": 0, "amount": 1},
+            {"event": "blind", "seat": 1, "amount": 2},
+            {"event": "act", "seat": 0, "action": {"type": "raise_to", "amount": 150}},
+            {"event": "act", "seat": 1, "action": {"type": "call"}},
+            *tiers,
+        ],
+        "final_stacks": [300, 100],
+    }
+
+
+class SplitWinnerMergeTests(unittest.TestCase):
+    def _collected_lines(self, text: str) -> list[str]:
+        return [line for line in lines_of(text) if "collected $" in line]
+
+    def _assert_consistent(self, text: str) -> None:
+        collected = self._collected_lines(text)
+        self.assertEqual(len(collected), 2, text)
+        self.assertEqual(
+            sum(
+                int(round(float(line.split("collected $")[1].split(" from")[0]) * 100))
+                for line in collected
+            ),
+            30000,
+        )
+        self.assertEqual(text.count("Hero collected $"), 1)
+        self.assertEqual(text.count("Player2 collected $"), 1)
+        self.assertIn("Hero collected $250.00 from pot", text)
+        self.assertIn("Player2 collected $50.00 from pot", text)
+        self.assertIn("Total pot $300.00 | Rake $0.00", text)
+
+    def test_split_winner_tiers_union_each_winner_once(self):
+        self._assert_consistent(export_text(split_merge_record()))
+
+    def test_split_winner_tiers_in_reverse_order(self):
+        self._assert_consistent(export_text(split_merge_record(swap=True)))
+
+    def test_award_without_winners_is_rejected(self):
+        broken = split_merge_record()
+        broken["events"][-1] = {
+            "event": "award",
+            "amount": 100,
+            "eligible": [0, 1],
+            "winners": [],
+            "shares": [],
+        }
+        with self.assertRaises(pse.ExportError):
+            export_text(broken)
+
+
 class UncalledBetTests(unittest.TestCase):
     def test_uncalled_bets_are_returned_before_collection(self):
         text = export_text(uncalled_record())

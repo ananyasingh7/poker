@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -13,6 +14,12 @@ from inkling_overnight import canonical
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT = ROOT / "examples/14-inkling-finetuning/session-001.json"
+# Phase 0 eval deals (40 best-five + 64 session004 hands = 104) and the 288-row release challenge.
+HELD_OUT_DEAL_SOURCES = (
+    ("results/21-inkling-best-five/deals.jsonl.gz", None),
+    ("results/20-inkling-hand-reading/dev.jsonl.gz", "hand"),
+    ("results/15-inkling-audit/size-challenge.jsonl.gz", None),
+)
 
 
 def rows(path):
@@ -25,6 +32,37 @@ def digest(path):
 
 def prompt_key(messages):
     return canonical([messages[0]["content"], json.loads(messages[1]["content"])])
+
+
+def deal_key(view):
+    """Order-free key for the seven cards a view shows, or None when it shows no cards."""
+    if "board" not in view or "hole" not in view:
+        return None
+    return "".join(sorted(view["board"] + view["hole"]))
+
+
+def held_out_deal_keys(root=ROOT):
+    keys = set()
+    for relative, kind in HELD_OUT_DEAL_SOURCES:
+        with gzip.open(root / relative, "rt", encoding="utf-8") as stream:
+            for line in stream:
+                row = json.loads(line)
+                if kind is not None and row.get("kind") != kind:
+                    continue
+                view = row if "board" in row else json.loads(row["messages"][1]["content"])
+                keys.add(deal_key(view))
+    keys.discard(None)
+    return keys
+
+
+def reserved_deal_keys(dataset):
+    """Deals that training may not use: held-out eval sets plus this dataset's dev and exam."""
+    keys = held_out_deal_keys()
+    for name in ("dev.jsonl", "final-exam.jsonl"):
+        for row in rows(dataset / name):
+            keys.add(deal_key(json.loads(row["messages"][1]["content"])))
+    keys.discard(None)
+    return keys
 
 
 def hand_wins(view):
@@ -84,6 +122,7 @@ def prepare(config_path, output_root):
         for f in ("dev.jsonl", exam.name)
         for r in rows(data / f)
     }
+    reserved_deals = reserved_deal_keys(data)
     counts, seen, train = Counter(), set(), []
     for row in rows(data / "train.jsonl"):
         msgs = row["messages"]
@@ -94,6 +133,8 @@ def prepare(config_path, output_root):
             raise ValueError("Repeated or reserved training prompt")
         seen.add(key)
         view = json.loads(msgs[1]["content"])
+        if deal_key(view) in reserved_deals:
+            raise ValueError("Training deal is reserved for evaluation")
         fmt, win = classify(view)
         if fmt == "hand_read":
             target = "win" if win else "lose"

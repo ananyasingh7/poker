@@ -7,10 +7,11 @@
 use crate::{
     arena::Agent,
     cards::{Card, Rng, evaluate},
-    engine::{Action, Event, LegalActions, PlayerView, Street},
-    equity::equity,
+    engine::{Action, Chips, Event, LegalActions, PlayerView, Street},
+    equity::{equity, equity_against},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Style {
@@ -664,6 +665,1894 @@ impl Agent for Adaptive {
         self.inner.params = params;
         Ok(())
     }
+}
+
+/// Default mid-session switch point (after 40 completed hands; hand index 40 / 1-based hand 41).
+pub const DEFAULT_SWITCH_HAND: usize = 40;
+/// Longer-session switch point (after 60 completed hands; hand index 60 / 1-based hand 61).
+pub const LONG_SWITCH_HAND: usize = 60;
+
+/// Transition schedule for [`SwitchingBot`].
+///
+/// Hand indices are 0-based within a session (`0` is the first hand, matching `RiverGrade::hand`):
+/// - For `hand_index < switch_hand` (1-based hands `1..=switch_hand`), the bot always plays its
+///   initial profile (`second_probability == 0.0`).
+/// - When `transition_hands == 0` (the default), the switch is abrupt: every hand from
+///   `hand_index >= switch_hand` onward plays the second profile (`second_probability == 1.0`).
+/// - When `transition_hands > 0`, `second_probability` ramps linearly across the `transition_hands`
+///   hands in `switch_hand .. switch_hand + transition_hands` as
+///   `(hand_index - switch_hand + 1) / (transition_hands + 1)`, reaching `1.0` at
+///   `switch_hand + transition_hands`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwitchConfig {
+    pub switch_hand: usize,
+    pub transition_hands: usize,
+    pub seed: u64,
+}
+impl Default for SwitchConfig {
+    fn default() -> Self {
+        Self {
+            switch_hand: DEFAULT_SWITCH_HAND,
+            transition_hands: 0,
+            seed: 0,
+        }
+    }
+}
+impl SwitchConfig {
+    pub fn abrupt(switch_hand: usize, seed: u64) -> Self {
+        Self {
+            switch_hand,
+            transition_hands: 0,
+            seed,
+        }
+    }
+    pub fn gradual(switch_hand: usize, transition_hands: usize, seed: u64) -> Self {
+        Self {
+            switch_hand,
+            transition_hands,
+            seed,
+        }
+    }
+    pub fn at_60(seed: u64) -> Self {
+        Self::abrupt(LONG_SWITCH_HAND, seed)
+    }
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+    pub fn with_transition(mut self, transition_hands: usize) -> Self {
+        self.transition_hands = transition_hands;
+        self
+    }
+    /// Probability in `[0.0, 1.0]` of playing the second profile at 0-based `hand_index`.
+    pub fn second_probability(&self, hand_index: usize) -> f64 {
+        if hand_index < self.switch_hand {
+            return 0.0;
+        }
+        let step = hand_index - self.switch_hand;
+        if self.transition_hands == 0 || step >= self.transition_hands {
+            1.0
+        } else {
+            (step + 1) as f64 / (self.transition_hands + 1) as f64
+        }
+    }
+    /// Deterministic regime choice for `(self.seed, hand_index)`.
+    pub fn selects_second(&self, hand_index: usize) -> bool {
+        let p = self.second_probability(hand_index);
+        if p <= 0.0 {
+            false
+        } else if p >= 1.0 {
+            true
+        } else {
+            let mixed = self.seed
+                ^ (hand_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ 0x5717_c4b0_75ee_d001;
+            let roll = Rng(mixed).below(1_000_000) as f64 / 1_000_000.0;
+            roll < p
+        }
+    }
+}
+
+/// Wraps two underlying opponent agents and transitions from `first` to `second` according to
+/// [`SwitchConfig`]. Regime selection is a pure function of `(config.seed, hand_index)`.
+pub struct SwitchingBot {
+    first: Box<dyn Agent>,
+    second: Box<dyn Agent>,
+    config: SwitchConfig,
+    hand_index: usize,
+    completed_hands: usize,
+}
+impl SwitchingBot {
+    pub fn new(first: Style, second: Style, config: SwitchConfig) -> Self {
+        Self::from_agents(first.agent(), second.agent(), config)
+    }
+    pub fn from_archetypes(first: Archetype, second: Archetype, config: SwitchConfig) -> Self {
+        let first = first.with_seed_if_unset(config.seed ^ 0xa11c_e001);
+        let second = second.with_seed_if_unset(config.seed ^ 0xb0b0_e002);
+        Self::from_agents(first.agent(), second.agent(), config)
+    }
+    pub fn from_agents(
+        first: Box<dyn Agent>,
+        second: Box<dyn Agent>,
+        config: SwitchConfig,
+    ) -> Self {
+        Self {
+            first,
+            second,
+            config,
+            hand_index: 0,
+            completed_hands: 0,
+        }
+    }
+    pub fn station_to_overfolder(switch_hand: usize, seed: u64) -> Self {
+        Self::new(
+            Style::Station,
+            Style::Overfolder,
+            SwitchConfig::abrupt(switch_hand, seed),
+        )
+    }
+    pub fn overfolder_to_station(switch_hand: usize, seed: u64) -> Self {
+        Self::new(
+            Style::Overfolder,
+            Style::Station,
+            SwitchConfig::abrupt(switch_hand, seed),
+        )
+    }
+    pub fn tight_to_aggressive(switch_hand: usize, seed: u64) -> Self {
+        Self::new(
+            Style::Tight,
+            Style::Aggressive,
+            SwitchConfig::abrupt(switch_hand, seed),
+        )
+    }
+    pub fn aggressive_to_tight(switch_hand: usize, seed: u64) -> Self {
+        Self::new(
+            Style::Aggressive,
+            Style::Tight,
+            SwitchConfig::abrupt(switch_hand, seed),
+        )
+    }
+    pub fn config(&self) -> SwitchConfig {
+        self.config
+    }
+    pub fn hand_index(&self) -> usize {
+        self.hand_index
+    }
+    /// Positions the bot at an explicit 0-based `hand_index` (useful for single-hand probes and
+    /// range graders). Normal session play updates this automatically via `start_hand`/`finish_hand`.
+    pub fn set_hand_index(&mut self, hand_index: usize) {
+        self.hand_index = hand_index;
+    }
+    pub fn second_probability(&self) -> f64 {
+        self.config.second_probability(self.hand_index)
+    }
+    pub fn is_using_second(&self) -> bool {
+        self.config.selects_second(self.hand_index)
+    }
+}
+impl Agent for SwitchingBot {
+    fn decide(&mut self, v: &PlayerView) -> Result<Action, String> {
+        if self.is_using_second() {
+            self.second.decide(v)
+        } else {
+            self.first.decide(v)
+        }
+    }
+    fn start_hand(&mut self, number: usize) -> Result<(), String> {
+        self.hand_index = number.saturating_sub(1);
+        self.first.start_hand(number)?;
+        self.second.start_hand(number)
+    }
+    fn finish_hand(&mut self, v: &PlayerView) -> Result<(), String> {
+        let r1 = self.first.finish_hand(v);
+        let r2 = self.second.finish_hand(v);
+        self.completed_hands += 1;
+        self.hand_index = self.completed_hands;
+        r1.and(r2)
+    }
+    fn stop_reason(&self) -> Option<&str> {
+        self.first
+            .stop_reason()
+            .or_else(|| self.second.stop_reason())
+    }
+}
+
+/// Configuration for [`AdaptiveBot`] and [`GtoProxyBot`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdaptiveConfig {
+    /// Seed for deterministic mixed-strategy frequencies.
+    pub seed: u64,
+    /// Sliding window of recent hands kept per opponent seat (`0` = keep entire session).
+    pub window_hands: usize,
+    /// Pseudo-count weight for balanced 6-max priors before observed tendencies dominate.
+    pub min_observations: usize,
+    /// Blend in `[0.0, 1.0]` between balanced GTO-proxy priors (`0.0`) and observed opponent
+    /// tendencies (`1.0`).
+    pub adaptation_strength: f64,
+    /// Multiplier on baseline bluff frequencies (`1.0` = pot-odds-balanced `b / (1 + b)` scale).
+    pub bluff_scale: f64,
+    /// Offset added to preflop strength thresholds (positive = tighter, negative = looser).
+    pub preflop_tightness: i8,
+    /// Monte Carlo samples for postflop multiway equity estimation.
+    pub equity_samples: u32,
+}
+impl Default for AdaptiveConfig {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            window_hands: 30,
+            min_observations: 6,
+            adaptation_strength: 1.0,
+            bluff_scale: 1.0,
+            preflop_tightness: 0,
+            equity_samples: 96,
+        }
+    }
+}
+impl AdaptiveConfig {
+    pub fn seeded(seed: u64) -> Self {
+        Self {
+            seed,
+            ..Self::default()
+        }
+    }
+    /// Non-exploitative, position- and texture-aware 6-max baseline (`adaptation_strength = 0.0`).
+    pub fn gto_proxy(seed: u64) -> Self {
+        Self {
+            seed,
+            adaptation_strength: 0.0,
+            ..Self::default()
+        }
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if !(0.0..=1.0).contains(&self.adaptation_strength) {
+            return Err("adaptive_config.adaptation_strength must be between 0.0 and 1.0".into());
+        }
+        if !(0.0..=3.0).contains(&self.bluff_scale) {
+            return Err("adaptive_config.bluff_scale must be between 0.0 and 3.0".into());
+        }
+        if !(-20..=20).contains(&self.preflop_tightness) {
+            return Err("adaptive_config.preflop_tightness must be between -20 and 20".into());
+        }
+        if self.equity_samples == 0 {
+            return Err("adaptive_config.equity_samples must be at least 1".into());
+        }
+        Ok(())
+    }
+    pub fn describe(&self) -> &'static str {
+        if self.adaptation_strength <= 0.0 {
+            GtoProxyBot::DESCRIPTION
+        } else {
+            AdaptiveBot::DESCRIPTION
+        }
+    }
+}
+
+/// Public read-only summary of one opponent seat's tendencies inferred purely from `PlayerView`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpponentSummary {
+    pub hands_observed: usize,
+    pub vpip: f64,
+    pub pfr: f64,
+    pub three_bet: f64,
+    pub fold_to_steal: f64,
+    pub postflop_aggression: f64,
+    pub river_aggression: f64,
+    pub fold_to_postflop_bet: f64,
+    pub fold_to_river_bet: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SeatHandObs {
+    preflop_opp: u8,
+    vpip: u8,
+    pfr: u8,
+    three_bet_opp: u8,
+    three_bet: u8,
+    steal_defend_opp: u8,
+    folded_to_steal: u8,
+    postflop_actions: u8,
+    postflop_aggr: u8,
+    river_actions: u8,
+    river_aggr: u8,
+    faced_postflop_bet: u8,
+    folded_postflop_bet: u8,
+    faced_river_bet: u8,
+    folded_river_bet: u8,
+}
+
+const PRIOR_VPIP: f64 = 0.26;
+const PRIOR_PFR: f64 = 0.19;
+const PRIOR_3BET: f64 = 0.07;
+const PRIOR_FOLD_STEAL: f64 = 0.58;
+const PRIOR_POSTFLOP_AGGR: f64 = 0.28;
+const PRIOR_RIVER_AGGR: f64 = 0.25;
+const PRIOR_FOLD_POSTFLOP: f64 = 0.44;
+const PRIOR_FOLD_RIVER: f64 = 0.45;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Position6Max {
+    Utg,
+    Hijack,
+    Cutoff,
+    Button,
+    SmallBlind,
+    BigBlind,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BoardTexture {
+    wetness: f64,
+    paired: bool,
+    flush_possible: bool,
+    high_rank: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HandProfile {
+    category: u8,
+    real_pair_or_better: bool,
+    flush_draw: bool,
+    nut_flush_draw: bool,
+    straight_outs: usize,
+    overcards: usize,
+    nut_blocker: bool,
+}
+
+/// Stronger 6-max opponent with position-aware preflop open/3-bet/defend charts, board-texture-aware
+/// c-betting and check-raising, deterministic seeded value/bluff mixing, and per-seat adaptation
+/// inferred strictly from `PlayerView`.
+#[derive(Clone, Debug)]
+pub struct AdaptiveBot {
+    config: AdaptiveConfig,
+    hand_index: usize,
+    hands_seen: usize,
+    history_window: Vec<VecDeque<SeatHandObs>>,
+    /// Keyed by `(sorted_hole, board_len, live_opponents)` so alternate hole-card probes never collide.
+    equity_cache: Option<([u8; 2], usize, usize, f64)>,
+}
+impl Default for AdaptiveBot {
+    fn default() -> Self {
+        Self::new(AdaptiveConfig::default())
+    }
+}
+impl AdaptiveBot {
+    pub const DESCRIPTION: &'static str = "Strong adaptive 6-max player. Uses position-aware preflop open, 3-bet, and blind-defense ranges, adjusts c-betting and check-raising to board texture and draws, mixes bluffs and value bets at balanced pot-odds frequencies, and adapts its bluffing, value sizing, and bluff-catching to each opponent's observed aggression and fold rates.";
+
+    pub fn new(config: AdaptiveConfig) -> Self {
+        Self {
+            config,
+            hand_index: 0,
+            hands_seen: 0,
+            history_window: Vec::new(),
+            equity_cache: None,
+        }
+    }
+    pub fn seeded(seed: u64) -> Self {
+        Self::new(AdaptiveConfig::seeded(seed))
+    }
+    pub fn gto_proxy(seed: u64) -> Self {
+        Self::new(AdaptiveConfig::gto_proxy(seed))
+    }
+    pub fn config(&self) -> &AdaptiveConfig {
+        &self.config
+    }
+    pub fn hands_seen(&self) -> usize {
+        self.hands_seen
+    }
+    pub fn hand_index(&self) -> usize {
+        self.hand_index
+    }
+    pub fn set_hand_index(&mut self, hand_index: usize) {
+        self.hand_index = hand_index;
+        self.equity_cache = None;
+    }
+    pub fn describe() -> &'static str {
+        Self::DESCRIPTION
+    }
+
+    /// Returns smoothed behavioral rates for `seat` based solely on completed `PlayerView`s in the
+    /// configured recency window.
+    pub fn seat_summary(&self, seat: usize) -> OpponentSummary {
+        let k = self.config.min_observations.max(1) as f64;
+        let strength = self.config.adaptation_strength.clamp(0.0, 1.0);
+        let smooth = |hits: u64, opps: u64, prior: f64| -> f64 {
+            let posterior = (hits as f64 + k * prior) / (opps as f64 + k);
+            (prior + strength * (posterior - prior)).clamp(0.01, 0.99)
+        };
+        let Some(window) = self.history_window.get(seat) else {
+            return OpponentSummary {
+                hands_observed: 0,
+                vpip: PRIOR_VPIP,
+                pfr: PRIOR_PFR,
+                three_bet: PRIOR_3BET,
+                fold_to_steal: PRIOR_FOLD_STEAL,
+                postflop_aggression: PRIOR_POSTFLOP_AGGR,
+                river_aggression: PRIOR_RIVER_AGGR,
+                fold_to_postflop_bet: PRIOR_FOLD_POSTFLOP,
+                fold_to_river_bet: PRIOR_FOLD_RIVER,
+            };
+        };
+        let mut pre_opp = 0u64;
+        let mut vpip = 0u64;
+        let mut pfr = 0u64;
+        let mut tb_opp = 0u64;
+        let mut tb = 0u64;
+        let mut steal_opp = 0u64;
+        let mut fold_steal = 0u64;
+        let mut pf_act = 0u64;
+        let mut pf_aggr = 0u64;
+        let mut rv_act = 0u64;
+        let mut rv_aggr = 0u64;
+        let mut faced_pf = 0u64;
+        let mut fold_pf = 0u64;
+        let mut faced_rv = 0u64;
+        let mut fold_rv = 0u64;
+        for h in window {
+            pre_opp += u64::from(h.preflop_opp);
+            vpip += u64::from(h.vpip);
+            pfr += u64::from(h.pfr);
+            tb_opp += u64::from(h.three_bet_opp);
+            tb += u64::from(h.three_bet);
+            steal_opp += u64::from(h.steal_defend_opp);
+            fold_steal += u64::from(h.folded_to_steal);
+            pf_act += u64::from(h.postflop_actions);
+            pf_aggr += u64::from(h.postflop_aggr);
+            rv_act += u64::from(h.river_actions);
+            rv_aggr += u64::from(h.river_aggr);
+            faced_pf += u64::from(h.faced_postflop_bet);
+            fold_pf += u64::from(h.folded_postflop_bet);
+            faced_rv += u64::from(h.faced_river_bet);
+            fold_rv += u64::from(h.folded_river_bet);
+        }
+        OpponentSummary {
+            hands_observed: window.len(),
+            vpip: smooth(vpip, pre_opp, PRIOR_VPIP),
+            pfr: smooth(pfr, pre_opp, PRIOR_PFR),
+            three_bet: smooth(tb, tb_opp, PRIOR_3BET),
+            fold_to_steal: smooth(fold_steal, steal_opp, PRIOR_FOLD_STEAL),
+            postflop_aggression: smooth(pf_aggr, pf_act, PRIOR_POSTFLOP_AGGR),
+            river_aggression: smooth(rv_aggr, rv_act, PRIOR_RIVER_AGGR),
+            fold_to_postflop_bet: smooth(fold_pf, faced_pf, PRIOR_FOLD_POSTFLOP),
+            fold_to_river_bet: smooth(fold_rv, faced_rv, PRIOR_FOLD_RIVER),
+        }
+    }
+
+    fn observe_hand(&mut self, v: &PlayerView) {
+        let n = v.players.len();
+        if self.history_window.len() < n {
+            self.history_window.resize_with(n, VecDeque::new);
+        }
+        let mut obs = vec![SeatHandObs::default(); n];
+        let mut preflop = true;
+        let mut street = Street::Preflop;
+        let mut preflop_raises = 0u8;
+        let mut opener_late = false;
+        let mut bettor: Option<usize> = None;
+
+        for e in &v.history {
+            match e {
+                Event::Board { street: s, .. } => {
+                    preflop = false;
+                    street = *s;
+                    bettor = None;
+                }
+                Event::Act { seat, action } if preflop && *seat < n => {
+                    let s = &mut obs[*seat];
+                    s.preflop_opp = 1;
+                    let pos = seat_position(n, *seat, v.button);
+                    if preflop_raises == 1 {
+                        s.three_bet_opp = 1;
+                        if matches!(action, Action::RaiseTo(_)) {
+                            s.three_bet = 1;
+                        }
+                        if opener_late
+                            && matches!(pos, Position6Max::SmallBlind | Position6Max::BigBlind)
+                        {
+                            s.steal_defend_opp = 1;
+                            if *action == Action::Fold {
+                                s.folded_to_steal = 1;
+                            }
+                        }
+                    }
+                    if matches!(action, Action::Call | Action::RaiseTo(_)) {
+                        s.vpip = 1;
+                    }
+                    if matches!(action, Action::RaiseTo(_)) {
+                        s.pfr = 1;
+                        if preflop_raises == 0 {
+                            opener_late = matches!(
+                                pos,
+                                Position6Max::Cutoff
+                                    | Position6Max::Button
+                                    | Position6Max::SmallBlind
+                            );
+                        }
+                        preflop_raises = preflop_raises.saturating_add(1);
+                    }
+                }
+                Event::Act { seat, action } if !preflop && *seat < n => {
+                    let s = &mut obs[*seat];
+                    s.postflop_actions = s.postflop_actions.saturating_add(1);
+                    if street == Street::River {
+                        s.river_actions = s.river_actions.saturating_add(1);
+                    }
+                    let facing = bettor.is_some_and(|b| b != *seat);
+                    if facing {
+                        s.faced_postflop_bet = s.faced_postflop_bet.saturating_add(1);
+                        if *action == Action::Fold {
+                            s.folded_postflop_bet = s.folded_postflop_bet.saturating_add(1);
+                        }
+                        if street == Street::River {
+                            s.faced_river_bet = s.faced_river_bet.saturating_add(1);
+                            if *action == Action::Fold {
+                                s.folded_river_bet = s.folded_river_bet.saturating_add(1);
+                            }
+                        }
+                    }
+                    if matches!(action, Action::RaiseTo(_)) {
+                        s.postflop_aggr = s.postflop_aggr.saturating_add(1);
+                        if street == Street::River {
+                            s.river_aggr = s.river_aggr.saturating_add(1);
+                        }
+                        bettor = Some(*seat);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (seat, entry) in obs.into_iter().enumerate() {
+            if seat == v.seat {
+                continue;
+            }
+            let q = &mut self.history_window[seat];
+            if self.config.window_hands > 0 && q.len() >= self.config.window_hands {
+                q.pop_front();
+            }
+            q.push_back(entry);
+        }
+    }
+
+    fn postflop_equity(&mut self, hole: [Card; 2], board: &[Card], live_opponents: usize) -> f64 {
+        let opps = live_opponents.clamp(1, 5);
+        let mut key = [u8::from(hole[0]), u8::from(hole[1])];
+        key.sort_unstable();
+        if let Some((cached_hole, len, cached_opps, val)) = self.equity_cache
+            && cached_hole == key
+            && len == board.len()
+            && cached_opps == opps
+        {
+            return val;
+        }
+        let samples = self.config.equity_samples.max(1);
+        let val = equity_against(hole, board, opps, samples);
+        self.equity_cache = Some((key, board.len(), opps, val));
+        val
+    }
+
+    fn choose(&mut self, v: &PlayerView) -> Result<Action, String> {
+        let legal = v.legal.as_ref().ok_or("not acting")?;
+        let action = if v.street == Street::Preflop || v.board.len() < 3 {
+            self.choose_preflop(v, legal)
+        } else {
+            self.choose_postflop(v, legal)?
+        };
+        if legal.accepts(action) {
+            Ok(action)
+        } else {
+            Ok(legal.fallback())
+        }
+    }
+
+    fn choose_preflop(&self, v: &PlayerView, legal: &LegalActions) -> Action {
+        let n = v.players.len().max(2);
+        let bb = infer_big_blind(v);
+        let own = &v.players[v.seat];
+        let to_call = legal.call.unwrap_or(0);
+        let pos = seat_position(n, v.seat, v.button);
+        let strength = preflop_strength(v.hole);
+        let tightness = i16::from(self.config.preflop_tightness);
+
+        let live_opps: Vec<usize> = v
+            .players
+            .iter()
+            .filter(|p| !p.folded && p.seat != v.seat)
+            .map(|p| p.seat)
+            .collect();
+        let max_opp_total = live_opps
+            .iter()
+            .map(|&s| v.players[s].stack + v.players[s].street_committed)
+            .max()
+            .unwrap_or(own.stack + own.street_committed);
+        let effective = (own.stack + own.street_committed).min(max_opp_total);
+        let effective_bb = effective as f64 / bb as f64;
+
+        let mut raises = 0usize;
+        let mut limpers = 0usize;
+        let mut last_raiser: Option<usize> = None;
+        let mut hero_raised = false;
+        for e in &v.history {
+            match e {
+                Event::Board { .. } => break,
+                Event::Act { seat, action } => match action {
+                    Action::RaiseTo(_) => {
+                        raises += 1;
+                        last_raiser = Some(*seat);
+                        if *seat == v.seat {
+                            hero_raised = true;
+                        }
+                    }
+                    Action::Call if raises == 0 => {
+                        limpers += 1;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        let roll_mix = spot_roll(self.config.seed, self.hand_index, v, 0x101);
+        let roll_bluff = spot_roll(self.config.seed, self.hand_index, v, 0x102);
+        let suited = v.hole[0].suit() == v.hole[1].suit();
+        let hi = v.hole[0].rank().max(v.hole[1].rank());
+        let lo = v.hole[0].rank().min(v.hole[1].rank());
+        let is_pair = hi == lo;
+        let blocker_bluff_hand =
+            (hi == 14 && suited && lo <= 5) || (suited && hi >= 10 && hi - lo <= 2);
+
+        // Short-stack push/fold discipline (<= 16 BB effective).
+        if effective_bb <= 16.0 {
+            let push_thresh = match raises {
+                0 => match pos {
+                    Position6Max::Utg => 66,
+                    Position6Max::Hijack => 60,
+                    Position6Max::Cutoff => 52,
+                    Position6Max::Button | Position6Max::SmallBlind => 44,
+                    Position6Max::BigBlind => 58,
+                },
+                1 => 70,
+                _ => 84,
+            } + tightness;
+            if strength >= push_thresh {
+                let jam = own.street_committed + own.stack;
+                return raise_or_jam(legal, jam, true, passive(legal));
+            }
+            if legal.check {
+                return Action::Check;
+            }
+            if to_call <= bb && strength >= 44 + tightness {
+                return Action::Call;
+            }
+            return Action::Fold;
+        }
+
+        // Case 1: Unraised pot (RFI or isolation over limpers).
+        if raises == 0 {
+            let base_open = match pos {
+                Position6Max::Utg => 68,
+                Position6Max::Hijack => 61,
+                Position6Max::Cutoff => 51,
+                Position6Max::Button => 40,
+                Position6Max::SmallBlind => 43,
+                Position6Max::BigBlind => 64, // check option unless isolating strong/polarized
+            };
+            // Steal adjustment from blinds' observed fold-to-steal & VPIP.
+            let steal_spot = matches!(
+                pos,
+                Position6Max::Cutoff | Position6Max::Button | Position6Max::SmallBlind
+            ) && limpers == 0;
+            let steal_adj = if steal_spot && !live_opps.is_empty() {
+                let avg_fold: f64 = live_opps
+                    .iter()
+                    .map(|&s| self.seat_summary(s).fold_to_steal)
+                    .sum::<f64>()
+                    / live_opps.len() as f64;
+                ((PRIOR_FOLD_STEAL - avg_fold) * 26.0).round() as i16
+            } else {
+                0
+            };
+            let iso_adj = (limpers.min(3) as i16) * 4;
+            let open_thresh = base_open + tightness + steal_adj + iso_adj;
+
+            // Borderline hands within 4 points mix deterministically (~45%) to stay unexploitable.
+            let should_open = strength >= open_thresh
+                || (strength >= open_thresh - 4 && roll_mix < 0.45 && limpers == 0);
+
+            if should_open {
+                let mult_half_bb = match pos {
+                    Position6Max::SmallBlind => 6, // 3.0 BB
+                    _ => 5,                        // 2.5 BB
+                } + (limpers as u64) * 2;
+                let target = ((mult_half_bb * bb).div_ceil(2)).max(bb * 2);
+                return raise_or_jam(legal, target, false, passive(legal));
+            }
+            // Polarized BB iso-bluff occasionally vs passive limper(s).
+            if legal.check {
+                if blocker_bluff_hand && limpers == 1 && roll_bluff < 0.18 * self.config.bluff_scale
+                {
+                    return raise_or_jam(legal, bb * 4, false, Action::Check);
+                }
+                return Action::Check;
+            }
+            // SB limp with high-implied-odds small pair / suited connector in multiway limped pot.
+            if limpers >= 1 && to_call <= bb && (is_pair || (suited && hi - lo <= 2)) {
+                return Action::Call;
+            }
+            return Action::Fold;
+        }
+
+        // Case 2: Facing a single open-raise (2-bet pot).
+        if raises == 1 {
+            let raiser_summary = last_raiser.map(|s| self.seat_summary(s));
+            let raiser_pos = last_raiser
+                .map(|s| seat_position(n, s, v.button))
+                .unwrap_or(Position6Max::Utg);
+            let pos_tightness = match raiser_pos {
+                Position6Max::Utg => 6,
+                Position6Max::Hijack => 3,
+                Position6Max::Cutoff => 0,
+                Position6Max::Button | Position6Max::SmallBlind => -4,
+                Position6Max::BigBlind => 2,
+            };
+            let pfr_adj = raiser_summary.map_or(0, |s| {
+                ((PRIOR_PFR - s.pfr) * 30.0).round().clamp(-7.0, 8.0) as i16
+            });
+            let raiser_fold_pf =
+                raiser_summary.map_or(PRIOR_FOLD_POSTFLOP, |s| s.fold_to_postflop_bet);
+
+            let value_3bet_thresh = 82 + pos_tightness + pfr_adj + tightness;
+            let in_pos = matches!(pos, Position6Max::Button | Position6Max::Cutoff)
+                && !matches!(raiser_pos, Position6Max::Button);
+
+            // Value 3-bet (strong linear/merged hands; slightly wider vs sticky stations).
+            let merged_bonus = if raiser_fold_pf < 0.28 { -4 } else { 0 };
+            let can_bluff_3bet = raiser_fold_pf >= 0.30 && live_opps.len() <= 2;
+            let bluff_3bet_prob = (0.28
+                * self.config.bluff_scale
+                * (raiser_fold_pf / PRIOR_FOLD_POSTFLOP).clamp(0.4, 1.8))
+            .clamp(0.0, 0.55);
+
+            let wager = own.street_committed + to_call;
+            let three_bet_target = if in_pos {
+                wager * 3
+            } else {
+                (wager * 7).div_ceil(2) + bb
+            };
+
+            if strength >= value_3bet_thresh + merged_bonus
+                || (can_bluff_3bet
+                    && blocker_bluff_hand
+                    && strength >= 56 + pos_tightness
+                    && roll_bluff < bluff_3bet_prob)
+            {
+                return raise_or_jam(legal, three_bet_target, true, Action::Call);
+            }
+
+            if legal.check {
+                return Action::Check;
+            }
+
+            // Cold-call / BB defense thresholds: BB gets superior pot odds and closes action;
+            // SB avoids flatting wide OOP; IP calls playable suited hands & set-mining pairs.
+            let price_ratio = to_call as f64 / bb as f64;
+            let size_penalty = ((price_ratio - 2.5).max(0.0) * 4.0).round() as i16;
+            let base_call = match pos {
+                Position6Max::BigBlind => 47,
+                Position6Max::Button => 58,
+                Position6Max::Cutoff => 62,
+                Position6Max::SmallBlind => 68,
+                Position6Max::Hijack | Position6Max::Utg => 66,
+            };
+            let call_thresh = base_call + pos_tightness + pfr_adj + size_penalty + tightness;
+            let set_mine = is_pair && to_call * 11 <= effective;
+            let suited_playability = suited && hi - lo <= 2 && lo >= 6 && to_call * 14 <= effective;
+
+            if (strength >= call_thresh && to_call * 4 <= effective)
+                || set_mine
+                || (in_pos && suited_playability)
+                || (pos == Position6Max::BigBlind && suited_playability && price_ratio <= 3.5)
+            {
+                return Action::Call;
+            }
+            return Action::Fold;
+        }
+
+        // Case 3: Facing a 3-bet or 4-bet+.
+        let raiser_3bet = last_raiser.map_or(PRIOR_3BET, |s| self.seat_summary(s).three_bet);
+        let loose_3bettor_adj = ((PRIOR_3BET - raiser_3bet) * 45.0).round().clamp(-6.0, 6.0) as i16;
+        let wager = own.street_committed + to_call;
+
+        if raises == 2 {
+            let cold = !hero_raised;
+            let four_bet_val = (if cold { 94 } else { 90 }) + loose_3bettor_adj + tightness;
+            let four_bet_bluff = !cold
+                && effective_bb >= 55.0
+                && hi == 14
+                && suited
+                && lo <= 5
+                && raiser_3bet > 0.06
+                && roll_bluff < 0.20 * self.config.bluff_scale;
+            if strength >= four_bet_val || four_bet_bluff {
+                let target = (wager * 23).div_ceil(10);
+                return raise_or_jam(legal, target, true, Action::Call);
+            }
+            let defend_thresh = (if cold { 86 } else { 75 }) + loose_3bettor_adj + tightness;
+            let set_mine_3bet = !cold && is_pair && strength >= 65 && to_call * 9 <= effective;
+            if !legal.check
+                && ((strength >= defend_thresh && to_call * 3 <= effective) || set_mine_3bet)
+            {
+                return Action::Call;
+            }
+            return if legal.check {
+                Action::Check
+            } else {
+                Action::Fold
+            };
+        }
+
+        // Facing 4-bet+: continue only with premium value (QQ+/AKs, or AA/KK jam).
+        if strength >= 96 + tightness {
+            let jam = own.street_committed + own.stack;
+            return raise_or_jam(legal, jam, true, Action::Call);
+        }
+        if !legal.check
+            && strength >= 91 + loose_3bettor_adj + tightness
+            && to_call * 2 <= effective
+        {
+            return Action::Call;
+        }
+        if legal.check {
+            Action::Check
+        } else {
+            Action::Fold
+        }
+    }
+
+    fn choose_postflop(&mut self, v: &PlayerView, legal: &LegalActions) -> Result<Action, String> {
+        let own = &v.players[v.seat];
+        let to_call = legal.call.unwrap_or(0);
+        let bb = infer_big_blind(v);
+
+        let live_opps: Vec<usize> = v
+            .players
+            .iter()
+            .filter(|p| !p.folded && p.seat != v.seat)
+            .map(|p| p.seat)
+            .collect();
+        let opp_count = live_opps.len().max(1);
+        let in_pos = is_in_position_postflop(v);
+
+        let max_opp_rem = live_opps
+            .iter()
+            .map(|&s| v.players[s].stack + v.players[s].street_committed)
+            .max()
+            .unwrap_or(own.stack + own.street_committed);
+        let effective = (own.stack + own.street_committed).min(max_opp_rem);
+        let spr = effective as f64 / v.pot.max(1) as f64;
+
+        let equity = self.postflop_equity(v.hole, &v.board, opp_count);
+        let texture = analyze_board(&v.board);
+        let hand = analyze_hand(v.hole, &v.board, &texture)?;
+
+        // Street & preflop action context from public `v.history`.
+        let mut preflop_aggressor: Option<usize> = None;
+        let mut street_start = 0usize;
+        for (idx, e) in v.history.iter().enumerate() {
+            match e {
+                Event::Board { .. } => street_start = idx + 1,
+                Event::Act {
+                    seat,
+                    action: Action::RaiseTo(_),
+                } if street_start == 0 => {
+                    preflop_aggressor = Some(*seat);
+                }
+                _ => {}
+            }
+        }
+        let is_pfa = preflop_aggressor == Some(v.seat);
+        let mut raises_this_street = 0usize;
+        let mut last_bettor: Option<usize> = None;
+        let mut hero_checked_this_street = false;
+        for e in &v.history[street_start..] {
+            if let Event::Act { seat, action } = e {
+                match action {
+                    Action::RaiseTo(_) => {
+                        raises_this_street += 1;
+                        last_bettor = Some(*seat);
+                    }
+                    Action::Check if *seat == v.seat => {
+                        hero_checked_this_street = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let roll_primary = spot_roll(self.config.seed, self.hand_index, v, 0x201);
+        let roll_trap = spot_roll(self.config.seed, self.hand_index, v, 0x202);
+
+        // Aggregate live opponents' fold rates and aggression from `PlayerView` observations.
+        let joint_fold_prob = if live_opps.is_empty() {
+            PRIOR_FOLD_POSTFLOP
+        } else {
+            live_opps
+                .iter()
+                .map(|&s| {
+                    let sum = self.seat_summary(s);
+                    if v.street == Street::River {
+                        sum.fold_to_river_bet
+                    } else {
+                        sum.fold_to_postflop_bet
+                    }
+                })
+                .product::<f64>()
+        };
+        let max_opp_aggr = live_opps
+            .iter()
+            .map(|&s| {
+                let sum = self.seat_summary(s);
+                if v.street == Street::River {
+                    sum.river_aggression
+                } else {
+                    sum.postflop_aggression
+                }
+            })
+            .fold(PRIOR_POSTFLOP_AGGR, f64::max);
+        let min_opp_fold = live_opps
+            .iter()
+            .map(|&s| {
+                let sum = self.seat_summary(s);
+                if v.street == Street::River {
+                    sum.fold_to_river_bet
+                } else {
+                    sum.fold_to_postflop_bet
+                }
+            })
+            .fold(1.0f64, f64::min);
+
+        let strong_draw = hand.flush_draw || hand.straight_outs >= 2;
+        let combo_draw = (hand.flush_draw && hand.straight_outs >= 1)
+            || (hand.nut_flush_draw && hand.overcards >= 1);
+
+        // Branch A: Checked to us (`to_call == 0`).
+        if to_call == 0 {
+            let station_present = min_opp_fold < 0.26;
+            let overfolder_spot = opp_count == 1 && joint_fold_prob > 0.56;
+
+            // Choose texture-, street-, and opponent-aware bet sizing (fraction of pot).
+            let mut bet_frac: f64 = match v.street {
+                Street::Flop => {
+                    if texture.paired && texture.wetness < 0.30 {
+                        0.33 // crisp 1/3-pot range c-bet on dry paired flops
+                    } else if texture.wetness < 0.30 {
+                        0.38 // small range/c-bet on dry static flops
+                    } else if texture.wetness < 0.55 {
+                        0.60
+                    } else {
+                        0.75 // larger polarized c-bet on wet dynamic flops
+                    }
+                }
+                Street::Turn => {
+                    if texture.wetness < 0.35 {
+                        0.62
+                    } else {
+                        0.78
+                    }
+                }
+                Street::River => {
+                    if hand.category >= 3 && station_present {
+                        1.20 // overbet value against calling stations
+                    } else if overfolder_spot && equity < 0.45 {
+                        0.58 // risk-efficient river bluff size vs overfolders
+                    } else {
+                        0.75
+                    }
+                }
+                _ => 0.66,
+            };
+            if station_present && equity >= 0.56 {
+                bet_frac = bet_frac.max(0.90);
+            }
+
+            let target_bet = |frac: f64| -> Chips {
+                let raw = (v.pot.max(bb) as f64 * frac).round().max(bb as f64) as Chips;
+                let total = own.street_committed + raw;
+                // Commit whole stack cleanly when SPR is shallow and leaving crumbs behind.
+                if own.stack > raw && own.stack <= raw * 3 / 2 && equity >= 0.68 {
+                    own.street_committed + own.stack
+                } else {
+                    total
+                }
+            };
+
+            // Value threshold adapts to street, multiway count, and calling-station presence.
+            let base_val = match v.street {
+                Street::Flop => {
+                    if is_pfa && opp_count == 1 && texture.wetness < 0.30 {
+                        0.54
+                    } else {
+                        0.60
+                    }
+                }
+                Street::Turn => 0.62,
+                Street::River => 0.64,
+                _ => 0.62,
+            };
+            let opp_adj = if station_present {
+                -0.07 // thinner value vs stations
+            } else if overfolder_spot && v.street == Street::River {
+                0.04 // against river overfolders who only call two-pair+, check medium pairs!
+            } else {
+                0.0
+            };
+            let multiway_adj = (opp_count.saturating_sub(1) as f64) * 0.03;
+            let value_thresh = (base_val + opp_adj + multiway_adj).clamp(0.48, 0.82);
+
+            // OOP Check-Raise Trap: against aggressive opponents behind us (or when OOP to the PFA),
+            // check monsters and strong made hands some fraction of the time to induce bets!
+            if !in_pos && !station_present && v.street != Street::River {
+                let pfa_acts_behind =
+                    preflop_aggressor.is_some_and(|pfa| pfa != v.seat && live_opps.contains(&pfa));
+                if !is_pfa && pfa_acts_behind && equity < 0.72 && !combo_draw {
+                    // Respect PFA's range advantage: check to the raiser instead of donk-betting.
+                    return Ok(Action::Check);
+                }
+                if equity >= 0.83 && (max_opp_aggr > 0.26 || pfa_acts_behind) {
+                    let trap_prob = ((max_opp_aggr - 0.15) * 0.85).clamp(0.20, 0.55);
+                    if roll_trap < trap_prob {
+                        return Ok(Action::Check);
+                    }
+                }
+            }
+
+            // Value bet!
+            if equity >= value_thresh && (hand.real_pair_or_better || equity >= 0.68) {
+                return Ok(raise_or_jam(
+                    legal,
+                    target_bet(bet_frac),
+                    true,
+                    Action::Check,
+                ));
+            }
+
+            // Showdown-value pot-control zone: medium made hands check rather than turning into bluffs!
+            let showdown_floor = if v.street == Street::River {
+                0.38
+            } else {
+                0.44
+            };
+            if hand.real_pair_or_better && equity >= showdown_floor && !strong_draw {
+                return Ok(Action::Check);
+            }
+
+            // Balanced + Adaptive Bluff / C-Bet / Semi-Bluff logic:
+            // Pot-odds indifference ratio `alpha = b / (1 + b)`, scaled by `bluff_scale` and
+            // smoothly modulated by `joint_fold_prob` vs break-even fold equity `b / (1 + b)`!
+            let alpha = bet_frac / (1.0 + bet_frac);
+            let fold_edge = joint_fold_prob - alpha; // > 0 means pure bluffs print immediate EV!
+
+            let bluff_prob = if station_present && v.street == Street::River {
+                0.0
+            } else if v.street == Street::River {
+                // Polarized river bluffs: prefer nut blockers & missed draws, never pure air multiway.
+                let base_river = if opp_count > 1 && !overfolder_spot {
+                    0.06
+                } else if hand.nut_blocker {
+                    alpha * 1.15
+                } else {
+                    alpha * 0.65
+                };
+                let adapted = if fold_edge > 0.12 {
+                    base_river + fold_edge * 1.6
+                } else if fold_edge < -0.08 {
+                    (base_river + fold_edge * 1.8).max(0.0)
+                } else {
+                    base_river
+                };
+                (adapted * self.config.bluff_scale).clamp(0.0, 0.85)
+            } else {
+                // Flop & Turn c-bets and semi-bluffs:
+                let draw_boost = if combo_draw {
+                    0.55
+                } else if hand.nut_flush_draw || hand.straight_outs >= 2 {
+                    0.38
+                } else if hand.flush_draw || hand.straight_outs == 1 {
+                    0.22
+                } else if is_pfa
+                    && v.street == Street::Flop
+                    && texture.wetness < 0.30
+                    && opp_count == 1
+                {
+                    // High-frequency dry-board range c-bet (especially with overcards/high board)
+                    if texture.high_rank >= 12 || hand.overcards >= 1 {
+                        0.42
+                    } else {
+                        0.28
+                    }
+                } else if is_pfa && opp_count == 1 && in_pos {
+                    0.16
+                } else {
+                    0.04
+                };
+                let adapt_mult = if station_present {
+                    if combo_draw || hand.nut_flush_draw {
+                        0.65 // still semi-bluff high-equity draws for value/equity
+                    } else {
+                        0.05 // stop air c-betting into calling stations
+                    }
+                } else {
+                    (joint_fold_prob / PRIOR_FOLD_POSTFLOP).clamp(0.35, 1.75)
+                };
+                (draw_boost * adapt_mult * self.config.bluff_scale).clamp(0.0, 0.85)
+            };
+
+            if roll_primary < bluff_prob {
+                return Ok(raise_or_jam(
+                    legal,
+                    target_bet(bet_frac),
+                    false,
+                    Action::Check,
+                ));
+            }
+            return Ok(Action::Check);
+        }
+
+        // Branch B: Facing a bet or raise (`to_call > 0`).
+        let pot_before_bet = v.pot.saturating_sub(to_call).max(1);
+        let bet_to_pot = to_call as f64 / pot_before_bet as f64;
+        let pot_odds = to_call as f64 / (v.pot + to_call).max(1) as f64;
+
+        let bettor_summary = last_bettor.map(|s| self.seat_summary(s));
+        let bettor_aggr = bettor_summary.map_or(PRIOR_POSTFLOP_AGGR, |s| {
+            if v.street == Street::River {
+                s.river_aggression
+            } else {
+                s.postflop_aggression
+            }
+        });
+        let bettor_fold = bettor_summary.map_or(PRIOR_FOLD_POSTFLOP, |s| {
+            if v.street == Street::River {
+                s.fold_to_river_bet
+            } else {
+                s.fold_to_postflop_bet
+            }
+        });
+
+        // Adaptive equity discount & call margin:
+        // - Passive bettors (`bettor_aggr` low) or multi-raise streets have narrow, strong ranges -> larger discount.
+        // - Hyper-aggressive bettors (`bettor_aggr` high) bluff/value-bet wide -> smaller discount & wider bluff-catching!
+        let base_discount = 0.10
+            + 0.04 * (raises_this_street.saturating_sub(1) as f64)
+            + (bet_to_pot - 0.65).clamp(0.0, 0.8) * 0.04;
+        let aggr_shift = ((PRIOR_POSTFLOP_AGGR - bettor_aggr) * 0.36).clamp(-0.09, 0.10);
+        let discount = (base_discount + aggr_shift).clamp(0.01, 0.26);
+        let adjusted = equity - discount;
+
+        let call_margin = (0.04 + ((PRIOR_POSTFLOP_AGGR - bettor_aggr) * 0.15)).clamp(-0.01, 0.09);
+
+        // Implied-odds bonus for live draws on flop and turn when stacks remain behind.
+        let deep_factor = ((effective.saturating_sub(to_call)) as f64
+            / (v.pot + to_call).max(1) as f64)
+            .clamp(0.0, 2.5)
+            / 2.5;
+        let draw_bonus = match v.street {
+            Street::Flop => {
+                let raw = if combo_draw {
+                    0.12
+                } else if hand.nut_flush_draw {
+                    0.08
+                } else if hand.flush_draw || hand.straight_outs >= 2 {
+                    0.06
+                } else if hand.straight_outs == 1 {
+                    0.025
+                } else {
+                    0.0
+                };
+                raw * (0.4 + 0.6 * deep_factor)
+            }
+            Street::Turn => {
+                let raw = if combo_draw {
+                    0.06
+                } else if hand.flush_draw || hand.straight_outs >= 2 {
+                    0.035
+                } else {
+                    0.0
+                };
+                raw * (0.4 + 0.6 * deep_factor)
+            }
+            _ => 0.0,
+        };
+
+        // Check-Raise & Raise logic (value + board-texture semi-bluffs):
+        let can_raise = legal.min_raise_to.is_some() || legal.short_all_in_to.is_some();
+        if can_raise {
+            let raise_frac = if texture.wetness >= 0.40 { 0.80 } else { 0.68 };
+            let raise_size = ((v.pot + to_call) as f64 * raise_frac)
+                .round()
+                .max(bb as f64) as Chips;
+            let mut raise_target = own.street_committed + to_call + raise_size;
+            if spr <= 2.2 && adjusted >= 0.72 {
+                raise_target = own.street_committed + own.stack;
+            }
+
+            // Lower value raise threshold slightly when check-raising wet boards to deny equity!
+            let value_raise_thresh = if hero_checked_this_street && texture.wetness >= 0.35 {
+                0.73
+            } else if v.street == Street::River {
+                0.81
+            } else {
+                0.77
+            };
+
+            if adjusted >= value_raise_thresh && hand.category >= 1 {
+                return Ok(raise_or_jam(legal, raise_target, true, Action::Call));
+            }
+
+            // Semi-bluff check-raise / raise on Flop & Turn with strong draws when fold equity exists!
+            if v.street != Street::River
+                && raises_this_street == 1
+                && opp_count <= 2
+                && spr >= 2.0
+                && bettor_fold >= 0.28
+                && (combo_draw || hand.nut_flush_draw || (strong_draw && hero_checked_this_street))
+            {
+                let base_xr = if combo_draw {
+                    0.48
+                } else if hero_checked_this_street {
+                    0.34
+                } else {
+                    0.22
+                };
+                let fold_mult = (bettor_fold / PRIOR_FOLD_POSTFLOP).clamp(0.5, 1.6);
+                let xr_prob = (base_xr * fold_mult * self.config.bluff_scale).clamp(0.0, 0.65);
+                if roll_primary < xr_prob {
+                    return Ok(raise_or_jam(legal, raise_target, false, Action::Call));
+                }
+            }
+
+            // Polarized river bluff-raise with nut blocker against frequent river folders.
+            if v.street == Street::River
+                && raises_this_street == 1
+                && opp_count == 1
+                && hand.nut_blocker
+                && !hand.real_pair_or_better
+                && bettor_fold > 0.56
+                && bet_to_pot <= 0.75
+            {
+                let bluff_raise_prob =
+                    ((bettor_fold - 0.50) * 0.75 * self.config.bluff_scale).clamp(0.0, 0.28);
+                if roll_primary < bluff_raise_prob {
+                    return Ok(raise_or_jam(legal, raise_target, false, Action::Call));
+                }
+            }
+        }
+
+        if adjusted + draw_bonus >= pot_odds + call_margin {
+            Ok(Action::Call)
+        } else if legal.check {
+            Ok(Action::Check)
+        } else {
+            Ok(Action::Fold)
+        }
+    }
+}
+impl Agent for AdaptiveBot {
+    fn decide(&mut self, v: &PlayerView) -> Result<Action, String> {
+        self.choose(v)
+    }
+    fn start_hand(&mut self, number: usize) -> Result<(), String> {
+        self.hand_index = number.saturating_sub(1);
+        self.equity_cache = None;
+        Ok(())
+    }
+    fn finish_hand(&mut self, v: &PlayerView) -> Result<(), String> {
+        self.observe_hand(v);
+        self.hands_seen += 1;
+        self.hand_index = self.hands_seen;
+        self.equity_cache = None;
+        Ok(())
+    }
+}
+
+/// Non-exploitative 6-max GTO-proxy opponent: uses [`AdaptiveBot`]'s position-aware preflop charts,
+/// board-texture c-betting/check-raising, and deterministic mixed frequencies with adaptation
+/// locked to `0.0`.
+#[derive(Clone, Debug)]
+pub struct GtoProxyBot(AdaptiveBot);
+impl Default for GtoProxyBot {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+impl GtoProxyBot {
+    pub const DESCRIPTION: &'static str = "Balanced 6-max GTO-proxy player. Uses position-aware preflop open, 3-bet, and defense ranges, board-texture-aware c-betting and check-raising, and pot-odds-balanced bluff/value frequencies without drifting into exploitable counter-adjustments.";
+
+    pub fn new(seed: u64) -> Self {
+        Self(AdaptiveBot::gto_proxy(seed))
+    }
+    pub fn with_config(mut config: AdaptiveConfig) -> Self {
+        config.adaptation_strength = 0.0;
+        Self(AdaptiveBot::new(config))
+    }
+    pub fn config(&self) -> &AdaptiveConfig {
+        self.0.config()
+    }
+    pub fn set_hand_index(&mut self, hand_index: usize) {
+        self.0.set_hand_index(hand_index);
+    }
+    pub fn describe() -> &'static str {
+        Self::DESCRIPTION
+    }
+}
+impl Agent for GtoProxyBot {
+    fn decide(&mut self, v: &PlayerView) -> Result<Action, String> {
+        self.0.decide(v)
+    }
+    fn start_hand(&mut self, number: usize) -> Result<(), String> {
+        self.0.start_hand(number)
+    }
+    fn finish_hand(&mut self, v: &PlayerView) -> Result<(), String> {
+        self.0.finish_hand(v)
+    }
+    fn stop_reason(&self) -> Option<&str> {
+        self.0.stop_reason()
+    }
+}
+
+/// Serializable opponent profile covering classic [`Style`]s, varied [`SeatBot`]s, and the stronger
+/// [`AdaptiveBot`] / [`GtoProxyBot`] archetypes for catalog and CLI lineup wiring.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "config", rename_all = "snake_case")]
+pub enum Archetype {
+    Style(Style),
+    Seat(SeatBot),
+    AdaptiveBot(AdaptiveConfig),
+    GtoProxy { seed: u64 },
+}
+impl From<Style> for Archetype {
+    fn from(style: Style) -> Self {
+        Self::Style(style)
+    }
+}
+impl From<SeatBot> for Archetype {
+    fn from(seat: SeatBot) -> Self {
+        Self::Seat(seat)
+    }
+}
+impl Archetype {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Style(s) | Self::Seat(SeatBot { style: s, .. }) => s.policy().name(),
+            Self::AdaptiveBot(cfg) if cfg.adaptation_strength <= 0.0 => "gto_proxy",
+            Self::AdaptiveBot(_) => "adaptive_bot",
+            Self::GtoProxy { .. } => "gto_proxy",
+        }
+    }
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Self::Style(s) | Self::Seat(SeatBot { style: s, .. }) => s.describe(),
+            Self::AdaptiveBot(cfg) => cfg.describe(),
+            Self::GtoProxy { .. } => GtoProxyBot::DESCRIPTION,
+        }
+    }
+    pub fn with_seed(self, seed: u64) -> Self {
+        match self {
+            Self::AdaptiveBot(mut cfg) => {
+                cfg.seed = seed;
+                Self::AdaptiveBot(cfg)
+            }
+            Self::GtoProxy { .. } => Self::GtoProxy { seed },
+            other => other,
+        }
+    }
+    fn with_seed_if_unset(self, fallback_seed: u64) -> Self {
+        match self {
+            Self::AdaptiveBot(mut cfg) if cfg.seed == 0 => {
+                cfg.seed = fallback_seed;
+                Self::AdaptiveBot(cfg)
+            }
+            Self::GtoProxy { seed: 0 } => Self::GtoProxy {
+                seed: fallback_seed,
+            },
+            other => other,
+        }
+    }
+    pub fn agent(&self) -> Box<dyn Agent> {
+        match self {
+            Self::Style(s) => s.agent(),
+            Self::Seat(b) => b.agent(),
+            Self::AdaptiveBot(cfg) => Box::new(AdaptiveBot::new(*cfg)),
+            Self::GtoProxy { seed } => Box::new(GtoProxyBot::new(*seed)),
+        }
+    }
+}
+
+/// Serializable specification for a [`SwitchingBot`] seat in experiment manifests or CLI configs.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchingSpec {
+    pub first: Archetype,
+    pub second: Archetype,
+    #[serde(default)]
+    pub config: SwitchConfig,
+}
+impl SwitchingSpec {
+    pub fn new(
+        first: impl Into<Archetype>,
+        second: impl Into<Archetype>,
+        config: SwitchConfig,
+    ) -> Self {
+        Self {
+            first: first.into(),
+            second: second.into(),
+            config,
+        }
+    }
+    pub fn abrupt(
+        first: impl Into<Archetype>,
+        second: impl Into<Archetype>,
+        switch_hand: usize,
+        seed: u64,
+    ) -> Self {
+        Self::new(first, second, SwitchConfig::abrupt(switch_hand, seed))
+    }
+    pub fn gradual(
+        first: impl Into<Archetype>,
+        second: impl Into<Archetype>,
+        switch_hand: usize,
+        transition_hands: usize,
+        seed: u64,
+    ) -> Self {
+        Self::new(
+            first,
+            second,
+            SwitchConfig::gradual(switch_hand, transition_hands, seed),
+        )
+    }
+    pub fn station_to_overfolder(switch_hand: usize, seed: u64) -> Self {
+        Self::abrupt(Style::Station, Style::Overfolder, switch_hand, seed)
+    }
+    pub fn overfolder_to_station(switch_hand: usize, seed: u64) -> Self {
+        Self::abrupt(Style::Overfolder, Style::Station, switch_hand, seed)
+    }
+    pub fn tight_to_aggressive(switch_hand: usize, seed: u64) -> Self {
+        Self::abrupt(Style::Tight, Style::Aggressive, switch_hand, seed)
+    }
+    pub fn aggressive_to_tight(switch_hand: usize, seed: u64) -> Self {
+        Self::abrupt(Style::Aggressive, Style::Tight, switch_hand, seed)
+    }
+    /// Short catalog-friendly label, e.g. `"station->overfolder@40"` or `"tight->aggressive@40+20"`.
+    pub fn label(&self) -> String {
+        if self.config.transition_hands == 0 {
+            format!(
+                "{}->{}@{}",
+                self.first.name(),
+                self.second.name(),
+                self.config.switch_hand
+            )
+        } else {
+            format!(
+                "{}->{}@{}+{}",
+                self.first.name(),
+                self.second.name(),
+                self.config.switch_hand,
+                self.config.transition_hands
+            )
+        }
+    }
+    pub fn describe(&self) -> String {
+        if self.config.transition_hands == 0 {
+            format!(
+                "Plays {} for the first {} hands, then switches to {}.",
+                self.first.name(),
+                self.config.switch_hand,
+                self.second.name()
+            )
+        } else {
+            format!(
+                "Plays {} for the first {} hands, then ramps linearly over {} hands to {}.",
+                self.first.name(),
+                self.config.switch_hand,
+                self.config.transition_hands,
+                self.second.name()
+            )
+        }
+    }
+    pub fn build(&self) -> SwitchingBot {
+        SwitchingBot::from_archetypes(self.first, self.second, self.config)
+    }
+    pub fn agent(&self) -> Box<dyn Agent> {
+        Box::new(self.build())
+    }
+}
+
+/// Unified seat specification supporting both static [`Archetype`] seats and mid-session
+/// [`SwitchingSpec`] seats, ready for CLI and manifest lineups.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "spec", rename_all = "snake_case")]
+pub enum SeatSpec {
+    Static(Archetype),
+    Switching(SwitchingSpec),
+}
+impl SeatSpec {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Static(a) => a.name().to_owned(),
+            Self::Switching(s) => s.label(),
+        }
+    }
+    pub fn agent(&self) -> Box<dyn Agent> {
+        match self {
+            Self::Static(a) => a.agent(),
+            Self::Switching(s) => s.agent(),
+        }
+    }
+}
+
+/// Standard 5-opponent Phase 1 switching field (`station <-> overfolder`, `tight <-> aggressive`,
+/// plus a stronger `AdaptiveBot` anchor), deterministically salted per slot from `seed`.
+pub fn switching_field(switch_hand: usize, transition_hands: usize, seed: u64) -> [SeatSpec; 5] {
+    let salt = |slot: u64| seed ^ slot.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    [
+        SeatSpec::Switching(SwitchingSpec::new(
+            Style::Station,
+            Style::Overfolder,
+            SwitchConfig::gradual(switch_hand, transition_hands, salt(1)),
+        )),
+        SeatSpec::Switching(SwitchingSpec::new(
+            Style::Overfolder,
+            Style::Station,
+            SwitchConfig::gradual(switch_hand, transition_hands, salt(2)),
+        )),
+        SeatSpec::Switching(SwitchingSpec::new(
+            Style::Tight,
+            Style::Aggressive,
+            SwitchConfig::gradual(switch_hand, transition_hands, salt(3)),
+        )),
+        SeatSpec::Static(Archetype::AdaptiveBot(AdaptiveConfig::seeded(salt(4)))),
+        SeatSpec::Static(Archetype::GtoProxy { seed: salt(5) }),
+    ]
+}
+
+/// Standard 5-opponent stronger Phase 2 6-max field mixing `AdaptiveBot`, `GtoProxyBot`, and
+/// classic exploitable leaks, deterministically salted per slot from `seed`.
+pub fn strong_field(seed: u64) -> [SeatSpec; 5] {
+    let salt = |slot: u64| seed ^ slot.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    [
+        SeatSpec::Static(Archetype::AdaptiveBot(AdaptiveConfig::seeded(salt(1)))),
+        SeatSpec::Static(Archetype::GtoProxy { seed: salt(2) }),
+        SeatSpec::Static(Archetype::AdaptiveBot(AdaptiveConfig {
+            seed: salt(3),
+            bluff_scale: 1.25,
+            preflop_tightness: -3,
+            ..AdaptiveConfig::default()
+        })),
+        SeatSpec::Static(Archetype::Style(Style::Station)),
+        SeatSpec::Static(Archetype::Style(Style::Overfolder)),
+    ]
+}
+
+fn infer_big_blind(v: &PlayerView) -> Chips {
+    v.history
+        .iter()
+        .filter_map(|e| match e {
+            Event::Blind { amount, .. } => Some(*amount),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(2)
+        .max(1)
+}
+
+fn seat_position(seats: usize, seat: usize, button: usize) -> Position6Max {
+    let n = seats.max(2);
+    let offset = (seat + n - button) % n;
+    if n == 2 {
+        return if offset == 0 {
+            Position6Max::Button
+        } else {
+            Position6Max::BigBlind
+        };
+    }
+    match (offset, n - offset) {
+        (0, _) => Position6Max::Button,
+        (1, _) => Position6Max::SmallBlind,
+        (2, _) => Position6Max::BigBlind,
+        (3, _) if n == 6 => Position6Max::Utg,
+        (_, 1) => Position6Max::Cutoff,
+        (_, 2) => Position6Max::Hijack,
+        _ => Position6Max::Utg,
+    }
+}
+
+fn is_in_position_postflop(v: &PlayerView) -> bool {
+    let n = v.players.len().max(2);
+    let order = |seat: usize| match (seat + n - v.button) % n {
+        0 => n,
+        offset => offset,
+    };
+    let my_order = order(v.seat);
+    v.players
+        .iter()
+        .filter(|p| !p.folded && p.seat != v.seat)
+        .all(|p| order(p.seat) < my_order)
+}
+
+/// Calibrated 0..=100 6-max preflop hand strength accounting for pocket pairs, high-card equity,
+/// suitedness, connectedness, wheel-suited aces, and offsuit domination.
+fn preflop_strength(hole: [Card; 2]) -> i16 {
+    let (r1, r2) = (hole[0].rank(), hole[1].rank());
+    let hi = r1.max(r2);
+    let lo = r1.min(r2);
+    if hi == lo {
+        return match hi {
+            14 => 100,
+            13 => 98,
+            12 => 95,
+            11 => 91,
+            10 => 86,
+            9 => 80,
+            8 => 75,
+            7 => 70,
+            6 => 65,
+            5 => 61,
+            4 => 57,
+            3 => 54,
+            _ => 51,
+        };
+    }
+    let suited = hole[0].suit() == hole[1].suit();
+    let hi_pts: i16 = match hi {
+        14 => 38,
+        13 => 31,
+        12 => 26,
+        11 => 22,
+        10 => 19,
+        9 => 15,
+        8 => 12,
+        7 => 10,
+        6 => 8,
+        5 => 7,
+        _ => 5,
+    };
+    let mut pts = hi_pts + i16::from(lo) * 2;
+    if suited {
+        pts += 9;
+    }
+    if hi >= 10 && lo >= 10 {
+        pts += 6;
+    }
+    if hi == 14 && lo >= 12 {
+        pts += 6;
+    }
+    if hi == 14 && lo == 13 {
+        pts += 2;
+    }
+    if hi == 14 && suited && lo <= 5 {
+        pts += 8;
+    }
+    let gap = hi - lo;
+    if lo >= 4 {
+        pts += match gap {
+            1 if suited => 9,
+            1 => 7,
+            2 if suited => 5,
+            2 => 4,
+            3 => 2,
+            _ => 0,
+        };
+    }
+    if !suited && lo <= 7 && gap >= 4 {
+        pts -= 6;
+    }
+    pts.clamp(0, 99)
+}
+
+fn has_straight_mask(ranks: u16) -> bool {
+    let mask = ranks | (((ranks >> 14) & 1) << 1);
+    (1..=10).any(|low| ((mask >> low) & 0b11111) == 0b11111)
+}
+
+fn analyze_board(board: &[Card]) -> BoardTexture {
+    let mut suits = [0u8; 4];
+    let mut rank_counts = [0u8; 15];
+    let mut mask = 0u16;
+    let mut high_rank = 2u8;
+    for &c in board {
+        suits[c.suit() as usize] += 1;
+        rank_counts[c.rank() as usize] += 1;
+        mask |= 1u16 << c.rank();
+        high_rank = high_rank.max(c.rank());
+    }
+    let max_suit = suits.into_iter().max().unwrap_or(0);
+    let paired = rank_counts.iter().any(|&cnt| cnt >= 2);
+    let flush_possible = max_suit >= 3;
+
+    let ext_mask = mask | (((mask >> 14) & 1) << 1);
+    let max_in_window = (1..=10)
+        .map(|low| ((ext_mask >> low) & 0b11111).count_ones())
+        .max()
+        .unwrap_or(0);
+    let has_adjacent = (1..=13).any(|r| ((ext_mask >> r) & 0b11) == 0b11);
+
+    let mut wetness = 0.0f64;
+    wetness += match (board.len(), max_suit) {
+        (3, 3..) => 0.45,
+        (3, 2) => 0.20,
+        (4, 3..) => 0.40,
+        (4, 2) => 0.15,
+        (_, 4..) => 0.50,
+        (_, 3) => 0.30,
+        _ => 0.0,
+    };
+    wetness += match max_in_window {
+        4.. => 0.40,
+        3 => 0.22,
+        2 if has_adjacent => 0.08,
+        _ => 0.0,
+    };
+    if paired {
+        wetness -= 0.08;
+    }
+    BoardTexture {
+        wetness: wetness.clamp(0.0, 1.0),
+        paired,
+        flush_possible,
+        high_rank,
+    }
+}
+
+fn analyze_hand(
+    hole: [Card; 2],
+    board: &[Card],
+    texture: &BoardTexture,
+) -> Result<HandProfile, String> {
+    let mut all = Vec::with_capacity(board.len() + 2);
+    all.extend_from_slice(board);
+    all.extend_from_slice(&hole);
+    let category = if all.len() >= 5 {
+        evaluate(&all)?.0[0]
+    } else {
+        0
+    };
+
+    // Distinguish a genuine hole-card pair from merely playing a pair sitting on the board.
+    let mut board_ranks = [0u8; 15];
+    let mut board_suits = [0u8; 4];
+    let mut board_mask = 0u16;
+    for &c in board {
+        board_ranks[c.rank() as usize] += 1;
+        board_suits[c.suit() as usize] += 1;
+        board_mask |= 1u16 << c.rank();
+    }
+    let pocket_pair = hole[0].rank() == hole[1].rank();
+    let pairs_board =
+        board_ranks[hole[0].rank() as usize] > 0 || board_ranks[hole[1].rank() as usize] > 0;
+    let real_pair_or_better = category >= 2 || (category == 1 && (pocket_pair || pairs_board));
+
+    let mut all_suits = board_suits;
+    let mut all_mask = board_mask;
+    for c in hole {
+        all_suits[c.suit() as usize] += 1;
+        all_mask |= 1u16 << c.rank();
+    }
+
+    let mut flush_draw = false;
+    let mut nut_flush_draw = false;
+    if board.len() < 5 {
+        for suit in 0..4u8 {
+            if all_suits[suit as usize] == 4 && hole.iter().any(|c| c.suit() == suit) {
+                flush_draw = true;
+                let ace_on_board = board.iter().any(|c| c.suit() == suit && c.rank() == 14);
+                let target_nut = if ace_on_board { 13 } else { 14 };
+                if hole
+                    .iter()
+                    .any(|c| c.suit() == suit && c.rank() >= target_nut)
+                {
+                    nut_flush_draw = true;
+                }
+            }
+        }
+    }
+
+    let straight_outs = if board.len() < 5 && !has_straight_mask(all_mask) {
+        (2..=14u8)
+            .filter(|&r| {
+                has_straight_mask(all_mask | (1u16 << r))
+                    && !has_straight_mask(board_mask | (1u16 << r))
+            })
+            .count()
+    } else {
+        0
+    };
+
+    let overcards = hole.iter().filter(|c| c.rank() > texture.high_rank).count();
+
+    let mut nut_blocker = false;
+    if board.len() == 5 && category < 5 {
+        for suit in 0..4u8 {
+            if board_suits[suit as usize] >= 3 {
+                let ace_on_board = board.iter().any(|c| c.suit() == suit && c.rank() == 14);
+                let top = if ace_on_board { 13 } else { 14 };
+                if hole.iter().any(|c| c.suit() == suit && c.rank() >= top) {
+                    nut_blocker = true;
+                }
+            }
+        }
+        if !nut_blocker && !texture.flush_possible {
+            // Blocker to high straight when 3+ connected cards sit on the river.
+            nut_blocker = (2..=14u8).any(|r| {
+                hole.iter().any(|h| h.rank() == r && r >= 11)
+                    && has_straight_mask(board_mask | (1u16 << r))
+                    && !has_straight_mask(board_mask)
+            });
+        }
+    }
+
+    Ok(HandProfile {
+        category,
+        real_pair_or_better,
+        flush_draw,
+        nut_flush_draw,
+        straight_outs,
+        overcards,
+        nut_blocker,
+    })
+}
+
+/// Legal full raise nearest to `target`, falling back to a short all-in when `allow_short_jam` is
+/// set, or `fallback` when raising is unavailable.
+fn raise_or_jam(
+    legal: &LegalActions,
+    target: Chips,
+    allow_short_jam: bool,
+    fallback: Action,
+) -> Action {
+    if let (Some(min), Some(max)) = (legal.min_raise_to, legal.max_raise_to) {
+        Action::RaiseTo(target.clamp(min, max))
+    } else if allow_short_jam && let Some(all_in) = legal.short_all_in_to {
+        Action::RaiseTo(all_in)
+    } else {
+        fallback
+    }
+}
+
+/// Pure, deal-order-invariant uniform `[0.0, 1.0)` roll derived from `(seed, hand_index, view, channel)`.
+fn spot_roll(seed: u64, hand_index: usize, v: &PlayerView, channel: u64) -> f64 {
+    let mut hole = v.hole;
+    hole.sort_by_key(|c| u8::from(*c));
+    let mut h = seed
+        ^ (hand_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ channel.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (v.seat as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
+        ^ (v.button as u64).wrapping_mul(0x517c_c1b7_2722_0a95)
+        ^ (v.history.len() as u64).wrapping_mul(0x100_0000_01b3);
+    for c in hole.iter().chain(&v.board) {
+        h = h
+            .wrapping_mul(0x100_0000_01b3)
+            .wrapping_add(u64::from(u8::from(*c)) + 1);
+    }
+    for e in &v.history {
+        let tag = match e {
+            Event::Blind { seat, amount } => (*seat as u64) << 32 ^ *amount,
+            Event::Act { seat, action } => {
+                let a = match action {
+                    Action::Fold => 1,
+                    Action::Check => 2,
+                    Action::Call => 3,
+                    Action::RaiseTo(n) => 4 ^ n.wrapping_mul(31),
+                };
+                (*seat as u64) << 40 ^ a
+            }
+            Event::Board { cards, .. } => cards.len() as u64 * 97,
+            _ => 0,
+        };
+        h = h.wrapping_mul(0x100_0000_01b3).wrapping_add(tag);
+    }
+    Rng(h).below(1_000_000) as f64 / 1_000_000.0
 }
 
 #[cfg(test)]

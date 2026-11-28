@@ -14,7 +14,9 @@ Arms (paired on seed; identical deals and bot personalities per seed):
 arm        pre memory  post memory meaning
 =========== =========== =========== ============================================
 no_memory  none        none        raw observation only
-frozen_notes_h40       notes       none        notes until the switch, then none
+frozen_notes_h40       notes       none        notes until the switch, none
+                                                after: no stale notes exist
+                                                (see limitations)
 fresh_obs_notes        notes       notes       notes rebuilt from live evidence
 sliding_tracker        stats       stats       code tracker (recent counts)
 tracker_plus_notes     both        both        tracker plus own notes
@@ -47,12 +49,14 @@ bot personalities (stacks reset every hand in the lab), so paired contrasts
 are not contaminated by segmentation. Two costs are accepted and pre-registered:
 
 1. The model's notebook, tracker and the adaptive bot's learned state reset at
-   the boundary. Post-switch, `frozen_notes_h40` therefore plays with no
-   notebook (identical in expectation to `no_memory`'s post segment; both are
-   still run so every arm's data is self-contained). The fresh-minus-frozen
-   contrast estimates the value of building notes from post-switch evidence;
-   the cost of stale (wrong) notes is out of scope until the lab supports
-   mid-session switching.
+   the boundary, and the lab cannot inject notebook text. Post-switch,
+   `frozen_notes_h40` therefore plays with no notebook at all (identical in
+   expectation to `no_memory`'s post segment; both are still run so every
+   arm's data is self-contained). The fresh-minus-frozen contrast estimates
+   the value of building notes from post-switch evidence versus having none;
+   a true stale-notes condition (frozen text carried past the switch) is out
+   of scope until the lab supports mid-session switching or notebook
+   injection.
 2. Segment two replays the same deal sequence as segment one (same seed), so
    the 120 hands contain 120 dealt hands but only `switch` distinct pre decks
    plus the post decks' reruns of them. All arms share this; it affects
@@ -74,15 +78,20 @@ Three-layer evaluation (whole-seed paired bootstrap 95% intervals):
 (a) Belief: post-switch archetype accuracy and post-minus-pre shift, per arm
     and against the matching stationary sham.
 (b) Decision: post-switch river (+ turn where graded) regret, each arm minus
-    frozen_notes_h40. River grades are exact only when the joint opponent
+    frozen_notes_h40 — which, per the limitation below, is the no-notes
+    condition after the switch, not a stale-notes condition. River grades
+    are exact only when the joint opponent
     holdings enumerate within the lab's 400-combination budget; multiway
     grades beyond that are sampled, and the analyzer flags the sampled share.
 (c) Outcome: luck-adjusted and raw bb/100 post-switch, each arm minus
     frozen_notes_h40 and minus no_memory.
 
 Primary pre-registered test: fresh_obs_notes minus frozen_notes_h40 on
-post-switch river+turn regret (learning shows as lower regret for the
-updating arm), corroborated by the belief layer (fresh shift minus sham).
+post-switch river+turn regret. The lab cannot inject or carry notebook
+text across the switch, so the frozen arm plays post-switch with no notes
+at all: the contrast measures whether notes rebuilt from post-switch
+evidence beat no notes — it does not measure the cost of stale (wrong)
+notes. Corroborated by the belief layer (fresh shift minus sham).
 
 Guards. All inference is loopback-only via
 `training_guard.require_local_endpoint`; every lab config carries the
@@ -149,9 +158,11 @@ PROTOCOL = {
     "joint_samples": 400,
 }
 
-# name -> memory condition per segment. `frozen_notes_h40` freezes at the
-# session's switch hand (40 or 60), which in the segmented design means the
-# post segment runs with no notebook.
+# name -> memory condition per segment. Despite its task-era name,
+# `frozen_notes_h40` does not freeze anything after the switch: the lab
+# cannot inject notebook text, so its post segment runs with NO notes. The
+# primary contrast is notes rebuilt from post-switch evidence vs no notes —
+# not updating vs stale notes.
 ARMS = {
     "no_memory": {"pre": "none", "post": "none"},
     "frozen_notes_h40": {"pre": "notes", "post": "none"},
@@ -849,6 +860,16 @@ def plan_design(args, host, port, seeds, arms, directions) -> dict:
 # Analysis: three layers with whole-seed paired bootstrap intervals
 # ---------------------------------------------------------------------------
 
+def _percentile_indices(draws: int) -> tuple:
+    """Standard empirical percentile indices into the sorted resample means.
+
+    The 2.5% percentile is taken at index ``int(0.025 * draws)`` and the
+    97.5% percentile at ``min(draws - 1, int(0.975 * draws))`` (e.g. indices
+    250 and 9750 at the protocol's 10,000 draws).
+    """
+    return int(0.025 * draws), min(draws - 1, int(0.975 * draws))
+
+
 def paired_bootstrap_ci(values, draws: int, seed: int) -> dict:
     """Percentile bootstrap over paired per-seed differences (whole seeds)."""
     diffs = [float(value) for value in values]
@@ -863,9 +884,9 @@ def paired_bootstrap_ci(values, draws: int, seed: int) -> dict:
             total += diffs[rng.randrange(n)]
         means.append(total / n)
     means.sort()
-    low = means[max(0, int(0.025 * draws) - 1)]
-    high = means[min(draws - 1, int(0.975 * draws))]
-    return {"n": n, "mean": statistics.fmean(diffs), "ci95": [low, high], "draws": draws}
+    low_index, high_index = _percentile_indices(draws)
+    return {"n": n, "mean": statistics.fmean(diffs),
+            "ci95": [means[low_index], means[high_index]], "draws": draws}
 
 
 def segment_metrics(run_dir: Path) -> dict | None:
@@ -1129,11 +1150,13 @@ def summary_lines(analysis: dict, seeds: list) -> list:
                     f"over {value['n']} seeds.")
         lines.append("")
     lines += [
-        "Limitations: the lab cannot switch a bot mid-session, so each session is",
-        "two segments with the switch at the boundary; notebooks, trackers and",
-        "adaptive-bot state reset there, and the post segment replays the pre",
-        "segment's deal sequence. Frozen notes therefore mean no notes after the",
-        "switch. River grades in multiway pots beyond 400 joint holdings are",
+        "Limitations: the lab cannot switch a bot mid-session or inject notebook",
+        "text, so each session is two segments with the switch at the boundary;",
+        "notebooks, trackers and adaptive-bot state reset there, and the post",
+        "segment replays the pre segment's deal sequence. frozen_notes_h40",
+        "therefore plays post-switch with no notes: the primary contrast is",
+        "notes rebuilt from post-switch evidence vs no notes, not stale vs",
+        "fresh. River grades in multiway pots beyond 400 joint holdings are",
         "sampled, not exact; the sampled share is reported per arm.",
     ]
     return lines

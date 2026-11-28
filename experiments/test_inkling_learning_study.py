@@ -494,6 +494,28 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(study.bootstrap_seed("a/b"), study.bootstrap_seed("a/b"))
         self.assertNotEqual(study.bootstrap_seed("a/b"), study.bootstrap_seed("b/a"))
 
+    def test_percentile_indices_follow_the_standard_convention(self):
+        # 2.5% at index int(0.025 * draws): 250 at the protocol's 10,000 draws.
+        self.assertEqual(study._percentile_indices(10_000), (250, 9750))
+        self.assertEqual(study._percentile_indices(40), (1, 39))
+        self.assertEqual(study._percentile_indices(2), (0, 1))
+        self.assertEqual(study._percentile_indices(1), (0, 0))
+
+
+class PreRegistrationWordingTests(unittest.TestCase):
+    def test_docstring_discloses_that_the_frozen_arm_has_no_notes(self):
+        doc = study.__doc__ or ""
+        self.assertIn("cannot inject", doc)
+        self.assertIn("does not measure the cost of stale", doc)
+        self.assertNotIn("learning shows as lower regret for the updating arm", doc)
+
+    def test_summary_states_the_frozen_arm_limitation(self):
+        lines = "\n".join(study.summary_lines(
+            {"generated": "test", "layers": {}}, [3000001]))
+        self.assertIn("cannot switch a bot mid-session or inject notebook", lines)
+        self.assertIn("plays post-switch with no notes", lines)
+        self.assertIn("not stale vs", lines)
+
 
 def persona(seed, arm):
     """Deterministic synthetic truth: fresh notes learn the switch."""

@@ -219,9 +219,8 @@ struct SessionData {
     /// The session directory's name, for messages.
     name: String,
     labels: Vec<String>,
-    /// Scripted style per seat (None for model seats), when the run used the mixed field.
-    /// The bots each seat had, with their drawn personalities when the field varied.
-    styles: Option<Vec<Option<crate::opponents::SeatBot>>>,
+    /// Scripted specification per seat (`None` for model seats), including varied and switching bots.
+    specs: Option<Vec<Option<crate::opponents::SeatSpec>>>,
     models: BTreeSet<String>,
     condition: String,
     seed: u64,
@@ -264,13 +263,13 @@ fn load(dir: &Path) -> Result<SessionData, String> {
         })
         .unwrap_or_default();
     let stats = summary.as_ref().map(|s| &s["stats"]);
-    let styles = config.as_ref().and_then(|c| {
-        let styles = c.seat_bots();
+    let specs = config.as_ref().and_then(|c| {
+        let specs = c.effective_seat_specs();
         let llm = c.llm_seats();
-        // Gradable only when every non-model seat is a known scripted style.
-        (0..styles.len())
-            .all(|s| styles[s].is_some() || llm.contains(&s))
-            .then_some(styles)
+        // Gradable only when every non-model seat is a known scripted policy.
+        (0..specs.len())
+            .all(|s| specs[s].is_some() || llm.contains(&s))
+            .then_some(specs)
     });
     Ok(SessionData {
         name: dir
@@ -278,7 +277,7 @@ fn load(dir: &Path) -> Result<SessionData, String> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         labels,
-        styles,
+        specs,
         models,
         condition: config
             .as_ref()
@@ -429,6 +428,11 @@ fn session_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// decision grade). When facing a bet: the pot-odds share required, EV(call) and who bet.
 /// Evaluator-only: rows reveal hidden cards.
 pub fn decisions(dir: &Path) -> Result<Vec<Value>, String> {
+    decisions_with_turn(dir, false)
+}
+
+/// As `decisions`, optionally attaching approximate turn grades (`"turn"`) when `turn` is set.
+pub fn decisions_with_turn(dir: &Path, turn: bool) -> Result<Vec<Value>, String> {
     let mut rows = vec![];
     for session_dir in session_dirs(dir)? {
         let session = load(&session_dir)?;
@@ -436,18 +440,23 @@ pub fn decisions(dir: &Path) -> Result<Vec<Value>, String> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // Exact river grades of the model seats, keyed by (hand, decision).
+        // Exact river grades (and optional turn grades) of the model seats, keyed by (hand, decision).
         let mut river_grades = BTreeMap::new();
+        let mut turn_grades = BTreeMap::new();
         let mut river_error = None;
-        if let Some(styles) = &session.styles {
+        if let Some(specs) = &session.specs {
             let model_seats: Vec<usize> = (0..session.labels.len())
                 .filter(|s| session.models.contains(&session.labels[*s]))
                 .collect();
             if !model_seats.is_empty() {
-                match river::grade_session_bots(&session.records, styles, &model_seats, false) {
+                match river::grade_session_specs(&session.records, specs, &model_seats, turn) {
                     Ok(grades) => {
                         for g in grades {
-                            river_grades.insert((g.hand, g.decision), g);
+                            if g.street == Street::Turn {
+                                turn_grades.insert((g.hand, g.decision), g);
+                            } else {
+                                river_grades.insert((g.hand, g.decision), g);
+                            }
                         }
                     }
                     Err(error) => river_error = Some(error),
@@ -490,6 +499,13 @@ pub fn decisions(dir: &Path) -> Result<Vec<Value>, String> {
                             .collect::<Vec<_>>()
                             .join(sep)
                     };
+                    let grade_json = |g: &river::RiverGrade| {
+                        json!({
+                            "kind": g.kind, "best": g.best, "loss": g.loss,
+                            "chosen_value": g.chosen_value, "best_value": g.best_value,
+                            "range_sizes": g.range_sizes,
+                        })
+                    };
                     rows.push(json!({
                         "session": name, "seed": record.seed, "condition": session.condition,
                         "hand": index + 1, "decision": number, "seat": d.seat, "label": label,
@@ -500,12 +516,12 @@ pub fn decisions(dir: &Path) -> Result<Vec<Value>, String> {
                         "required": facing.then_some(call as f64 / (pot + call as f64)),
                         "ev_call": facing.then_some(equity * (pot + call as f64) - call as f64),
                         "bettor": if facing { bettor.map(|s| session.labels[s].clone()) } else { None },
-                        "river": river_grades.get(&(index, number)).map(|g| json!({
-                            "kind": g.kind, "best": g.best, "loss": g.loss,
-                            "chosen_value": g.chosen_value, "best_value": g.best_value,
-                            "range_sizes": g.range_sizes,
-                        })),
+                        "river": river_grades.get(&(index, number)).map(grade_json),
                     }));
+                    if turn {
+                        rows.last_mut().expect("just pushed")["turn"] =
+                            json!(turn_grades.get(&(index, number)).map(grade_json));
+                    }
                     if let Some(error) = &river_error {
                         rows.last_mut().expect("just pushed")["river_error"] = json!(error);
                     }
@@ -914,14 +930,14 @@ fn interval_text(row: &Value) -> String {
 type SessionGrades = Option<(Vec<usize>, Result<Vec<river::RiverGrade>, String>)>;
 fn grade_sessions(sessions: &[SessionData], turn: bool) -> Vec<SessionGrades> {
     let one = |session: &SessionData| -> SessionGrades {
-        let styles = session.styles.as_ref()?;
+        let specs = session.specs.as_ref()?;
         let model_seats: Vec<usize> = (0..session.labels.len())
             .filter(|s| session.models.contains(&session.labels[*s]))
             .collect();
         if model_seats.is_empty() {
             return None;
         }
-        let graded = river::grade_session_bots(&session.records, styles, &model_seats, turn);
+        let graded = river::grade_session_specs(&session.records, specs, &model_seats, turn);
         Some((model_seats, graded))
     };
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());

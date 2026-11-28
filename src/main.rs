@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if per_decision {
             // One JSON object per line, for jq or pandas.
             let mut out = std::io::stdout().lock();
-            for row in poker_lab::analyze::decisions(Path::new(path))? {
+            for row in poker_lab::analyze::decisions_with_turn(Path::new(path), turn)? {
                 match writeln!(out, "{row}") {
                     // A closed pipe (`| head`) is the reader's choice, not an error.
                     Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
@@ -147,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.iter().any(|a| a == "--help") {
         println!(
-            "poker-lab [SEATS=6] [HANDS=10] [SEED=1] [NEW_LOG_DIRECTORY]\npoker-lab replay PATH/evaluator.jsonl\npoker-lab openrouter CONFIG.json NEW_LOG_DIRECTORY\npoker-lab report RUN_DIRECTORY [PRIVATE_SEAT]\npoker-lab batch BATCH_CONFIG.json NEW_LOG_DIRECTORY [--resume: continue an interrupted batch in that directory]\npoker-lab bench [SESSIONS=100] [HANDS=10] [NEW_RESULT.json]   compare in-process and subprocess scripted tables\npoker-lab analyze RUN_OR_BATCH_DIRECTORY [--json] [--no-grades]   playing style, cost per hand, win rates with seed-block intervals, all-in adjusted results and pot-odds decision grades\n    --decisions: instead, one JSON line per model decision (spot, action, equity against the real cards, pot odds, bettor)\n    --turn: also grade turn decisions approximately against the bots (slower; see docs/methods.md)\npoker-lab catalog RUNS_DIRECTORY   one CSV row per run or batch (model, thinking, help, seeds, completion, cost)\npoker-lab compare BATCH_DIRECTORY... [--seat N] [--turn] [--json] [--save FILE.json]   arms of several runs side by side (model · thinking · condition), paired on shared complete seeds; the first directory's model is the reference\npoker-lab ceiling [FIELD=default|current|style,style,...] [TRAIN_SEEDS=8] [TEST_SEEDS=40] [NEW_RESULT.json] [--varied] [--check-seeds A-B --check-seat N]   exploitation ceiling against a scripted field (--varied: the experiments' less predictable bots; --check-seeds: also measure on an experiment's own seeds and seat)\npoker-lab participant   internal worker (participant protocol v2 over stdin/stdout)\nSet \"execution\": \"subprocess\" in a model config to run one supervised worker process per seat."
+            "poker-lab [SEATS=6] [HANDS=10] [SEED=1] [NEW_LOG_DIRECTORY]\npoker-lab replay PATH/evaluator.jsonl\npoker-lab openrouter CONFIG.json NEW_LOG_DIRECTORY [--freeze-notes-at-hand N] [--hud-window N] [--switch SEAT:FIRST->SECOND@HAND[+TRANSITION]] [--seat-spec SEAT:SPEC]\npoker-lab report RUN_DIRECTORY [PRIVATE_SEAT]\npoker-lab batch BATCH_CONFIG.json NEW_LOG_DIRECTORY [--resume: continue an interrupted batch in that directory]\npoker-lab bench [SESSIONS=100] [HANDS=10] [NEW_RESULT.json]   compare in-process and subprocess scripted tables\npoker-lab analyze RUN_OR_BATCH_DIRECTORY [--json] [--no-grades]   playing style, cost per hand, win rates with seed-block intervals, all-in adjusted results and pot-odds decision grades\n    --decisions: instead, one JSON line per model decision (spot, action, equity against the real cards, pot odds, bettor)\n    --turn: also grade turn decisions approximately against the bots (slower; see docs/methods.md)\npoker-lab catalog RUNS_DIRECTORY   one CSV row per run or batch (model, thinking, help, seeds, completion, cost)\npoker-lab compare BATCH_DIRECTORY... [--seat N] [--turn] [--json] [--save FILE.json]   arms of several runs side by side (model · thinking · condition), paired on shared complete seeds; the first directory's model is the reference\npoker-lab ceiling [FIELD=default|current|style,style,...] [TRAIN_SEEDS=8] [TEST_SEEDS=40] [NEW_RESULT.json] [--varied] [--check-seeds A-B --check-seat N]   exploitation ceiling against a scripted field (--varied: the experiments' less predictable bots; --check-seeds: also measure on an experiment's own seeds and seat)\npoker-lab participant   internal worker (participant protocol v2 over stdin/stdout)\nSet \"execution\": \"subprocess\" in a model config to run one supervised worker process per seat."
         );
         return Ok(());
     }
@@ -212,16 +212,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn pilot(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    use poker_lab::{openrouter, runner};
-    if args.len() != 2 {
-        return Err("usage: poker-lab openrouter CONFIG.json NEW_LOG_DIRECTORY".into());
+    use poker_lab::{openrouter, opponents::SeatSpec, runner};
+    let usage = "usage: poker-lab openrouter CONFIG.json NEW_LOG_DIRECTORY [--freeze-notes-at-hand N] [--hud-window N] [--switch SEAT:FIRST->SECOND@HAND[+TRANSITION]] [--seat-spec SEAT:SPEC]";
+    if args.iter().any(|a| a == "--help") {
+        println!("{usage}");
+        println!(
+            "Config or CLI may set seat_specs by zero-based opponent seat and hud_window for stats/both."
+        );
+        println!("freeze_notes_at_hand keeps the notebook after hand N while play continues.");
+        return Ok(());
     }
-    let config: openrouter::Config = serde_json::from_reader(File::open(&args[0])?)?;
+    let mut positional = vec![];
+    let mut freeze = None;
+    let mut hud_window = None;
+    let mut cli_specs = vec![];
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--freeze-notes-at-hand" {
+            freeze = Some(rest.next().ok_or(usage)?.parse::<usize>()?);
+        } else if let Some(val) = arg.strip_prefix("--freeze-notes-at-hand=") {
+            freeze = Some(val.parse::<usize>()?);
+        } else if arg == "--hud-window" {
+            hud_window = Some(rest.next().ok_or(usage)?.parse::<usize>()?);
+        } else if let Some(val) = arg.strip_prefix("--hud-window=") {
+            hud_window = Some(val.parse::<usize>()?);
+        } else if arg == "--switch" || arg == "--seat-spec" {
+            cli_specs.push(rest.next().ok_or(usage)?.to_owned());
+        } else if let Some(val) = arg
+            .strip_prefix("--switch=")
+            .or_else(|| arg.strip_prefix("--seat-spec="))
+        {
+            cli_specs.push(val.to_owned());
+        } else if arg.starts_with('-') {
+            return Err(usage.into());
+        } else {
+            positional.push(arg);
+        }
+    }
+    let [config_path, dir] = positional.as_slice() else {
+        return Err(usage.into());
+    };
+    let mut config: openrouter::Config = serde_json::from_reader(File::open(config_path)?)?;
+    if let Some(hand) = freeze {
+        config.freeze_notes_at_hand = Some(hand);
+    }
+    if let Some(window) = hud_window {
+        config.hud_window = window;
+    }
+    for raw in &cli_specs {
+        let (seat, spec) = SeatSpec::parse_cli(raw, config.seed)?;
+        config.seat_specs.insert(seat, spec);
+    }
+    config.validate()?;
     if config.execution == openrouter::Execution::Subprocess {
         poker_lab::supervisor::install_interrupt_cleanup();
     }
     let env = runner::Env::for_config(&config)?;
-    runner::session(config, Path::new(&args[1]), &env)?;
+    runner::session(config, Path::new(dir), &env)?;
     Ok(())
 }
 

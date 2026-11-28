@@ -115,10 +115,17 @@ pub fn session(config: Config, dir: &Path, env: &Env) -> Result<Value, String> {
         global: env.global.clone(),
         ..Stats::default()
     }));
-    let mut agents: Vec<Box<dyn Agent>> = (0..config.seats)
-        .map(|seat| match bots[seat] {
-            Some(bot) => bot.agent(),
-            None => Box::new(Scripted::Random(Rng(config.seed.wrapping_add(seat as u64)))),
+    let mut agents: Vec<Box<dyn Agent>> = bots
+        .into_iter()
+        .enumerate()
+        .map(|(seat, bot)| {
+            if let Some(spec) = config.seat_specs.get(&seat) {
+                spec.agent()
+            } else if let Some(bot) = bot {
+                bot.agent()
+            } else {
+                Box::new(Scripted::Random(Rng(config.seed.wrapping_add(seat as u64))))
+            }
         })
         .collect();
     let llm_seats = config.llm_seats();
@@ -140,6 +147,8 @@ pub fn session(config: Config, dir: &Path, env: &Env) -> Result<Value, String> {
                 let mut settings = config.model_settings(seat);
                 settings.endpoint = env.endpoint.clone();
                 Policy::OpenRouter(settings)
+            } else if let Some(&spec) = config.seat_specs.get(&seat) {
+                Policy::SeatSpec(spec)
             } else if let Some(style) = styles[seat] {
                 style.policy()
             } else {

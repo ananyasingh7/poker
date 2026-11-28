@@ -86,6 +86,7 @@ pub enum Policy {
     Overfolder,
     Solid,
     Adaptive,
+    SeatSpec(crate::opponents::SeatSpec),
     OpenRouter(ModelSettings),
 }
 impl Policy {
@@ -99,6 +100,8 @@ impl Policy {
             Self::Overfolder => "overfolder",
             Self::Solid => "solid",
             Self::Adaptive => "adaptive",
+            Self::SeatSpec(crate::opponents::SeatSpec::Static(spec)) => spec.name(),
+            Self::SeatSpec(crate::opponents::SeatSpec::Switching(_)) => "switching",
             Self::OpenRouter(_) => "openrouter",
         }
     }
@@ -158,6 +161,13 @@ pub struct ModelSettings {
     pub reask_truncated: bool,
     #[serde(default = "default_notebook_every")]
     pub notebook_every: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_notes_at_hand: Option<usize>,
+    #[serde(
+        default = "default_hud_window",
+        skip_serializing_if = "crate::openrouter::is_default_hud_window"
+    )]
+    pub hud_window: usize,
     #[serde(default)]
     pub notes_thinking_off: bool,
     #[serde(default)]
@@ -180,6 +190,10 @@ pub struct ModelSettings {
     pub local_json_prefill: bool,
     /// Test-only provider override; the CLI never sets it.
     pub endpoint: Option<String>,
+}
+
+fn default_hud_window() -> usize {
+    crate::memory::DEFAULT_HUD_WINDOW
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

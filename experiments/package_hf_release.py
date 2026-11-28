@@ -3,16 +3,22 @@
 
 This packager only stages a release locally. It never uploads anything, never
 touches the network, and never spends money; a human reviews the staged bundle
-and performs the upload by hand.
+and performs the upload by hand. All inputs are validated before anything is
+written, so a rejected input never leaves a partial staging directory.
 
 Inputs
 ------
 - PEFT LoRA adapter directory containing adapter_config.json and
-  adapter_model.safetensors.
-- Optional converted GGUF LoRA (poker.gguf) plus its conversion-verification
-  JSON (produced alongside experiments/convert_inkling_poker_adapter.py).
+  adapter_model.safetensors (both are staged at the bundle root so the Hub's
+  `library_name: peft` layout works without `subfolder=`).
+- Optional converted GGUF LoRA (any source name, staged canonically as
+  poker.gguf) plus its conversion-verification JSON (produced alongside
+  experiments/convert_inkling_poker_adapter.py). The GGUF must start with the
+  `GGUF` magic bytes; the verification JSON must carry positive integer
+  `checks` and `layers` and a finite numeric `largest_relative_error` (see
+  results/14-inkling-finetuning/conversion-verification.json).
 - Base model id (default thinkingmachines/Inkling-2-Mini) and optional base
-  GGUF SHA-256 for provenance.
+  GGUF SHA-256 (64 hex characters, normalized to lowercase).
 - Benchmark result JSON files for the three release gates (any subset; missing
   gates mark the bundle NOT RELEASE READY):
     * rust-6max-varied-switching  Rust 6-max lab vs varied/switching bots
@@ -34,14 +40,17 @@ Benchmark JSON contract (one file per gate):
 Condition naming follows the Rust lab: `raw` = scaffold none and no tracker,
 `scaffolded` = decision aids attached, `tracker_assisted` = tracker stats in
 memory. A gate passes only when status is complete and the tuned score
-strictly beats the base score on the primary condition.
+strictly beats the base score on the primary condition. For non-complete
+statuses, `base` and `tuned` may be empty or hold only the conditions
+measured so far; every reported number is still schema-validated.
 
 Staged bundle layout:
     <output>/README.md                  model card (YAML frontmatter)
     <output>/LICENSE                    Apache-2.0 text
     <output>/NOTICE                     attribution incl. base-model notices
-    <output>/adapter/                   PEFT adapter files
-    <output>/poker.gguf                 optional GGUF LoRA
+    <output>/adapter_config.json        PEFT adapter (staging root)
+    <output>/adapter_model.safetensors
+    <output>/poker.gguf                 optional GGUF LoRA (canonical name)
     <output>/conversion-verification.json
     <output>/benchmarks/<gate-id>.json
     <output>/training-data-manifest.json (optional)
@@ -49,7 +58,7 @@ Staged bundle layout:
     <output>/SHA256SUMS.json            sha256 of every other staged file
 
 Exit codes: 0 success / gates pass, 1 hard usage or staging error, 2 one or
-more release gates missing or failed (`--check-gates`).
+more release gates missing, invalid, or failed (`--check-gates`).
 """
 from __future__ import annotations
 
@@ -67,6 +76,8 @@ BASE_MODEL_OWNER = "Thinking Machines Lab"
 BASE_MODEL_URL = "https://huggingface.co/thinkingmachines/Inkling-2-Mini"
 DEFAULT_MODEL_NAME = "Inkling-2-Mini-Poker"
 LICENSE_ID = "apache-2.0"
+GGUF_MAGIC = b"GGUF"
+GGUF_STAGED_NAME = "poker.gguf"
 
 GATE_IDS = ("rust-6max-varied-switching", "pokerbench-suite", "slumbot-hunl")
 GATE_NAMES = {
@@ -105,6 +116,20 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def validate_sha256_hex(value, label="SHA-256"):
+    """Accept only 64-hex-character digests; return the normalized lowercase."""
+    if not isinstance(value, str):
+        raise ReleaseError(f"{label} must be a hex string, got {value!r}")
+    normalized = value.strip().lower()
+    if len(normalized) != 64 or any(
+        character not in "0123456789abcdef" for character in normalized
+    ):
+        raise ReleaseError(
+            f"{label} must be exactly 64 hex characters, got {value!r}"
+        )
+    return normalized
+
+
 def _finite_number(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BenchmarkError(f"{label} must be a number, got {value!r}")
@@ -113,23 +138,38 @@ def _finite_number(value, label):
     return float(value)
 
 
-def _scores(data, key, gate, required_condition):
-    scores = data.get(key)
-    if not isinstance(scores, dict) or not scores:
-        raise BenchmarkError(f"{gate}: {key!r} must be a non-empty object")
+def _scores(data, key, gate, primary, require_primary):
+    """Validate a base/tuned score map; return the normalized dict.
+
+    With require_primary (complete runs) the map must be non-empty and carry
+    the primary condition. Otherwise (partial/pending/failed runs) missing,
+    empty, or partial maps are allowed, but every condition that is present
+    must be a known condition with a finite number.
+    """
+    raw = data.get(key, {})
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise BenchmarkError(f"{gate}: {key!r} must be an object")
     checked = {}
-    for condition, value in scores.items():
+    for condition, value in raw.items():
         if condition not in CONDITIONS:
             raise BenchmarkError(
                 f"{gate}: unknown condition {condition!r} in {key!r} "
                 f"(expected one of {', '.join(CONDITIONS)})"
             )
         checked[condition] = _finite_number(value, f"{gate}: {key}.{condition}")
-    if required_condition not in checked:
-        raise BenchmarkError(
-            f"{gate}: {key!r} is missing the primary condition "
-            f"{required_condition!r}"
-        )
+    if require_primary:
+        if not checked:
+            raise BenchmarkError(
+                f"{gate}: {key!r} must contain at least the primary condition "
+                f"{primary!r} for a complete run"
+            )
+        if primary not in checked:
+            raise BenchmarkError(
+                f"{gate}: {key!r} is missing the primary condition "
+                f"{primary!r}"
+            )
     return checked
 
 
@@ -171,10 +211,11 @@ def load_benchmark(path, expected_gate):
             f"{expected_gate}: primary_condition must be one of "
             f"{', '.join(CONDITIONS)}, got {primary!r}"
         )
-    # base and tuned must both exist and carry the primary condition even for
-    # partial/pending runs, so the model card can always show what is known.
-    _scores(data, "base", expected_gate, primary)
-    _scores(data, "tuned", expected_gate, primary)
+    complete = status == "complete"
+    # Complete runs must report both sides on the primary condition; earlier
+    # stages of a run may report nothing or any subset of conditions.
+    data["base"] = _scores(data, "base", expected_gate, primary, complete)
+    data["tuned"] = _scores(data, "tuned", expected_gate, primary, complete)
     return data
 
 
@@ -211,6 +252,7 @@ def evaluate_gates(parsed, errors):
             "delta": None,
         }
         if gate in errors:
+            report["status"] = "invalid"
             report["reason"] = errors[gate]
             results.append(report)
             continue
@@ -253,13 +295,13 @@ def evaluate_gates(parsed, errors):
             )
         elif tuned_value == base_value:
             report["reason"] = (
-                f"{GATE_NAMES[gate]}: tuned ties base "
+                f"tuned ties base "
                 f"({tuned_value:.4g} {data['metric']}); a gate requires "
                 f"strictly beating base Inkling"
             )
         else:
             report["reason"] = (
-                f"{GATE_NAMES[gate]}: tuned did not beat base Inkling "
+                f"tuned did not beat base Inkling "
                 f"(base {base_value:.4g} vs tuned {tuned_value:.4g} "
                 f"{data['metric']} on {CONDITION_LABELS[primary]})"
             )
@@ -285,29 +327,48 @@ def _benchmark_rows(gates, parsed):
     rows = []
     for report in gates:
         gate = report["gate"]
+        name = GATE_NAMES[gate]
         if gate not in parsed:
+            note = "not provided" if report["status"] == "missing" else "invalid benchmark file"
             rows.append(
-                f"| {GATE_NAMES[gate]} | n/a | n/a | n/a | n/a | n/a | "
-                f"{report['status'].upper()} - not provided |"
+                f"| {name} | n/a | n/a | n/a | n/a | n/a | "
+                f"{report['status'].upper()} - {note} |"
             )
             continue
         data = parsed[gate]
         base = data["base"]
         tuned = data["tuned"]
+        if report["passed"]:
+            gate_mark = "PASS"
+        elif data["status"] == "complete":
+            gate_mark = "FAIL"
+        else:
+            gate_mark = f"FAIL ({data['status'].upper()})"
+        metric_cell = f"{data['metric']} ({data['direction']})"
+        any_row = False
         for condition in CONDITIONS:
             if condition not in base and condition not in tuned:
                 continue
-            label = CONDITION_LABELS[condition]
+            any_row = True
             base_value = base.get(condition)
             tuned_value = tuned.get(condition)
-            gate_mark = "n/a"
-            if condition == report["primary_condition"]:
-                gate_mark = "PASS" if report["passed"] else "FAIL"
+            delta = None
+            if base_value is not None and tuned_value is not None:
+                if data["direction"] == "minimize":
+                    delta = base_value - tuned_value
+                else:
+                    delta = tuned_value - base_value
+            gate_column = gate_mark if condition == report["primary_condition"] else "n/a"
             rows.append(
-                f"| {GATE_NAMES[gate]} | {data['metric']} ({data['direction']}) "
-                f"| {label} | {_fmt(base_value)} | {_fmt(tuned_value)} | "
-                f"{_fmt(report['delta'] if condition == report['primary_condition'] else None)} "
-                f"| {gate_mark} |"
+                f"| {name} | {metric_cell} | {CONDITION_LABELS[condition]} "
+                f"| {_fmt(base_value)} | {_fmt(tuned_value)} | {_fmt(delta)} "
+                f"| {gate_column} |"
+            )
+        if not any_row:
+            # A partial/pending run with no scores yet still appears, so the
+            # table never silently drops a gate.
+            rows.append(
+                f"| {name} | {metric_cell} | n/a | n/a | n/a | n/a | {gate_mark} |"
             )
     return rows
 
@@ -347,9 +408,9 @@ def parse_frontmatter(text):
 
 
 def build_readme(model_name, base_model, author, gates, parsed, adapter_config,
-                 base_gguf_sha256, training_manifest, has_gguf, has_verification,
-                 generated_at):
+                 base_gguf_sha256, training_manifest, verification, generated_at):
     """Render the Hugging Face model card with YAML frontmatter."""
+    has_gguf = verification is not None
     release_ready = all(report["passed"] for report in gates)
     failing = [report for report in gates if not report["passed"]]
     tag_set = ["poker", "texas-holdem", "lora", "peft", "inkling"]
@@ -399,7 +460,8 @@ def build_readme(model_name, base_model, author, gates, parsed, adapter_config,
         "memory. Loss-style metrics are `minimize` (lower is better); "
         "win-rate metrics such as Slumbot mbb/hand are `maximize` (higher is "
         "better). The Gate column grades the primary condition of each "
-        "benchmark against base Inkling-2-Mini.",
+        "benchmark against base Inkling-2-Mini; non-complete runs are marked "
+        "with their status and never pass.",
         "",
         _table(_benchmark_rows(gates, parsed)),
         "",
@@ -434,19 +496,22 @@ def build_readme(model_name, base_model, author, gates, parsed, adapter_config,
         if isinstance(leakage, dict):
             for key, value in sorted(leakage.items()):
                 provenance.append(f"- leakage_check.{key}: {value}")
-    else:
-        provenance.append(
-            "**No training-data manifest was provided.** Provenance must be "
-            "documented and bundled before this release is published."
+        closing = (
+            "Zero-leakage policy: the training corpus contains no evaluation "
+            "hand from the Rust 6-max suite, the PokerBench test split, or "
+            "the Slumbot HUNL matches. Benchmark deals are held out before "
+            "training, and the bundled training-data manifest is the "
+            "verification artifact for that claim."
         )
-    provenance.extend([
-        "",
-        "Zero-leakage policy: the training corpus contains no evaluation hand "
-        "from the Rust 6-max suite, the PokerBench test split, or the Slumbot "
-        "HUNL matches. Benchmark deals are held out before training, and the "
-        "bundled training-data manifest is the verification artifact for that "
-        "claim.",
-    ])
+    else:
+        closing = (
+            "Zero-leakage policy: the training corpus must contain no "
+            "evaluation hand from the Rust 6-max suite, the PokerBench test "
+            "split, or the Slumbot HUNL matches. **No training-data manifest "
+            "is bundled with this release**, so that claim is not yet "
+            "verified here and must be documented before publication."
+        )
+    provenance.append(closing)
     limitations = [
         "",
         "## Known limitations",
@@ -468,37 +533,72 @@ def build_readme(model_name, base_model, author, gates, parsed, adapter_config,
         "",
         "## Local inference",
         "",
-        "### llama.cpp (GGUF LoRA)",
-        "",
-        "Serve the base Inkling-2-Mini GGUF with the adapter LoRA applied:",
-        "",
-        "```sh",
-        "llama-server -m <base-inkling-gguf> --lora poker.gguf --port 8080",
-        "```",
     ]
+    if has_gguf:
+        usage.extend([
+            "### llama.cpp (GGUF LoRA)",
+            "",
+            "Serve the base Inkling-2-Mini GGUF with the bundled adapter LoRA "
+            "applied:",
+            "",
+            "```sh",
+            "llama-server -m <base-inkling-gguf> --lora poker.gguf "
+            "--host 127.0.0.1 --port 8080 \\",
+            "  --jinja --reasoning off "
+            "--chat-template-kwargs '{\"reasoning_effort\":\"none\"}'",
+            "```",
+            "",
+            "The `--jinja`, `--reasoning off`, and `--chat-template-kwargs` "
+            "flags follow `scripts/serve-inkling-001.sh`.",
+        ])
+        verification_cell = (
+            f"`conversion-verification.json` documents the numeric check of "
+            f"the GGUF LoRA against the safetensors adapter "
+            f"({verification['checks']} checks, max relative error "
+            f"{verification['largest_relative_error']:.3g}, "
+            f"{verification['layers']} layers)."
+        )
+        usage.extend(["", verification_cell])
+    else:
+        usage.extend([
+            "### llama.cpp (GGUF LoRA)",
+            "",
+            "**This release does not bundle a GGUF LoRA.** Convert the PEFT "
+            "adapter yourself with "
+            "`experiments/convert_inkling_poker_adapter.py`, then serve the "
+            "base Inkling-2-Mini GGUF with the converted LoRA:",
+            "",
+            "```sh",
+            "llama-server -m <base-inkling-gguf> --lora poker.gguf "
+            "--host 127.0.0.1 --port 8080 \\",
+            "  --jinja --reasoning off "
+            "--chat-template-kwargs '{\"reasoning_effort\":\"none\"}'",
+            "```",
+        ])
     if base_gguf_sha256:
-        usage.append(f"Verify the base GGUF first: its SHA-256 must be `{base_gguf_sha256}`.")
-    if has_verification:
         usage.append(
-            "`conversion-verification.json` documents the numeric check of "
-            "the GGUF LoRA against the safetensors adapter (max relative "
-            "error, layer count, and seed)."
+            f"Verify the base GGUF first: its SHA-256 must be "
+            f"`{base_gguf_sha256}`."
         )
     usage.extend([
         "",
         "### PEFT / transformers",
         "",
+        "`adapter_config.json` and `adapter_model.safetensors` sit at the "
+        "repository root, so PEFT loads them directly:",
+        "",
         "```python",
         "from peft import PeftModel",
+        "from transformers import AutoModelForCausalLM",
         "",
         "base = AutoModelForCausalLM.from_pretrained(",
         f'    "{base_model}", torch_dtype="auto")',
-        'model = PeftModel.from_pretrained(base, "adapter/")',
+        'model = PeftModel.from_pretrained(base, ".")',
         "```",
         "",
-        "The llama.cpp path above is the verified one "
-        "(conversion-verification.json); the PEFT path additionally requires "
-        "a transformers-compatible checkpoint of the base model.",
+        "The llama.cpp path above is the verified one when a GGUF LoRA is "
+        "bundled (conversion-verification.json); the PEFT path additionally "
+        "requires a transformers-compatible checkpoint of the base model.",
     ])
     license_section = [
         "",
@@ -571,34 +671,97 @@ def validate_adapter(adapter):
         raise ReleaseError(
             f"adapter peft_type must be 'LORA', got {config.get('peft_type')!r}"
         )
-    for key in ("r", "lora_alpha"):
-        if key not in config:
-            raise ReleaseError(f"adapter_config.json is missing {key!r}")
+    rank = config.get("r")
+    if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
+        raise ReleaseError(
+            f"adapter_config.json 'r' must be a positive integer, got {rank!r}"
+        )
+    alpha = config.get("lora_alpha")
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(alpha)
+        or alpha <= 0
+    ):
+        raise ReleaseError(
+            f"adapter_config.json 'lora_alpha' must be a positive finite "
+            f"number, got {alpha!r}"
+        )
     return config
 
 
-def _stage_file(source, destination):
-    shutil.copyfile(source, destination)
+def validate_gguf_pair(gguf, verification):
+    """Validate the GGUF LoRA and its conversion-verification JSON.
+
+    Returns the parsed verification payload for the release metadata.
+    """
+    gguf = Path(gguf)
+    verification = Path(verification)
+    if not gguf.is_file():
+        raise ReleaseError(f"GGUF LoRA not found: {gguf}")
+    if gguf.stat().st_size <= len(GGUF_MAGIC):
+        raise ReleaseError(f"GGUF LoRA is implausibly small: {gguf}")
+    with open(gguf, "rb") as handle:
+        if handle.read(len(GGUF_MAGIC)) != GGUF_MAGIC:
+            raise ReleaseError(f"GGUF LoRA lacks the GGUF magic header: {gguf}")
+    if not verification.is_file():
+        raise ReleaseError(
+            f"conversion verification file not found: {verification}"
+        )
+    try:
+        data = json.loads(verification.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ReleaseError(f"unreadable conversion verification: {error}") from None
+    if not isinstance(data, dict):
+        raise ReleaseError("conversion verification must be a JSON object")
+    for key in ("checks", "layers"):
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ReleaseError(
+                f"conversion verification {key!r} must be a positive integer, "
+                f"got {value!r}"
+            )
+    error_value = data.get("largest_relative_error")
+    if (
+        isinstance(error_value, bool)
+        or not isinstance(error_value, (int, float))
+        or not math.isfinite(error_value)
+        or error_value < 0
+    ):
+        raise ReleaseError(
+            f"conversion verification 'largest_relative_error' must be a "
+            f"finite non-negative number, got {error_value!r}"
+        )
+    return data
 
 
 def assemble(adapter, output, gguf=None, verification=None, base_model=BASE_MODEL_ID,
              base_gguf_sha256=None, benchmark_paths=None, training_manifest=None,
              model_name=DEFAULT_MODEL_NAME, author=None):
-    """Stage the release bundle into a fresh directory and return its summary."""
-    benchmark_paths = benchmark_paths or {}
+    """Stage the release bundle into a fresh directory and return its summary.
+
+    Every input is validated before the staging directory is created, so a
+    rejected input never leaves a partial bundle on disk.
+    """
+    benchmark_paths = dict(benchmark_paths or {})
+    unknown = set(benchmark_paths) - set(GATE_IDS)
+    if unknown:
+        raise ReleaseError(
+            f"unknown benchmark gate ids: {sorted(unknown)} "
+            f"(expected one of {', '.join(GATE_IDS)})"
+        )
     adapter_config = validate_adapter(adapter)
-    adapter = Path(adapter)
-    output = Path(output)
-    if output.exists() and any(output.iterdir()):
-        raise ReleaseError(f"output staging directory is not empty: {output}")
     if (gguf is None) != (verification is None):
         raise ReleaseError(
             "a GGUF LoRA and its conversion-verification.json must be provided "
             "together (one without the other cannot be verified)"
         )
-    parsed, errors = collect_benchmarks(benchmark_paths)
-    if errors:
-        raise ReleaseError("; ".join(sorted(errors.values())))
+    verification_data = None
+    if gguf is not None:
+        verification_data = validate_gguf_pair(gguf, verification)
+    if base_gguf_sha256 is not None:
+        base_gguf_sha256 = validate_sha256_hex(
+            base_gguf_sha256, label="base GGUF SHA-256")
     training = None
     if training_manifest is not None:
         training_manifest = Path(training_manifest)
@@ -610,23 +773,41 @@ def assemble(adapter, output, gguf=None, verification=None, base_model=BASE_MODE
             raise ReleaseError(f"unreadable training-data manifest: {error}") from None
         if not isinstance(training, dict):
             raise ReleaseError("training-data manifest must be a JSON object")
+        leakage = training.get("leakage_check")
+        if isinstance(leakage, dict) and leakage.get("disjoint_from_benchmarks") is False:
+            raise ReleaseError(
+                "training-data manifest reports leakage_check."
+                "disjoint_from_benchmarks=false; refusing to stage a release "
+                "with known leakage"
+            )
+    parsed, errors = collect_benchmarks(benchmark_paths)
+    if errors:
+        raise ReleaseError("; ".join(sorted(errors.values())))
     gates = evaluate_gates(parsed, errors)
+    output = Path(output)
+    if output.exists():
+        if not output.is_dir():
+            raise ReleaseError(f"output path exists and is not a directory: {output}")
+        if any(output.iterdir()):
+            raise ReleaseError(f"output staging directory is not empty: {output}")
     generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    output.mkdir(parents=True)
-    (output / "adapter").mkdir()
-    for item in sorted(adapter.iterdir()):
-        if item.is_file():
-            _stage_file(item, output / "adapter" / item.name)
+    output.mkdir(parents=True, exist_ok=True)
+    adapter = Path(adapter)
+    # Stage exactly the two PEFT files at the bundle root; extra files in the
+    # adapter directory must never clobber generated files like README.md.
+    shutil.copyfile(adapter / "adapter_config.json", output / "adapter_config.json")
+    shutil.copyfile(
+        adapter / "adapter_model.safetensors",
+        output / "adapter_model.safetensors",
+    )
     if gguf is not None:
-        gguf = Path(gguf)
-        _stage_file(gguf, output / gguf.name)
-        verification = Path(verification)
-        _stage_file(verification, output / "conversion-verification.json")
+        shutil.copyfile(gguf, output / GGUF_STAGED_NAME)
+        shutil.copyfile(verification, output / "conversion-verification.json")
     (output / "benchmarks").mkdir()
     for gate, path in benchmark_paths.items():
-        _stage_file(path, output / "benchmarks" / f"{gate}.json")
+        shutil.copyfile(path, output / "benchmarks" / f"{gate}.json")
     if training is not None:
-        _stage_file(training_manifest, output / "training-data-manifest.json")
+        shutil.copyfile(training_manifest, output / "training-data-manifest.json")
     release_ready = all(report["passed"] for report in gates)
     metadata = {
         "model_name": model_name,
@@ -640,11 +821,20 @@ def assemble(adapter, output, gguf=None, verification=None, base_model=BASE_MODE
             "r": adapter_config.get("r"),
             "lora_alpha": adapter_config.get("lora_alpha"),
         },
-        "gguf": ({"source": str(gguf), "name": Path(gguf).name} if gguf is not None else None),
-        "conversion_verified": gguf is not None,
+        "gguf": (
+            {"source": str(gguf), "staged_as": GGUF_STAGED_NAME}
+            if gguf is not None
+            else None
+        ),
+        "conversion_verified": verification_data is not None,
+        "conversion_verification": verification_data,
         "benchmarks": {
             report["gate"]: {
-                "source": (str(benchmark_paths[gate]) if gate in benchmark_paths else None),
+                "source": (
+                    str(benchmark_paths[report["gate"]])
+                    if report["gate"] in benchmark_paths
+                    else None
+                ),
                 "status": report["status"],
                 "gate_passed": report["passed"],
                 "reason": report["reason"],
@@ -664,8 +854,7 @@ def assemble(adapter, output, gguf=None, verification=None, base_model=BASE_MODE
     }
     readme = build_readme(
         model_name, base_model, author, gates, parsed, adapter_config,
-        base_gguf_sha256, training, gguf is not None, gguf is not None,
-        generated_at,
+        base_gguf_sha256, training, verification_data, generated_at,
     )
     (output / "README.md").write_text(readme)
     (output / "NOTICE").write_text(
@@ -913,7 +1102,7 @@ def main(argv=None):
                         "adapter_model.safetensors)")
     parser.add_argument("--output", type=Path, help="staging directory to create")
     parser.add_argument("--gguf", type=Path,
-                        help="optional converted GGUF LoRA (e.g. poker.gguf)")
+                        help="optional converted GGUF LoRA (staged as poker.gguf)")
     parser.add_argument("--conversion-verification", type=Path, dest="verification",
                         help="conversion-verification.json for --gguf (required with it)")
     parser.add_argument("--base-model", default=BASE_MODEL_ID)

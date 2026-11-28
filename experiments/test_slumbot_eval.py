@@ -12,7 +12,7 @@ Covers:
 - exact NLHE bet legality (any size in [min_to, max_to] + short all-in),
   standard candidate sizings
 - action-string formatting round-trips (canonical unspaced strings)
-- reasoning-trace extraction (reasoning_effort=none / low; unclosed <​think>
+- reasoning-trace extraction (reasoning_effort=none / low; unclosed <think>
   rejected; last JSON object wins; probability filtering)
 - mixed-strategy sampling determinism (seeded RNG)
 - local-only LLM URL guard, no-proxy/no-redirect transport, llama-server
@@ -747,8 +747,11 @@ class FakeSession(SlumbotSession):
                 )
             else:
                 index = min(self.script)
+            self._current_index = index
         else:
-            index = payload.get("hand_index", 0)
+            # act payloads carry only the protocol fields; the fake keeps
+            # the current hand index from the matching new_hand call.
+            index = getattr(self, "_current_index", 0)
         if index not in self._consumed:
             self._consumed[index] = 0
         seed_script = self.script[index]
@@ -844,12 +847,15 @@ class TestSessionRunner(unittest.TestCase):
             out = Path(tmp) / "hands.jsonl"
             out.write_text(
                 json.dumps(
-                    {
-                        "hand_index": 0,
-                        "payoff_chips": 150,
-                        "payoff_mbb": 1500.0,
-                        "error": None,
-                    }
+                    {"hand_index": 0, "payoff_chips": 150, "payoff_mbb": 1500.0,
+                     "error": None}
+                )
+                + "\n"
+                # A previously-errored hand (payoff 0 + error) must not be
+                # treated as a valid payoff on resume.
+                + json.dumps(
+                    {"hand_index": 0, "payoff_chips": 0, "payoff_mbb": 0.0,
+                     "error": "Slumbot protocol error: ..."}
                 )
                 + "\n",
                 encoding="utf-8",
@@ -890,8 +896,10 @@ class TestSessionRunner(unittest.TestCase):
             # Summary includes the resumed hand's payoff: (1500 + -1000) / 2.
             self.assertAlmostEqual(summary["mean_mbb"], 250.0)
             lines = out.read_text().strip().splitlines()
-            self.assertEqual(len(lines), 2)
-            self.assertEqual(json.loads(lines[1])["hand_index"], 1)
+            self.assertEqual(len(lines), 3)  # valid + errored fixture + played
+            played = json.loads(lines[-1])
+            self.assertEqual(played["hand_index"], 1)
+            self.assertEqual(played["payoff_chips"], -100)
 
     def test_per_hand_rng_deterministic_across_runs(self):
         # Same seed + hand index => identical mixed-strategy sampling.
@@ -939,9 +947,40 @@ class TestSessionRunner(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             session.play_hand(0)
 
-    def test_local_error_recorded_not_raised(self):
-        # An illegal model answer surfaces as an exception from play_hand —
-        # the runner does not silently swallow model misbehavior.
+    def test_completed_hand_without_winnings_raises(self):
+        # The action string completes the hand but the response omits
+        # 'winnings': no silent zero payoff is allowed.
+        script = full_hand_script()
+        resp = script[0]["acts"][3]
+        del resp["winnings"]
+        session = FakeSession(
+            FakeLocalLLM([
+                '{"action": "c"}', '{"action": "b600"}',
+                '{"action": "k"}', '{"action": "k"}',
+            ]),
+            script, seed=0, mixed_sampling=False,
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            session.play_hand(0)
+        self.assertIn("no 'winnings'", str(ctx.exception))
+
+    def test_waiting_on_slumbot_raises(self):
+        # Slumbot must act but its action never arrived: no silent zero.
+        script = full_hand_script()
+        resp = script[0]["acts"][0]
+        resp["action"] = "ck"  # preflop closed, but no flop bot action
+        del resp["board"]
+        session = FakeSession(
+            FakeLocalLLM(['{"action": "c"}']),
+            script, seed=0, mixed_sampling=False,
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            session.play_hand(0)
+        self.assertIn("waiting on Slumbot", str(ctx.exception))
+
+    def test_illegal_model_action_raises(self):
+        # An illegal model answer raises from play_hand — the runner does
+        # not silently swallow model misbehavior (and never scores it 0).
         script = full_hand_script()
         session = FakeSession(
             FakeLocalLLM(['{"action": "b99999"}']), script, seed=0, mixed_sampling=False

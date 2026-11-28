@@ -69,8 +69,8 @@ resumed runs sample identically.
 
 Reasoning traces: ``reasoning_effort=none`` models answer directly with a
 JSON object (an ``action`` / ``move`` key); ``reasoning_effort=low`` models
-wrap the same object in ``<​think>...<​/think>`` blocks — unclosed blocks are
-rejected (never parsed) and the *last* JSON object after ``<​/think>`` wins.
+wrap the same object in ``<think>...</think>`` blocks — unclosed blocks are
+rejected (never parsed) and the *last* JSON object after ``</think>`` wins.
 ``reasoning_content`` from llama-server (``--reasoning-format deepseek``) is
 kept as part of the trace. ``chat_template_kwargs`` is sent to match the
 local serving stack.
@@ -510,7 +510,11 @@ def format_action_string(state: SlumbotState) -> str:
 
     Tokens are preserved exactly as parsed, so checks (which leave no
     contribution trace) round-trip faithfully. Streets up to the current
-    one are emitted, including a trailing empty street.
+    one are emitted, including a trailing empty street. Note: an all-in
+    runout's *empty* streets beyond the last betting street are dropped
+    (``'b20000c///'`` formats as ``'b20000c/'``) — a purely cosmetic
+    difference in the prompt's "Action so far" line, never a semantic
+    one: the state machine is identical either way.
     """
     last = min(state.street, len(STREET_NAMES) - 1)
     return "/".join(
@@ -760,7 +764,6 @@ def render_prompt(state: SlumbotState, hole_cards: str, board: str) -> str:
 
 _JSON_ACTION_KEYS = ("action", "move")
 _JSON_DECODER = json.JSONDecoder()
-_THINK_RE = re.compile(r"<​think>(.*?)<​/think>", re.IGNORECASE | re.DOTALL)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -795,14 +798,16 @@ def parse_action(
 
     ``reasoning_effort=none`` answers are a JSON object with an ``action``
     key; ``reasoning_effort=low`` answers wrap the same object in a
-    ``<​think>...</​think>`` block, which is stripped and kept as the trace.
-    An *unclosed* ``<​think>`` block is rejected outright — JSON inside
+    ``<think>...</think>`` block, which is stripped and kept as the trace.
+    An *unclosed* ``<think>`` block is rejected outright — JSON inside
     truncated reasoning must never be parsed. When several JSON objects are
-    present, the *last* one after ``<​/think>`` wins. ``allowed`` is either
+    present, the *last* one after ``</think>`` wins. ``allowed`` is either
     a sequence of legal actions or a predicate (exact legality). Raises
     :class:`ValueError` when no action — or no *legal* action — is found.
     """
-    body = (text or "").replace("​", "").replace("﻿", "")
+    # Strip zero-width spaces / BOMs that sneak into model output around
+    # the think tags (written as escapes so they stay visible in source).
+    body = (text or "").replace("\u200b", "").replace("\ufeff", "")
     reasoning = ""
     lowered = body.lower()
     if "<think>" in lowered:
@@ -1130,7 +1135,7 @@ class SlumbotSession:
     ``(seed, hand_index)`` so fresh and resumed runs sample identically.
     """
 
-    MAX_DECISIONS_PER_HAND = 64  # loop safety cap
+    MAX_DECISIONS_PER_HAND = 64  # loop safety cap (never silently exceeded)
 
     def __init__(
         self,
@@ -1167,7 +1172,9 @@ class SlumbotSession:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+        # Same no-proxy/no-redirect opener as the LLM client: an unexpected
+        # redirect or a transparent proxy can never rewrite the destination.
+        with _OPENER.open(request, timeout=self.timeout) as response:
             return json.loads(response.read().decode("utf-8"))
 
     @staticmethod
@@ -1192,7 +1199,14 @@ class SlumbotSession:
                 except json.JSONDecodeError:
                     continue
                 index = record.get("hand_index")
-                if index is not None and record.get("payoff_chips") is not None:
+                # Only *successful* records count as played: an errored hand
+                # (payoff 0 + error set) must be replayed, never resumed as
+                # a valid zero payoff.
+                if (
+                    index is not None
+                    and record.get("payoff_chips") is not None
+                    and not record.get("error")
+                ):
                     recorded[int(index)] = float(record["payoff_chips"])
         return recorded
 
@@ -1227,21 +1241,35 @@ class SlumbotSession:
         winnings = new_hand.get("winnings")
 
         steps: list[dict[str, Any]] = []
-        error: str | None = None
+        decisions = 0
         while winnings is None:
             state = parse_action_string(action, hero_client_pos=client_pos)
             if state.complete:
-                break
-            if not state.hero_next:
-                error = (
-                    "protocol error: it is Slumbot's turn but no bot action "
-                    "arrived in the response"
+                # The hand is over but the API did not report winnings:
+                # without a payoff the record would silently bias the mean.
+                raise RuntimeError(
+                    f"Slumbot protocol error: hand {hand_index} completed "
+                    "(action='" + action + "') but no 'winnings' was reported"
                 )
-                break
+            if not state.hero_next:
+                raise RuntimeError(
+                    f"Slumbot protocol error: hand {hand_index} is waiting on "
+                    "Slumbot but no bot action arrived in the response "
+                    "(action='" + action + "')"
+                )
             candidates = legal_actions(state)
             if not candidates:
-                error = "protocol error: no legal actions for the hero"
-                break
+                raise RuntimeError(
+                    f"Slumbot protocol error: hand {hand_index} has no legal "
+                    "actions for the hero (action='" + action + "')"
+                )
+            decisions += 1
+            if decisions > self.MAX_DECISIONS_PER_HAND:
+                raise RuntimeError(
+                    f"Slumbot protocol error: hand {hand_index} exceeded "
+                    f"{self.MAX_DECISIONS_PER_HAND} hero decisions without "
+                    "terminating; refusing to loop forever"
+                )
             prompt = render_prompt(state, " ".join(hole_cards), " ".join(board))
             decision = self.client.act(
                 prompt,
@@ -1254,8 +1282,7 @@ class SlumbotSession:
             )
             steps.append(evaluate_action_result(state, decision))
             act_response = self._opponent_post(
-                "act",
-                {"token": token, "incr": decision.action, "hand_index": hand_index},
+                "act", {"token": token, "incr": decision.action}
             )
             self._check_error(act_response)
             token = act_response.get("token") or token
@@ -1265,7 +1292,7 @@ class SlumbotSession:
             board = list(act_response.get("board", board))
             winnings = act_response.get("winnings")
 
-        payoff = int(winnings) if winnings is not None else 0
+        payoff = int(winnings)
         return {
             "hand_index": int(hand_index),
             "hole_cards": hole_cards,
@@ -1274,7 +1301,7 @@ class SlumbotSession:
             "steps": steps,
             "payoff_chips": payoff,
             "payoff_mbb": mbb_from_payoff(payoff),
-            "error": error,
+            "error": None,
         }
 
     def run(
@@ -1363,7 +1390,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--reasoning-effort",
         choices=list(LocalLLMClient.REASONING_EFFORTS),
         default="none",
-        help="none = direct JSON answer, low = <​think> block expected.",
+        help="none = direct JSON answer, low = <think> block expected.",
     )
     eval_parser.add_argument(
         "--opponent-base",

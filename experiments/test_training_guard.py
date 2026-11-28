@@ -29,6 +29,7 @@ from training_guard import (
     require_local_endpoint,
     require_training_window,
     require_zero_cost,
+    seconds_left_in_training_window,
     seconds_until_training_window,
 )
 
@@ -113,6 +114,74 @@ class TestSecondsUntilTrainingWindow(unittest.TestCase):
         self.assertIsInstance(seconds_until_training_window(_at(12, 0)), float)
 
 
+class TestSecondsLeftInTrainingWindow(unittest.TestCase):
+    """seconds_left_in_training_window: 0.0 outside, exact countdown inside."""
+
+    def test_zero_outside_window(self):
+        for t in (_at(23, 29, 59), _at(5, 30, 0), _at(12, 0, 0)):
+            self.assertEqual(seconds_left_in_training_window(t), 0.0)
+
+    def test_at_02_00_three_and_a_half_hours_left(self):
+        secs = seconds_left_in_training_window(_at(2, 0, 0))
+        self.assertEqual(secs, (5 * 60 + 30 - 2 * 60) * 60.0)  # 12600 s
+
+    def test_at_23_30_six_hours_left(self):
+        secs = seconds_left_in_training_window(_at(23, 30, 0))
+        self.assertEqual(secs, 6 * 3600.0)  # 21600 s until 05:30 next day
+
+    def test_at_05_29_59_one_second_left(self):
+        self.assertAlmostEqual(seconds_left_in_training_window(_at(5, 29, 59)), 1.0)
+
+    def test_same_day_window_left(self):
+        secs = seconds_left_in_training_window(
+            _at(10, 0, 0), start=(9, 0), end=(17, 0)
+        )
+        self.assertEqual(secs, 7 * 3600.0)
+
+    def test_result_is_float(self):
+        self.assertIsInstance(seconds_left_in_training_window(_at(2, 0)), float)
+
+
+class TestDstAwareElapsedSeconds(unittest.TestCase):
+    """Elapsed (not wall-clock) seconds across DST transitions.
+
+    Regression: US DST spring-forward on 2026-03-08 (02:00 -> 03:00) in
+    America/New_York. From Sat 2026-03-07 18:00 EST with window 09:00-17:00,
+    the next opening is Sun 09:00 EDT: 14 real hours = 50,400 s away, not
+    54,000 wall-clock seconds.
+    """
+
+    def _ny(self):
+        try:
+            from zoneinfo import ZoneInfo
+            return ZoneInfo("America/New_York")
+        except Exception:  # pragma: no cover - tzdata missing
+            self.skipTest("zoneinfo/ZoneInfo America/New_York unavailable")
+
+    def test_spring_forward_shortens_wait(self):
+        ny = self._ny()
+        now = datetime(2026, 3, 7, 18, 0, 0, tzinfo=ny)  # EST (UTC-5)
+        secs = seconds_until_training_window(now, start=(9, 0), end=(17, 0))
+        self.assertEqual(secs, 50400.0)  # 14h elapsed, NOT 54000
+
+    def test_inside_same_day_window_unchanged(self):
+        ny = self._ny()
+        now = datetime(2026, 3, 9, 10, 0, 0, tzinfo=ny)  # EDT (UTC-4)
+        self.assertAlmostEqual(
+            seconds_left_in_training_window(now, start=(9, 0), end=(17, 0)),
+            7 * 3600.0,
+        )
+
+    def test_fall_back_lengthens_wait(self):
+        ny = self._ny()
+        # US fall-back 2026-11-01 (02:00 -> 01:00). From Sat 2026-10-31
+        # 18:00 EDT with window 09:00-17:00, next opening Sun 09:00 EST is
+        # 16 real hours = 57,600 s, not 54,000 wall-clock seconds.
+        now = datetime(2026, 10, 31, 18, 0, 0, tzinfo=ny)
+        secs = seconds_until_training_window(now, start=(9, 0), end=(17, 0))
+        self.assertEqual(secs, 57600.0)
+
+
 class TestRequireTrainingWindow(unittest.TestCase):
     def test_inside_does_not_raise(self):
         for t in (_at(23, 30, 0), _at(0, 0, 0), _at(3, 0, 0), _at(5, 29, 59)):
@@ -131,6 +200,21 @@ class TestRequireTrainingWindow(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             require_training_window(_at(23, 29, 58))
         self.assertIn("00h00m02s", str(ctx.exception))
+
+    def test_message_reports_supplied_window_bounds(self):
+        # 18:00 is outside a 09:00-17:00 window.
+        with self.assertRaises(RuntimeError) as ctx:
+            require_training_window(_at(18, 0), start=(9, 0), end=(17, 0))
+        msg = str(ctx.exception)
+        self.assertIn("09:00", msg)
+        self.assertIn("17:00", msg)
+
+    def test_default_message_reports_default_bounds(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            require_training_window(_at(12, 0))
+        msg = str(ctx.exception)
+        self.assertIn("23:30", msg)
+        self.assertIn("05:30", msg)
 
 
 class TestRequireLocalEndpoint(unittest.TestCase):
@@ -174,6 +258,13 @@ class TestRequireLocalEndpoint(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             require_local_endpoint("localhost:8080")
 
+    def test_malformed_url_raises_runtime_error(self):
+        # urlparse("http://[::1") raises ValueError internally; the guard
+        # must translate that into RuntimeError, not let it escape.
+        for bad_url in ("http://[::1", "http://[::1:80", "http://["):
+            with self.assertRaises(RuntimeError, msg=bad_url):
+                require_local_endpoint(bad_url)
+
 
 class TestRequireFreeTinkerModel(unittest.TestCase):
     def test_free_suffix_accepted_and_returned(self):
@@ -191,11 +282,15 @@ class TestRequireFreeTinkerModel(unittest.TestCase):
             with self.assertRaises(RuntimeError, msg=model):
                 require_free_tinker_model(model)
 
-    def test_whitespace_padded_free_suffix_accepted(self):
-        self.assertEqual(
-            require_free_tinker_model("  thinkingmachines/Inkling-2-Mini:free  "),
-            "  thinkingmachines/Inkling-2-Mini:free  ",
-        )
+    def test_trailing_whitespace_free_suffix_rejected(self):
+        # Literal suffix check: any trailing whitespace means the name does
+        # not exactly end with ':free' and must be rejected (fail closed).
+        for model in ("test:free ", "  model:free", "model:free\n"):
+            with self.assertRaises(RuntimeError, msg=repr(model)):
+                require_free_tinker_model(model)
+
+    def test_exact_free_suffix_accepted(self):
+        self.assertEqual(require_free_tinker_model("model:free"), "model:free")
 
     def test_empty_and_non_string_rejected(self):
         for bad in ("", "   ", None, 123):
@@ -228,6 +323,23 @@ class TestRequireZeroCost(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             require_zero_cost("not-a-number")
 
+    def test_nonfinite_estimate_raises(self):
+        # NaN compares false under '>', so a NaN estimate must be rejected
+        # explicitly rather than silently passing the ceiling check.
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(RuntimeError, msg=repr(bad)):
+                require_zero_cost(bad)
+
+    def test_nonfinite_ceiling_raises(self):
+        # require_zero_cost(1.0, float("nan")) must NOT succeed.
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(RuntimeError, msg=repr(bad)):
+                require_zero_cost(1.0, max_usd=bad)
+
+    def test_both_nonfinite_raises(self):
+        with self.assertRaises(RuntimeError):
+            require_zero_cost(float("nan"), max_usd=float("nan"))
+
     def test_hard_max_constant_is_0_0001(self):
         self.assertEqual(HARD_MAX_USD, 0.0001)
 
@@ -245,6 +357,29 @@ class TestCli(unittest.TestCase):
         try:
             tg.datetime = _FrozenDatetime
             self.assertEqual(main(["--check-window"]), 0)
+        finally:
+            tg.datetime = original
+
+    def test_cli_inside_window_reports_correct_close_countdown(self):
+        # Regression: at 02:00 the window closes in 3h30m, NOT 00h00m00s.
+        import io
+        from contextlib import redirect_stdout
+
+        import training_guard as tg
+        original = tg.datetime
+
+        class _FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return _at(2, 0, 0)
+
+        try:
+            tg.datetime = _FrozenDatetime
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = main(["--check-window"])
+            self.assertEqual(code, 0)
+            self.assertIn("closes in 03h30m00s", buf.getvalue())
         finally:
             tg.datetime = original
 

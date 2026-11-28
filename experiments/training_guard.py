@@ -28,7 +28,7 @@ from __future__ import annotations
 import argparse
 import math
 import sys
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from typing import Tuple
 from urllib.parse import urlparse
 
@@ -67,9 +67,11 @@ def require_free_tinker_model(model_name: str) -> str:
             "Cost guard: a Tinker/Thinking Labs model name is required. "
             "Refusing to proceed without an explicit model reference."
         )
-    # Literal suffix check: no stripping, so "...:free " (trailing space)
-    # is rejected too — fail closed on anything that is not exactly free.
-    if not model_name.endswith(":free"):
+    # Literal suffix check: no stripping on the suffix test, so "...:free "
+    # (trailing space) is rejected too. Any surrounding whitespace makes the
+    # name non-canonical and is likewise rejected — fail closed on anything
+    # that is not exactly a ':free'-suffixed model reference.
+    if not model_name.endswith(":free") or model_name != model_name.strip():
         raise RuntimeError(
             f"Cost guard: model '{model_name}' does not end with ':free'. "
             "Only explicitly-free Tinker models may be used without human "
@@ -218,7 +220,17 @@ def _seconds_until_boundary(moment: datetime, target: time) -> float:
         # the offset for the new wall time is recomputed, so this stays
         # correct across DST transitions.
         candidate += timedelta(days=1)
-    return (candidate - moment).total_seconds()
+    if moment.tzinfo is None:
+        # Naive datetimes carry no offset information: wall-clock arithmetic
+        # is the only meaningful measure.
+        return (candidate - moment).total_seconds()
+    # Aware datetimes: Python ignores a shared tzinfo object when subtracting
+    # or comparing, so naive subtraction would yield wall-clock time and be
+    # wrong across DST transitions. Convert both instants to UTC first, then
+    # subtract: the result is true elapsed time (a spring-forward hour
+    # shortens the wait, a fall-back hour lengthens it).
+    utc = timezone.utc
+    return (candidate.astimezone(utc) - moment.astimezone(utc)).total_seconds()
 
 
 def seconds_left_in_training_window(

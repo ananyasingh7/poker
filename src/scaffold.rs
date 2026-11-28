@@ -373,7 +373,14 @@ pub fn best_five(hole: [Card; 2], board: &[Card]) -> Option<BestFive> {
     // Validate distinctness and rankability against the authoritative evaluator.
     evaluate(&all).ok()?;
 
-    let mut chosen: Option<(Rank, Reverse<u8>, [(u8, u8); 5], [Card; 5], u8)> = None;
+    struct Candidate {
+        rank: Rank,
+        hole_used: u8,
+        tie_key: [(u8, u8); 5],
+        ordered: [Card; 5],
+    }
+
+    let mut chosen: Option<Candidate> = None;
     let n = all.len();
     for a in 0..n - 4 {
         for b in a + 1..n - 3 {
@@ -382,13 +389,25 @@ pub fn best_five(hole: [Card; 2], board: &[Card]) -> Option<BestFive> {
                     for e in d + 1..n {
                         let subset = [all[a], all[b], all[c], all[d], all[e]];
                         let rank = evaluate(&subset).ok()?;
-                        let hole_used = [a, b, c, d, e].into_iter().filter(|&i| i < 2).count() as u8;
+                        let hole_used =
+                            [a, b, c, d, e].into_iter().filter(|&i| i < 2).count() as u8;
                         let ordered = order_best_five(subset, rank);
                         let tie_key = ordered.map(|card| (card.rank(), card.suit()));
-                        let candidate = (rank, Reverse(hole_used), tie_key, ordered, hole_used);
+                        let candidate = Candidate {
+                            rank,
+                            hole_used,
+                            tie_key,
+                            ordered,
+                        };
                         let better = match &chosen {
                             None => true,
-                            Some(cur) => (candidate.0, candidate.1, candidate.2) > (cur.0, cur.1, cur.2),
+                            Some(cur) => {
+                                (
+                                    candidate.rank,
+                                    Reverse(candidate.hole_used),
+                                    candidate.tie_key,
+                                ) > (cur.rank, Reverse(cur.hole_used), cur.tie_key)
+                            }
                         };
                         if better {
                             chosen = Some(candidate);
@@ -399,7 +418,12 @@ pub fn best_five(hole: [Card; 2], board: &[Card]) -> Option<BestFive> {
         }
     }
 
-    let (rank, _, _, ordered, hole_cards_used) = chosen?;
+    let Candidate {
+        rank,
+        hole_used: hole_cards_used,
+        ordered,
+        ..
+    } = chosen?;
     let board_plays = board.len() == 5 && evaluate(board).ok().is_some_and(|b| rank == b);
     let (description, primary_ranks, kickers, is_wheel) = describe_rank(rank);
     Some(BestFive {
@@ -513,7 +537,11 @@ pub fn blocker_cards(hole: [Card; 2], board: &[Card]) -> Option<BlockerCards> {
         return None;
     }
     let mut hole_sorted = hole;
-    hole_sorted.sort_unstable_by(|a, b| b.rank().cmp(&a.rank()).then_with(|| b.suit().cmp(&a.suit())));
+    hole_sorted.sort_unstable_by(|a, b| {
+        b.rank()
+            .cmp(&a.rank())
+            .then_with(|| b.suit().cmp(&a.suit()))
+    });
 
     // 1. Flush blockers on a 3+ suited board.
     let mut suit_counts = [0u8; 4];
@@ -534,7 +562,11 @@ pub fn blocker_cards(hole: [Card; 2], board: &[Card]) -> Option<BlockerCards> {
     let mut blocks_second_nut_flush = false;
     let mut blocks_ace_or_king_flush = false;
     let mut flush_blocker_cards = Vec::new();
-    if let Some((flush_suit, _)) = suit_counts.iter().enumerate().find(|(_, count)| **count >= 3) {
+    if let Some((flush_suit, _)) = suit_counts
+        .iter()
+        .enumerate()
+        .find(|(_, count)| **count >= 3)
+    {
         let unseen: Vec<u8> = (2..=14)
             .rev()
             .filter(|&r| (board_suit_ranks[flush_suit] >> r) & 1 == 0)
@@ -832,7 +864,8 @@ pub fn features(view: &PlayerView) -> Value {
         out["made_hand"] = json!(CATEGORIES[made.0[0] as usize]);
         out["best_five"] = json!(best_five(view.hole, &view.board).expect("valid visible cards"));
         out["board_texture"] = json!(board_texture(&view.board).expect("valid board"));
-        out["blocker_cards"] = json!(blocker_cards(view.hole, &view.board).expect("valid visible cards"));
+        out["blocker_cards"] =
+            json!(blocker_cards(view.hole, &view.board).expect("valid visible cards"));
         if view.board.len() == 5 {
             let board = evaluate(&view.board).expect("valid board");
             out["board_alone_makes"] = json!(CATEGORIES[board.0[0] as usize]);

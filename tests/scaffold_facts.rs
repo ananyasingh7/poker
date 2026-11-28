@@ -28,6 +28,7 @@ fn cards(list: &[&str]) -> Vec<Card> {
     list.iter().map(|s| card(s)).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_view(
     street: Street,
     hole: [&str; 2],

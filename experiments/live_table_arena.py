@@ -1095,8 +1095,13 @@ def build_facts(
     board_txt = cards_str(table.board) if table.board else "(none)"
     opponents = [s for i, s in enumerate(table.seats)
                  if i != seat_idx and not s.folded]
+    # Preserve exact 2-opponent HUD cap for single-human tables so prompts stay
+    # byte-identical to prior single-human 6-max runs; include all active
+    # opponents only when multiple human seats are seated at the table.
+    multi_human = sum(1 for s in table.seats if s.kind == "human") > 1
+    shown_opponents = opponents if multi_human else opponents[:2]
     villain_lines = []
-    for opp in opponents:
+    for opp in shown_opponents:
         vs = hud.stats(opp.name)
         villain_lines.append(
             f"  {opp.name}: VPIP {vs['vpip']:.0f}% PFR {vs['pfr']:.0f}% "
@@ -2429,7 +2434,21 @@ class Arena:
 
     # -- session results -----------------------------------------------------------
 
-    def session_summary(self, viewer_seat: Optional[int] = None) -> Dict[str, Any]:
+    def session_summary(
+        self,
+        viewer_seat: Optional[int] = None,
+        viewer_only: bool = False,
+    ) -> Dict[str, Any]:
+        """Build session standings and HUD summary.
+
+        Operator calls (``viewer_only=False``) include all human seats in
+        ``humans``, ``humans_hud``, ``players``, and ``seat_clock_timeouts``.
+        Player-facing HTTP exports pass ``viewer_only=True``, which scopes
+        those fields strictly to the authenticated ``viewer_seat`` (plus
+        Inkling in ``players``) so one human seat's export never exposes
+        another human participant's session P&L, all-in EV, HUD stats, or
+        shot-clock timeouts.
+        """
         bb = self.config.big_blind
         hands = max(1, self.hands_played)
 
@@ -2449,7 +2468,16 @@ class Arena:
             else self._validate_human_seat(viewer_seat)
         hero = self.table.seats[viewer_idx].name
         ink = self.table.seats[self.inkling_idx].name
-        human_names = [self.table.seats[i].name for i in self.human_indices]
+        if viewer_only:
+            human_names = [hero]
+            player_names = [hero, ink]
+            timeouts_total = self.seat_clock_timeouts.get(hero, 0)
+            timeouts_by_seat = {hero: timeouts_total}
+        else:
+            human_names = [self.table.seats[i].name for i in self.human_indices]
+            player_names = [s.name for s in self.table.seats]
+            timeouts_total = self.clock_timeouts
+            timeouts_by_seat = dict(self.seat_clock_timeouts)
         return _json_safe({
             "generated": datetime.now(timezone.utc).isoformat(),
             "format": "HUNL" if self.table.n() == 2 else "6-max",
@@ -2466,9 +2494,9 @@ class Arena:
             "inkling_hud": self.hud.stats(ink),
             "humans": {name: row(name) for name in human_names},
             "humans_hud": {name: self.hud.stats(name) for name in human_names},
-            "players": {s.name: row(s.name) for s in self.table.seats},
-            "clock_timeouts": self.clock_timeouts,
-            "seat_clock_timeouts": dict(self.seat_clock_timeouts),
+            "players": {name: row(name) for name in player_names},
+            "clock_timeouts": timeouts_total,
+            "seat_clock_timeouts": timeouts_by_seat,
             "seats": [s.name for s in self.table.seats],
         })
 
@@ -2677,7 +2705,9 @@ class Arena:
         viewer_seat: Optional[int] = None,
     ) -> str:
         """Render an export.  ``viewer_only`` is set for HTTP exports, which
-        must not reveal cards or policy the seated human is not entitled to."""
+        strictly isolate both unshown hole cards/policy and per-seat summary
+        standings/HUD/timeouts to ``viewer_seat`` (never exposing other human
+        participants' private cards or session P&L/HUD)."""
         with self.lock:
             return self._export_text(fmt, viewer_only, viewer_seat=viewer_seat)
 
@@ -2714,12 +2744,14 @@ class Arena:
                 for r in records)
         if fmt == "summary":
             summary = self.session_summary(
-                viewer_seat=idx if viewer_only else None)
+                viewer_seat=idx if viewer_only else None,
+                viewer_only=viewer_only,
+            )
             return json.dumps(summary, indent=2, sort_keys=True)
         if fmt == "report":
             if viewer_only:
                 return _render_report_markdown(
-                    self.session_summary(viewer_seat=idx))
+                    self.session_summary(viewer_seat=idx, viewer_only=True))
             out = Path(self.config.out_dir)
             _summary_path, report_path = write_summary_and_report(
                 out, self.session_summary())

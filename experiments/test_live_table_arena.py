@@ -2509,14 +2509,101 @@ class MultiHumanExportsAndEndToEndTests(unittest.TestCase):
                     self.assertEqual(status, 200)
                     summary = json.loads(summary_raw)
                     self.assertEqual(summary["hero_name"], viewer_name)
+                    self.assertEqual(set(summary["humans"]), {viewer_name})
+                    self.assertEqual(set(summary["humans_hud"]), {viewer_name})
                     self.assertEqual(
-                        set(summary["humans"]), {"Alice", "Bob", "Carol"})
+                        set(summary["players"]), {viewer_name, "Inkling"})
+                    self.assertEqual(
+                        set(summary["seat_clock_timeouts"]), {viewer_name})
 
                     status, report = _http(
                         base, "/api/export?format=report", token=tok)
                     self.assertEqual(status, 200)
-                    for player in ("Alice", "Bob", "Carol", "Inkling"):
-                        self.assertIn(f"| {player} |", report)
+                    self.assertIn(f"| {viewer_name} |", report)
+                    self.assertIn("| Inkling |", report)
+                    for other in ({"Alice", "Bob", "Carol"} - {viewer_name}):
+                        self.assertNotIn(f"| {other} |", report)
+
+            # Operator summary/report (viewer_only=False) includes all humans.
+            op_summary = arena.session_summary()
+            self.assertEqual(
+                set(op_summary["humans"]), {"Alice", "Bob", "Carol"})
+            self.assertEqual(
+                set(op_summary["humans_hud"]), {"Alice", "Bob", "Carol"})
+            self.assertEqual(
+                set(op_summary["seat_clock_timeouts"]),
+                {"Alice", "Bob", "Carol"})
+            paths = arena.export_session(tmp)
+            op_report = Path(paths["report"]).read_text(encoding="utf-8")
+            for player in ("Alice", "Bob", "Carol", "Inkling"):
+                self.assertIn(f"| {player} |", op_report)
+
+    def test_single_human_six_max_facts_byte_identical_to_main(self):
+        """Regression guard: single-human 6-max build_facts() keeps the 2-villain
+        HUD cap and stays byte-identical to main for the same seed, whereas
+        multi-human tables list all active opponents."""
+        import hashlib
+
+        seats = [
+            "human", "inkling", "tight", "loose_passive",
+            "lag", "calling_station",
+        ]
+        cfg = ArenaConfig(
+            seat_kinds=seats, seed=7,
+            endpoint="http://127.0.0.1:8000", model="inkling:free")
+        arena = Arena(cfg)
+        captured = []
+
+        def fake_chat(system, user):
+            captured.append(user)
+            return '{"action": "call", "amount": 0}', 1.0
+
+        arena.client.chat = fake_chat
+        drive_arena(arena, hands=3)
+
+        expected_first_prompt = (
+            "GAME: No-Limit Hold'em 50/100 | HAND #1 | STREET: preflop\n"
+            "YOUR HAND: 8d Qd | BOARD: (none)\n"
+            "MADE HAND: preflop | EQUITY(vs random): 0.51\n"
+            "POT: 1050 (10.5bb) | TO CALL: 300 (3.0bb) | POT ODDS: 4.5:1 "
+            "(call 300 to win 1350) | SPR: 9.5\n"
+            "YOUR STACK: 10000 (100.0bb) | ACTIVE OPPONENTS: 5 | "
+            "STREETS LEFT: 3\n"
+            "HUD you: VPIP 0% PFR 0% 3BET 0% CBET 0% WTSD 0% "
+            "RIVER-FOLD 0% AF n/a\n"
+            "HUD opponents:\n"
+            "  hero: VPIP 0% PFR 0% 3BET 0% AF None\n"
+            "  tight: VPIP 0% PFR 0% 3BET 0% AF None\n"
+            "LEGAL ACTIONS: fold, call 300, raise to 500-10000, all-in 10000\n"
+            "Decide your action. Reply with ONLY a JSON object like "
+            '{"action": "call", "amount": 0, "rationale": "..."}. '
+            "For bets/raises use the raise-to total amount in 'amount'; "
+            "use action 'fold', 'check', 'call', 'bet', 'raise' or 'allin'."
+        )
+        self.assertEqual(len(captured), 13)
+        self.assertEqual(captured[0], expected_first_prompt)
+        digest = hashlib.sha256(
+            "\n===PROMPT===\n".join(captured).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(
+            digest,
+            "d7a62f0fc189699ef2e3bfa7d9e0ba9d2a1b479ffba38a3f428a5fed5d71adb6",
+        )
+
+        # Multi-human 6-max includes all 5 active human seats in HUD opponents.
+        multi_arena = Arena(ArenaConfig(
+            human_seats=5, seed=7,
+            endpoint="http://127.0.0.1:8000", model="inkling:free"))
+        multi_arena.start_hand()
+        for idx in range(5):
+            turn = multi_arena.table.next_to_act()
+            if turn in multi_arena.seat_tokens:
+                multi_arena.apply_human_action(turn, "call")
+        facts_multi = arena_mod.build_facts(
+            multi_arena.table, multi_arena.inkling_idx,
+            multi_arena.hud, rng=random.Random(7))
+        for k in range(1, 6):
+            self.assertIn(f"  hero_{k}: VPIP ", facts_multi)
 
     def test_five_human_pokerstars_operator_export_and_chip_conservation(self):
         with tempfile.TemporaryDirectory() as tmp, \

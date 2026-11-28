@@ -92,8 +92,10 @@ def shuffled_deck(seed: int) -> list[int]:
 
 
 def reconstruct_holes(record: dict) -> dict[int, list[int]]:
-    """Deal hole cards exactly as `Hand::with_deck` does: two rounds, one card
-    per seat starting left of the button, popping from the deck's end."""
+    """Hole cards per seat: explicit `holes` when present (non-engine sources
+    such as the live arena), otherwise replayed from the record's seed."""
+    if record.get("holes") is not None:
+        return _explicit_holes(record)
     seed = record.get("seed")
     if seed is None:
         raise ExportError("record has no seed")
@@ -115,6 +117,25 @@ def reconstruct_holes(record: dict) -> dict[int, list[int]]:
             seat = (button + offset) % seats
             holes[seat][round_] = deck[len(deck) - 1 - drawn]
             drawn += 1
+    return holes
+
+
+def _explicit_holes(record: dict) -> dict[int, list[int]]:
+    """Validate and return the record's explicit per-seat hole cards."""
+    stacks = record.get("initial_stacks")
+    if not isinstance(stacks, list) or not 2 <= len(stacks) <= 6:
+        raise ExportError("initial_stacks must list 2..6 seats")
+    listed = record["holes"]
+    if not isinstance(listed, list) or len(listed) != len(stacks):
+        raise ExportError("holes must give one entry per seat")
+    holes: dict[int, list[int]] = {}
+    for seat, pair in enumerate(listed):
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ExportError(f"holes for seat {seat} must be two card codes")
+        for card in pair:
+            if not isinstance(card, int) or not 0 <= card <= 51:
+                raise ExportError(f"bad hole card {card!r} for seat {seat}")
+        holes[seat] = [int(pair[0]), int(pair[1])]
     return holes
 
 
@@ -239,6 +260,7 @@ class Exporter:
         table: str = DEFAULT_TABLE,
         date: str = DEFAULT_DATE,
         redact: bool = False,
+        seat_names: list[str] | None = None,
     ) -> None:
         if hero_seat < 0:
             raise ExportError("hero seat must be >= 0")
@@ -246,6 +268,8 @@ class Exporter:
         self.hero_seat = hero_seat
         self.table = table
         self.redact = redact
+        # Optional display names per seat index; default is Player<N>.
+        self.seat_names = list(seat_names) if seat_names else None
         self._date_base = self._parse_date(date)
         self._raw_date = date if self._date_base is None else None
         display_sb, display_bb = self._parse_blinds(blinds)
@@ -280,7 +304,11 @@ class Exporter:
         return "\n\n".join("\n".join(block) for block in blocks) + ("\n" if blocks else "")
 
     def _name(self, seat: int) -> str:
-        return self.hero if seat == self.hero_seat else f"Player{seat + 1}"
+        if seat == self.hero_seat:
+            return self.hero
+        if self.seat_names is not None and seat < len(self.seat_names):
+            return self.seat_names[seat]
+        return f"Player{seat + 1}"
 
     def _money(self, chips: int, record: dict) -> str:
         """Chips to '$X.XX', scaled so the record's big blind prints as the
@@ -308,7 +336,14 @@ class Exporter:
             bb = Decimal(int(big)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         return f"${sb}/${bb}"
 
-    def _timestamp(self, index: int) -> str:
+    def _timestamp(self, index: int, record: dict | None = None) -> str:
+        # A record's own timestamp (e.g. a live session hand) wins over the
+        # synthetic base date, which is only used for engine replay records.
+        own = (record or {}).get("timestamp")
+        if own:
+            own_date = self._parse_date(str(own).removesuffix(" ET"))
+            if own_date is not None:
+                return f"{own_date.strftime('%Y/%m/%d %H:%M:%S')} ET"
         if self._raw_date is not None:
             return f"{self._raw_date} ET"
         moment = self._date_base + timedelta(seconds=index)
@@ -320,9 +355,12 @@ class Exporter:
         if self.hero_seat >= seats:
             raise ExportError(f"hero seat {self.hero_seat} out of range for {seats} seats")
         holes = reconstruct_holes(record)
+        hand_id = record.get("hand_id", record.get("seed"))
+        if hand_id is None:
+            raise ExportError("record needs a hand_id or seed")
         lines = [
-            f"PokerStars Hand #{record['seed']}: Hold'em No Limit "
-            f"({self._blinds_header(record)} USD) - {self._timestamp(index)}",
+            f"PokerStars Hand #{hand_id}: Hold'em No Limit "
+            f"({self._blinds_header(record)} USD) - {self._timestamp(index, record)}",
             f"Table '{self.table}' {seats}-max Seat #{record['button'] + 1} is the button",
         ]
         for seat in range(seats):

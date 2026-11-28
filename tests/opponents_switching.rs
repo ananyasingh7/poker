@@ -727,6 +727,7 @@ fn legal_actions_and_configs_hold_across_all_edge_cases() {
     assert_eq!(spec.label(), "station->adaptive_bot@40+20");
     assert!(spec.describe().contains("40"));
     let seat_spec = SeatSpec::Switching(spec);
+    assert!(seat_spec.validate().is_ok());
     let json = serde_json::to_string(&seat_spec).unwrap();
     let decoded: SeatSpec = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, seat_spec);

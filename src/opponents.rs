@@ -725,6 +725,9 @@ impl SwitchConfig {
         self.transition_hands = transition_hands;
         self
     }
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// Probability in `[0.0, 1.0]` of playing the second profile at 0-based `hand_index`.
     pub fn second_probability(&self, hand_index: usize) -> f64 {
         if hand_index < self.switch_hand {
@@ -1235,6 +1238,9 @@ impl AdaptiveBot {
 
     fn choose(&mut self, v: &PlayerView) -> Result<Action, String> {
         let legal = v.legal.as_ref().ok_or("not acting")?;
+        if v.seat >= v.players.len() {
+            return Err("invalid seat".into());
+        }
         let action = if v.street == Street::Preflop || v.board.len() < 3 {
             self.choose_preflop(v, legal)
         } else {
@@ -1481,8 +1487,11 @@ impl AdaptiveBot {
             }
             let defend_thresh = (if cold { 86 } else { 75 }) + loose_3bettor_adj + tightness;
             let set_mine_3bet = !cold && is_pair && strength >= 65 && to_call * 9 <= effective;
+            let pot_odds_call = !cold && to_call * 4 <= v.pot && strength >= 48 + tightness;
             if !legal.check
-                && ((strength >= defend_thresh && to_call * 3 <= effective) || set_mine_3bet)
+                && ((strength >= defend_thresh && to_call * 3 <= effective)
+                    || set_mine_3bet
+                    || pot_odds_call)
             {
                 return Action::Call;
             }
@@ -2068,6 +2077,15 @@ impl Archetype {
             Self::GtoProxy { seed } => Box::new(GtoProxyBot::new(*seed)),
         }
     }
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Seat(b) if !(0.0..=0.5).contains(&b.mixing) => {
+                Err("seat_bot.mixing must be between 0 and 0.5".into())
+            }
+            Self::AdaptiveBot(cfg) => cfg.validate(),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Serializable specification for a [`SwitchingBot`] seat in experiment manifests or CLI configs.
@@ -2167,6 +2185,11 @@ impl SwitchingSpec {
     pub fn agent(&self) -> Box<dyn Agent> {
         Box::new(self.build())
     }
+    pub fn validate(&self) -> Result<(), String> {
+        self.first.validate()?;
+        self.second.validate()?;
+        self.config.validate()
+    }
 }
 
 /// Unified seat specification supporting both static [`Archetype`] seats and mid-session
@@ -2188,6 +2211,12 @@ impl SeatSpec {
         match self {
             Self::Static(a) => a.agent(),
             Self::Switching(s) => s.agent(),
+        }
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Static(a) => a.validate(),
+            Self::Switching(s) => s.validate(),
         }
     }
 }

@@ -43,6 +43,10 @@ Stochastic play (opt-in; default stays deterministic at temperature 0)::
 Human shot clock (default 30s, 0 disables) and operator PokerStars export::
     python experiments/live_table_arena.py --shot-clock-secs 30 \\
         --export-pokerstars results/live_arena/hands.txt
+Multi-human elite table (distinct private token URL per human seat)::
+    python experiments/live_table_arena.py --ui web --human-seats 5
+    python experiments/live_table_arena.py --ui web \\
+        --seats human,inkling,human,tight,lag,calling_station --human-seats 0,2
 """
 
 from __future__ import annotations
@@ -110,6 +114,8 @@ __all__ = [
     "Arena",
     "build_web_server",
     "parse_cli_action",
+    "parse_human_seats",
+    "parse_human_seat_indices",
     "parse_shot_clock",
     "read_hero_line",
     "build_arg_parser",
@@ -1089,8 +1095,13 @@ def build_facts(
     board_txt = cards_str(table.board) if table.board else "(none)"
     opponents = [s for i, s in enumerate(table.seats)
                  if i != seat_idx and not s.folded]
+    # Preserve exact 2-opponent HUD cap for single-human tables so prompts stay
+    # byte-identical to prior single-human 6-max runs; include all active
+    # opponents only when multiple human seats are seated at the table.
+    multi_human = sum(1 for s in table.seats if s.kind == "human") > 1
+    shown_opponents = opponents if multi_human else opponents[:2]
     villain_lines = []
-    for opp in opponents[:2]:
+    for opp in shown_opponents:
         vs = hud.stats(opp.name)
         villain_lines.append(
             f"  {opp.name}: VPIP {vs['vpip']:.0f}% PFR {vs['pfr']:.0f}% "
@@ -1600,13 +1611,22 @@ def hand_to_pokerstars(
         f"Table 'Arena {record['hand_number']}' 6-max Seat #"
         f"{record.get('button_seat', 0) + 1} is the button",
     ]
-    for i, seat in enumerate(record.get("seats", [])):
+    seats_list = record.get("seats", [])
+    for i, seat in enumerate(seats_list):
         lines.append(f"Seat {i + 1}: {seat['name']} "
                      f"({dollars(seat['start_stack'])} in chips)")
-    lines.append(f"{record.get('seats', [{}])[record.get('button_seat', 0)]['name']}"
-                 f" posts small blind {dollars(record.get('sb_amount', 0))}")
-    lines.append(f"{record.get('seats', [{}])[(record.get('button_seat', 0) + 1) % len(record.get('seats', [1]))]['name']}"
-                 f" posts big blind {dollars(record.get('bb_amount', 0))}")
+    n_seats = len(seats_list) or 1
+    btn = record.get("button_seat", 0)
+    default_sb_idx = btn if n_seats == 2 else (btn + 1) % n_seats
+    default_bb_idx = (default_sb_idx + 1) % n_seats
+    sb_name = record.get("sb_name") or (
+        seats_list[default_sb_idx]["name"] if seats_list else "")
+    bb_name = record.get("bb_name") or (
+        seats_list[default_bb_idx]["name"] if seats_list else "")
+    lines.append(f"{sb_name} posts small blind "
+                 f"{dollars(record.get('sb_amount', 0))}")
+    lines.append(f"{bb_name} posts big blind "
+                 f"{dollars(record.get('bb_amount', 0))}")
     hole_shown = False
     for event in record.get("actions", []):
         street = event.get("street")
@@ -1739,20 +1759,31 @@ def hand_to_evaluator_record(
     }
 
 
-def write_summary_and_report(
-    out_dir: str | Path,
-    summary: Dict[str, Any],
-) -> Tuple[Path, Path]:
-    """Write ``summary.json`` and a human-readable ``report.md``."""
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    summary_path = out / "summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n",
-                            encoding="utf-8")
+def _render_report_markdown(summary: Dict[str, Any]) -> str:
+    """Render the post-match evaluation report as Markdown."""
     fmt_name = str(summary.get("format", "No-Limit Hold'em"))
     hero = summary.get("hero", {})
     ink = summary.get("inkling", {})
     istats = ink.get("stats", {})
+    humans = summary.get("humans")
+    humans_hud = summary.get("humans_hud")
+    if isinstance(humans, dict) and len(humans) > 1:
+        stack_rows = [(name, row) for name, row in humans.items()]
+        stack_rows.append((summary.get("inkling_name", "Inkling"), ink))
+    else:
+        hero_label = str(summary.get("hero_name", "hero"))
+        ink_label = str(summary.get("inkling_name", "Inkling"))
+        stack_rows = [(hero_label, hero), (ink_label, ink)]
+    if isinstance(humans_hud, dict) and len(humans_hud) > 1:
+        hud_rows = [(name, st) for name, st in humans_hud.items()]
+        hud_rows.append((summary.get("inkling_name", "Inkling"),
+                         summary.get("inkling_hud", {})))
+    else:
+        hero_label = str(summary.get("hero_name", "hero"))
+        ink_label = str(summary.get("inkling_name", "Inkling"))
+        hud_rows = [(hero_label, summary.get("hero_hud", {})),
+                    (ink_label, summary.get("inkling_hud", {}))]
+
     lines = [
         "# Live Arena Elite Evaluation Report",
         "",
@@ -1767,7 +1798,7 @@ def write_summary_and_report(
         "| Player | Net (bb) | bb/100 | All-in EV (bb) | Luck-adj bb/100 |",
         "|---|---|---|---|---|",
     ]
-    for name, row in (("hero", hero), ("Inkling", ink)):
+    for name, row in stack_rows:
         lines.append(
             f"| {name} | {row.get('net_bb', 0.0):+.1f} | "
             f"{row.get('bb_per_100', 0.0):+.2f} | "
@@ -1790,8 +1821,7 @@ def write_summary_and_report(
         "| Player | VPIP | PFR | 3-bet | C-bet | WTSD | River fold-to-bet | AF |",
         "|---|---|---|---|---|---|---|---|",
     ]
-    for label, st in (("hero", summary.get("hero_hud", {})),
-                      ("Inkling", summary.get("inkling_hud", {}))):
+    for label, st in hud_rows:
         af = st.get("af")
         af_txt = f"{af}" if af is not None else "n/a"
         lines.append(
@@ -1810,8 +1840,21 @@ def write_summary_and_report(
         "external solver / GTO review.",
         "",
     ]
+    return "\n".join(lines)
+
+
+def write_summary_and_report(
+    out_dir: str | Path,
+    summary: Dict[str, Any],
+) -> Tuple[Path, Path]:
+    """Write ``summary.json`` and a human-readable ``report.md``."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    summary_path = out / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n",
+                            encoding="utf-8")
     report_path = out / "report.md"
-    report_path.write_text("\n".join(lines), encoding="utf-8")
+    report_path.write_text(_render_report_markdown(summary), encoding="utf-8")
     return summary_path, report_path
 
 
@@ -1819,9 +1862,197 @@ def write_summary_and_report(
 # Arena: match orchestration
 # ---------------------------------------------------------------------------
 
+class _DefaultSeatKinds(list):
+    """Sentinel list marking that ``seat_kinds`` was not explicitly passed."""
+
+
+def _is_human_spec(spec: str) -> bool:
+    head = spec.strip().split(":", 1)[0].strip().lower()
+    return head == "human"
+
+
+def _resolve_seat_kinds(
+    seat_kinds: Sequence[str],
+    human_seats: Optional[int | Sequence[int]],
+    explicit_seat_kinds: bool,
+) -> List[str]:
+    """Resolve ``seat_kinds`` combined with optional ``human_seats``."""
+    raw = [str(k).strip() for k in seat_kinds if str(k).strip()]
+    if human_seats is None:
+        return raw
+    if isinstance(human_seats, bool):
+        raise ValueError(
+            "human_seats must be a count in 1..5 or a sequence of seat indices")
+    if isinstance(human_seats, int):
+        count = human_seats
+        if not 1 <= count <= 5:
+            raise ValueError(
+                f"human_seats count must be in 1..5, got {count}")
+        if not explicit_seat_kinds:
+            resolved = ["human"] * count + ["inkling"]
+        else:
+            human_pos = [i for i, k in enumerate(raw) if _is_human_spec(k)]
+            if len(human_pos) == count:
+                resolved = list(raw)
+            elif len(human_pos) == 0:
+                resolved = ["human"] * count + list(raw)
+            elif len(human_pos) == 1:
+                pos = human_pos[0]
+                resolved = list(raw[:pos]) + ["human"] * count + list(raw[pos + 1:])
+            else:
+                raise ValueError(
+                    f"human_seats={count} conflicts with {len(human_pos)} "
+                    f"human seats in seat_kinds")
+        if not 2 <= len(resolved) <= 6:
+            raise ValueError(
+                f"table needs 2-6 seats, got {len(resolved)} seats")
+        return resolved
+    if isinstance(human_seats, (str, bytes)) or not isinstance(
+            human_seats, Sequence):
+        raise ValueError(
+            f"bad human_seats {human_seats!r}: expected int 1..5 or indices")
+    indices: List[int] = []
+    for item in human_seats:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(f"seat index must be an int, got {item!r}")
+        indices.append(int(item))
+    if not 1 <= len(indices) <= 5:
+        raise ValueError("human_seats indices must select 1..5 seats")
+    if len(set(indices)) != len(indices):
+        raise ValueError(f"duplicate seat indices in {indices!r}")
+    if any(i < 0 or i > 5 for i in indices):
+        raise ValueError(f"seat indices must be in 0..5, got {indices!r}")
+    idx_set = set(indices)
+    if not explicit_seat_kinds:
+        total = max(max(indices) + 1, len(indices) + 1)
+        resolved = []
+        placed_inkling = False
+        bot_idx = 0
+        for i in range(total):
+            if i in idx_set:
+                resolved.append("human")
+            elif not placed_inkling:
+                resolved.append("inkling")
+                placed_inkling = True
+            else:
+                resolved.append(PERSONALITIES[bot_idx % len(PERSONALITIES)])
+                bot_idx += 1
+        return resolved
+    if not 2 <= len(raw) <= 6:
+        raise ValueError(f"table needs 2-6 seats, got {len(raw)} seats")
+    for idx in indices:
+        if idx >= len(raw):
+            raise ValueError(
+                f"human seat index {idx} out of range for {len(raw)} seats")
+        if not _is_human_spec(raw[idx]):
+            raise ValueError(
+                f"seat {idx} is non-human ({raw[idx]!r}); cannot overwrite "
+                f"with human")
+    for j, spec in enumerate(raw):
+        if _is_human_spec(spec) and j not in idx_set:
+            raise ValueError(
+                f"seat {j} is marked human in seat_kinds but omitted from "
+                f"human_seats {indices!r}")
+    return list(raw)
+
+
+def _validate_seat_name(name: str) -> str:
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("seat name must not be empty")
+    if ":" in cleaned or "\n" in cleaned or "\r" in cleaned:
+        raise ValueError(f"invalid characters in seat name {name!r}")
+    return cleaned
+
+
+def _build_seats(config: ArenaConfig) -> List[Seat]:
+    """Construct validated, uniquely-named :class:`Seat` objects."""
+    parsed: List[Tuple[str, Optional[str], Optional[str]]] = []
+    for raw_spec in config.seat_kinds:
+        spec = raw_spec.strip()
+        if ":" in spec:
+            head, custom_name = spec.split(":", 1)
+            kind = head.strip().lower()
+            explicit_name: Optional[str] = _validate_seat_name(custom_name)
+        else:
+            kind = spec.lower()
+            explicit_name = None
+        if kind == "human":
+            parsed.append(("human", explicit_name, None))
+        elif kind == "inkling":
+            parsed.append(("inkling", explicit_name, None))
+        elif kind in PERSONALITIES:
+            parsed.append(("scripted", explicit_name, kind))
+        else:
+            raise ValueError(f"unknown seat kind {raw_spec.strip()!r}")
+
+    num_humans = sum(1 for k, _, _ in parsed if k == "human")
+    num_inklings = sum(1 for k, _, _ in parsed if k == "inkling")
+    if num_inklings == 0:
+        raise ValueError("an inkling seat is required")
+    if num_humans == 0:
+        raise ValueError("a human seat is required")
+    if config.human_names is not None:
+        if len(config.human_names) != num_humans:
+            raise ValueError(
+                f"human_names has {len(config.human_names)} entries for "
+                f"{num_humans} human seats")
+
+    script_totals: Dict[str, int] = defaultdict(int)
+    for k, _, script in parsed:
+        if k == "scripted" and script is not None:
+            script_totals[script] += 1
+
+    human_ord = 0
+    inkling_ord = 0
+    script_ord: Dict[str, int] = defaultdict(int)
+    seats: List[Seat] = []
+    for k, explicit_name, script in parsed:
+        if k == "human":
+            if config.human_names is not None:
+                name = _validate_seat_name(config.human_names[human_ord])
+            elif explicit_name is not None:
+                name = explicit_name
+            elif num_humans == 1:
+                name = _validate_seat_name(config.hero_name)
+            else:
+                name = _validate_seat_name(
+                    f"{config.hero_name}_{human_ord + 1}")
+            human_ord += 1
+            seats.append(Seat(name=name, kind="human"))
+        elif k == "inkling":
+            if explicit_name is not None:
+                name = explicit_name
+            elif num_inklings == 1:
+                name = _validate_seat_name(config.inkling_name)
+            else:
+                name = _validate_seat_name(
+                    f"{config.inkling_name}_{inkling_ord + 1}")
+            inkling_ord += 1
+            seats.append(Seat(name=name, kind="inkling"))
+        else:
+            assert script is not None
+            script_ord[script] += 1
+            if explicit_name is not None:
+                name = explicit_name
+            elif script_totals[script] == 1:
+                name = script
+            else:
+                name = f"{script}_{script_ord[script]}"
+            seats.append(Seat(name=name, kind="scripted", script=script))
+
+    names = [s.name for s in seats]
+    if len(set(names)) != len(names):
+        raise ValueError(f"duplicate seat names are not allowed: {names!r}")
+    return seats
+
+
 @dataclass
 class ArenaConfig:
-    seat_kinds: List[str] = field(default_factory=lambda: ["human", "inkling"])
+    seat_kinds: List[str] = field(
+        default_factory=lambda: _DefaultSeatKinds(["human", "inkling"]))
+    human_seats: Optional[int | Sequence[int]] = None
+    human_names: Optional[List[str]] = None
     small_blind: int = 50
     big_blind: int = 100
     starting_stack: int = 10000
@@ -1839,9 +2070,15 @@ class ArenaConfig:
     mixed_strategy: bool = False
     # Human action clock in seconds; 0 disables it.
     shot_clock_secs: float = 30.0
-    # Bearer token for the human seat. None means no token check (library and
-    # test use only); the CLI always supplies one.
+    # Bearer token for single-human mode (backward compatible) or explicit
+    # per-seat tokens for multi-human tables.
     seat_token: Optional[str] = None
+    seat_tokens: Optional[Dict[int | str, str] | Sequence[str]] = None
+
+    def __post_init__(self) -> None:
+        explicit = not isinstance(self.seat_kinds, _DefaultSeatKinds)
+        self.seat_kinds = _resolve_seat_kinds(
+            self.seat_kinds, self.human_seats, explicit_seat_kinds=explicit)
 
 
 def _json_safe(obj: Any) -> Any:
@@ -1855,8 +2092,81 @@ def _json_safe(obj: Any) -> Any:
     return obj
 
 
+def _match_seat_token(
+    supplied: Optional[str],
+    token_map: Dict[int, str],
+) -> Optional[int]:
+    """Constant-time lookup of a bearer token across all human seats."""
+    if not supplied:
+        return None
+    supplied_bytes = supplied.encode("utf-8")
+    matched: Optional[int] = None
+    for seat_idx, expected in token_map.items():
+        if hmac.compare_digest(supplied_bytes, expected.encode("utf-8")):
+            matched = seat_idx
+    return matched
+
+
+def _generate_unique_token(used: set) -> str:
+    while True:
+        tok = secrets.token_urlsafe(24)
+        if tok not in used:
+            used.add(tok)
+            return tok
+
+
+def _normalize_seat_tokens(
+    seats: Sequence[Seat],
+    human_indices: Sequence[int],
+    seat_tokens: Dict[int | str, str] | Sequence[str],
+) -> Dict[int, str]:
+    """Validate an explicit per-seat token mapping or sequence."""
+    name_to_idx = {seats[i].name: i for i in human_indices}
+    human_set = set(human_indices)
+    out: Dict[int, str] = {}
+    used: set = set()
+    if isinstance(seat_tokens, dict):
+        for key, raw_tok in seat_tokens.items():
+            if isinstance(key, int) and not isinstance(key, bool):
+                if key not in human_set:
+                    raise ValueError(f"seat {key} is not a human seat")
+                idx = key
+            elif isinstance(key, str) and key in name_to_idx:
+                idx = name_to_idx[key]
+            else:
+                raise ValueError(f"unknown human seat {key!r} in seat_tokens")
+            if not isinstance(raw_tok, str) or not raw_tok.strip():
+                raise ValueError(f"empty token for seat {key!r}")
+            tok = raw_tok.strip()
+            if idx in out:
+                raise ValueError(f"duplicate token entry for seat {idx}")
+            out[idx] = tok
+            used.add(tok)
+        for idx in human_indices:
+            if idx not in out:
+                out[idx] = _generate_unique_token(used)
+    elif isinstance(seat_tokens, Sequence) and not isinstance(
+            seat_tokens, (str, bytes)):
+        if len(seat_tokens) != len(human_indices):
+            raise ValueError(
+                f"seat_tokens has {len(seat_tokens)} entries for "
+                f"{len(human_indices)} human seats")
+        for idx, raw_tok in zip(human_indices, seat_tokens):
+            if not isinstance(raw_tok, str) or not raw_tok.strip():
+                raise ValueError("seat token must be a non-empty string")
+            tok = raw_tok.strip()
+            out[idx] = tok
+            used.add(tok)
+    else:
+        raise ValueError(
+            "seat_tokens must be a dict or sequence of non-empty strings")
+    if len(set(out.values())) != len(out):
+        raise ValueError("duplicate seat tokens are not allowed")
+    return out
+
+
 class Arena:
-    """Runs a live human-vs-Inkling match and records all telemetry."""
+    """Runs a live single- or multi-human vs Inkling match with telemetry."""
 
     def __init__(
         self,
@@ -1869,27 +2179,9 @@ class Arena:
         # Serialises web requests: the HTTP server is threaded, and every
         # state mutation or read goes through this lock.
         self.lock = threading.RLock()
-        self.hero_token = config.seat_token or secrets.token_urlsafe(24)
-        self._clock_key: Optional[Tuple[int, int]] = None
-        self._clock_started: Optional[float] = None
-        self.clock_timeouts = 0
         self.rng = random.Random(config.seed) if config.seed is not None \
             else random.Random()
-        seats: List[Seat] = []
-        for kind in config.seat_kinds:
-            kind = kind.strip().lower()
-            if kind == "human":
-                seats.append(Seat(name=config.hero_name, kind="human"))
-            elif kind == "inkling":
-                seats.append(Seat(name=config.inkling_name, kind="inkling"))
-            elif kind in PERSONALITIES:
-                seats.append(Seat(name=kind, kind="scripted", script=kind))
-            else:
-                raise ValueError(f"unknown seat kind {kind!r}")
-        if not any(s.kind == "inkling" for s in seats):
-            raise ValueError("an inkling seat is required")
-        if not any(s.kind == "human" for s in seats):
-            raise ValueError("a human seat is required")
+        seats = _build_seats(config)
         self.table = Table(
             seats, small_blind=config.small_blind,
             big_blind=config.big_blind, starting_stack=config.starting_stack,
@@ -1905,15 +2197,62 @@ class Arena:
             i: make_scripted_opponent(
                 s.script, rng=random.Random((config.seed or 0) + i))
             for i, s in enumerate(seats) if s.kind == "scripted"}
-        self.hero_idx = next(i for i, s in enumerate(seats) if s.kind == "human")
-        self.inkling_idx = next(i for i, s in enumerate(seats)
-                                if s.kind == "inkling")
+        self.human_indices: List[int] = [
+            i for i, s in enumerate(seats) if s.kind == "human"]
+        self.inkling_indices: List[int] = [
+            i for i, s in enumerate(seats) if s.kind == "inkling"]
+        self.hero_idx = self.human_indices[0]
+        self.inkling_idx = self.inkling_indices[0]
+        if config.seat_tokens is not None:
+            self.seat_tokens = _normalize_seat_tokens(
+                seats, self.human_indices, config.seat_tokens)
+        else:
+            used: set = set()
+            tokens: Dict[int, str] = {}
+            for k, idx in enumerate(self.human_indices):
+                if k == 0 and config.seat_token is not None:
+                    if not config.seat_token.strip():
+                        raise ValueError("seat_token must not be empty")
+                    tok = config.seat_token.strip()
+                    used.add(tok)
+                    tokens[idx] = tok
+                else:
+                    tokens[idx] = _generate_unique_token(used)
+            self.seat_tokens = tokens
+        self.hero_token = self.seat_tokens[self.hero_idx]
+        self._seat_clocks: Dict[int, Dict[str, Any]] = {
+            i: {"key": None, "started": None} for i in self.human_indices}
+        self.clock_timeouts = 0
+        self.seat_clock_timeouts: Dict[str, int] = {
+            seats[i].name: 0 for i in self.human_indices}
         self.hands_played = 0
         self.hand_records: List[Dict[str, Any]] = []
         self.start_stacks: Dict[str, int] = {}
         self.allin_ev: Dict[str, float] = defaultdict(float)
         self.logger: Optional[JSONLHandLogger] = None
         self.current_record: Optional[Dict[str, Any]] = None
+
+    # -- seat / token lookup ---------------------------------------------------
+
+    def _validate_human_seat(self, seat_idx: int) -> int:
+        if isinstance(seat_idx, bool) or not isinstance(seat_idx, int) \
+                or seat_idx not in self.seat_tokens:
+            raise ValueError(f"seat {seat_idx!r} is not a human seat")
+        return seat_idx
+
+    def token_for_seat(self, seat: int | str) -> str:
+        """Return the cryptographic bearer token for a human seat."""
+        if isinstance(seat, int) and not isinstance(seat, bool):
+            return self.seat_tokens[self._validate_human_seat(seat)]
+        if isinstance(seat, str):
+            for idx in self.human_indices:
+                if self.table.seats[idx].name == seat:
+                    return self.seat_tokens[idx]
+        raise ValueError(f"unknown human seat {seat!r}")
+
+    def seat_for_token(self, token: Optional[str]) -> Optional[int]:
+        """Constant-time resolution of a seat token -> human seat index."""
+        return _match_seat_token(token, self.seat_tokens)
 
     # -- logging ---------------------------------------------------------------
 
@@ -1924,6 +2263,7 @@ class Arena:
 
     def start_hand(self) -> None:
         self.table.start_hand()
+        self._sync_clock()
         self.start_stacks = {s.name: s.start_stack for s in self.table.seats}
         self.current_record = {
             "hand_number": self.table.hand_number,
@@ -1977,16 +2317,37 @@ class Arena:
                 "street": self.table.street,
                 "board": cards_str(self.table.board)})
 
-    def apply_hero_action(self, action: str, amount: Optional[int] = None) -> None:
-        """Apply the human's action at the hero's turn."""
+    def apply_human_action(
+        self,
+        seat_idx: int,
+        action: str,
+        amount: Optional[int] = None,
+    ) -> None:
+        """Apply a validated human seat's action when it is that seat's turn."""
+        if isinstance(seat_idx, bool) or not isinstance(seat_idx, int) \
+                or seat_idx not in self.seat_tokens:
+            raise LegalActionError(f"seat {seat_idx!r} is not a human seat")
         turn = self.table.next_to_act()
-        if turn != self.hero_idx:
-            raise LegalActionError("not the hero's turn")
+        if turn != seat_idx:
+            if len(self.human_indices) == 1 and seat_idx == self.hero_idx:
+                raise LegalActionError("not the hero's turn")
+            raise LegalActionError(
+                f"not {self.table.seats[seat_idx].name}'s turn")
         self.table.apply_action(turn, action, amount)
         self._capture_boards()
         if self.table.hand_over:
             self._finish_hand()
         self._sync_clock()
+
+    def apply_hero_action(
+        self,
+        action: str,
+        amount: Optional[int] = None,
+        seat_idx: Optional[int] = None,
+    ) -> None:
+        """Apply a human action (defaults to ``hero_idx`` for single-human)."""
+        target = self.hero_idx if seat_idx is None else seat_idx
+        self.apply_human_action(target, action, amount)
 
     def _record_decision(self, decision: DecisionRecord) -> None:
         record = self.current_record
@@ -2073,7 +2434,21 @@ class Arena:
 
     # -- session results -----------------------------------------------------------
 
-    def session_summary(self) -> Dict[str, Any]:
+    def session_summary(
+        self,
+        viewer_seat: Optional[int] = None,
+        viewer_only: bool = False,
+    ) -> Dict[str, Any]:
+        """Build session standings and HUD summary.
+
+        Operator calls (``viewer_only=False``) include all human seats in
+        ``humans``, ``humans_hud``, ``players``, and ``seat_clock_timeouts``.
+        Player-facing HTTP exports pass ``viewer_only=True``, which scopes
+        those fields strictly to the authenticated ``viewer_seat`` (plus
+        Inkling in ``players``) so one human seat's export never exposes
+        another human participant's session P&L, all-in EV, HUD stats, or
+        shot-clock timeouts.
+        """
         bb = self.config.big_blind
         hands = max(1, self.hands_played)
 
@@ -2089,8 +2464,20 @@ class Arena:
                 "luck_adj_bb_per_100": round(ev_bb / hands * 100, 2),
             }
 
-        hero = self.table.seats[self.hero_idx].name
+        viewer_idx = self.hero_idx if viewer_seat is None \
+            else self._validate_human_seat(viewer_seat)
+        hero = self.table.seats[viewer_idx].name
         ink = self.table.seats[self.inkling_idx].name
+        if viewer_only:
+            human_names = [hero]
+            player_names = [hero, ink]
+            timeouts_total = self.seat_clock_timeouts.get(hero, 0)
+            timeouts_by_seat = {hero: timeouts_total}
+        else:
+            human_names = [self.table.seats[i].name for i in self.human_indices]
+            player_names = [s.name for s in self.table.seats]
+            timeouts_total = self.clock_timeouts
+            timeouts_by_seat = dict(self.seat_clock_timeouts)
         return _json_safe({
             "generated": datetime.now(timezone.utc).isoformat(),
             "format": "HUNL" if self.table.n() == 2 else "6-max",
@@ -2099,10 +2486,17 @@ class Arena:
             "big_blind": bb,
             "stack_mode": self.config.stack_mode,
             "hands": self.hands_played,
+            "hero_name": hero,
+            "inkling_name": ink,
             "hero": row(hero),
             "inkling": dict(row(ink), stats=self.client.stats.summary()),
             "hero_hud": self.hud.stats(hero),
             "inkling_hud": self.hud.stats(ink),
+            "humans": {name: row(name) for name in human_names},
+            "humans_hud": {name: self.hud.stats(name) for name in human_names},
+            "players": {name: row(name) for name in player_names},
+            "clock_timeouts": timeouts_total,
+            "seat_clock_timeouts": timeouts_by_seat,
             "seats": [s.name for s in self.table.seats],
         })
 
@@ -2122,11 +2516,12 @@ class Arena:
     # -- interactive helpers -------------------------------------------------
 
     def play_until_human_or_end(self) -> None:
-        """Drive scripted/inkling seats until the hero must act or hand ends."""
+        """Drive scripted/inkling seats until any human seat must act or hand ends."""
         try:
             guard = 0
             while not self.table.hand_over:
-                if self.table.next_to_act() == self.hero_idx:
+                turn = self.table.next_to_act()
+                if turn is None or self.table.seats[turn].kind == "human":
                     return
                 changed = self.step()
                 guard += 1
@@ -2142,70 +2537,115 @@ class Arena:
         self.start_hand()
         self.play_until_human_or_end()
 
-    # -- human shot clock ------------------------------------------------------
+    # -- human shot clock (independent per human seat) -------------------------
 
     def _sync_clock(self) -> None:
-        """Start the hero's clock when a new hero decision point appears.
+        """Start the acting human seat's clock at each new decision point.
 
-        Keyed on (hand, history length): reconnecting or re-polling never
-        restarts the clock, but every new decision point gets a fresh one.
+        Keyed per seat on ``(hand_number, seat_idx, len(history))``: polling or
+        reconnecting never resets an active clock, another seat polling never
+        disturbs it, and every new decision point gets a fresh shot clock.
         """
         turn = None if self.table.hand_over else self.table.next_to_act()
-        if turn != self.hero_idx:
-            self._clock_key = None
-            self._clock_started = None
-            return
-        key = (self.table.hand_number, len(self.table.history))
-        if key != self._clock_key:
-            self._clock_key = key
-            self._clock_started = self.clock()
+        for h_idx in self.human_indices:
+            if turn == h_idx:
+                key = (self.table.hand_number, h_idx, len(self.table.history))
+                if self._seat_clocks[h_idx]["key"] != key:
+                    self._seat_clocks[h_idx] = {
+                        "key": key,
+                        "started": self.clock(),
+                    }
+            else:
+                self._seat_clocks[h_idx] = {"key": None, "started": None}
 
-    def clock_remaining(self) -> Optional[float]:
-        """Seconds left on the hero's shot clock, or None when not running."""
+    def clock_remaining(self, seat_idx: Optional[int] = None) -> Optional[float]:
+        """Seconds left on a human seat's shot clock, or None when idle.
+
+        When ``seat_idx`` is omitted, returns the remaining clock for whichever
+        human seat is currently to act (or None if no human clock is running).
+        """
         self._sync_clock()
-        if self.config.shot_clock_secs <= 0 or self._clock_started is None:
+        if self.config.shot_clock_secs <= 0:
             return None
-        elapsed = self.clock() - self._clock_started
+        if seat_idx is None:
+            turn = None if self.table.hand_over else self.table.next_to_act()
+            if turn is None or turn not in self._seat_clocks:
+                return None
+            target = turn
+        else:
+            target = self._validate_human_seat(seat_idx)
+        started = self._seat_clocks[target]["started"]
+        if started is None:
+            return None
+        elapsed = self.clock() - started
         return max(0.0, self.config.shot_clock_secs - elapsed)
 
-    def enforce_clock(self, force: bool = False) -> bool:
-        """Auto-act for the hero once the shot clock has run out.
+    def enforce_clock(
+        self,
+        force: bool = False,
+        seat_idx: Optional[int] = None,
+    ) -> bool:
+        """Auto-act for the acting human seat once its shot clock expires.
 
         The timeout action is check when legal, otherwise fold.  ``force``
         applies it even if the clock has not yet measured zero (used when the
         CLI's blocking read has already waited out the clock).  Returns True
         when an automatic action was applied.
         """
-        remaining = self.clock_remaining()
+        self._sync_clock()
+        turn = None if self.table.hand_over else self.table.next_to_act()
+        if turn is None or turn not in self._seat_clocks:
+            return False
+        if seat_idx is not None and turn != self._validate_human_seat(seat_idx):
+            return False
+        remaining = self.clock_remaining(turn)
         if remaining is None or (remaining > 0 and not force):
             return False
-        legal = self.table.legal_actions(self.hero_idx)
+        seat_name = self.table.seats[turn].name
+        legal = self.table.legal_actions(turn)
         action = "check" if legal["check"] else "fold"
         self.clock_timeouts += 1
+        self.seat_clock_timeouts[seat_name] = (
+            self.seat_clock_timeouts.get(seat_name, 0) + 1)
         if self.current_record is not None:
             self.current_record.setdefault("clock_timeouts", []).append({
-                "seat": self.config.hero_name, "street": self.table.street,
+                "seat": seat_name, "street": self.table.street,
                 "action": action})
-        self.apply_hero_action(action)
+        self.apply_human_action(turn, action)
         if not self.table.hand_over:
             self.play_until_human_or_end()
         return True
 
     # -- web UI hooks ----------------------------------------------------------
 
-    def web_state(self) -> Dict[str, Any]:
+    def web_state(self, seat_idx: Optional[int] = None) -> Dict[str, Any]:
         with self.lock:
+            viewer_idx = self.hero_idx if seat_idx is None \
+                else self._validate_human_seat(seat_idx)
             self.enforce_clock()
             if self.table.street == "idle" or self.table.hand_over:
                 self.next_hand()
-            state = self.table.public_state(self.hero_idx)
+            state = self.table.public_state(viewer_idx)
             state["hud"] = {s.name: self.hud.stats(s.name)
                             for s in self.table.seats}
-            remaining = self.clock_remaining()
+            own_remaining = self.clock_remaining(viewer_idx)
+            active_remaining = self.clock_remaining()
+            turn = None if self.table.hand_over else self.table.next_to_act()
+            active_seat = (
+                self.table.seats[turn].name
+                if (turn is not None and turn in self._seat_clocks
+                    and self.config.shot_clock_secs > 0)
+                else None
+            )
+            viewer_name = self.table.seats[viewer_idx].name
             state["clock"] = {
                 "shot_clock_secs": self.config.shot_clock_secs,
-                "remaining_secs": None if remaining is None
-                else round(remaining, 1),
+                "remaining_secs": None if own_remaining is None
+                else round(own_remaining, 1),
+                "active_seat": active_seat,
+                "active_remaining_secs": None if active_remaining is None
+                else round(active_remaining, 1),
+                "timeouts": self.seat_clock_timeouts.get(viewer_name, 0),
             }
             stats = self.client.stats.summary()
             last = (self.current_record or {}).get("decisions", [])[-1:] \
@@ -2225,33 +2665,61 @@ class Arena:
                 f"{last_txt}")
             return _json_safe(state)
 
-    def web_action(self, action: str, amount: Any) -> None:
+    def web_action(
+        self,
+        action: str,
+        amount: Any,
+        seat_idx: Optional[int] = None,
+    ) -> None:
         with self.lock:
-            if self.enforce_clock():
+            actor_idx = self.hero_idx if seat_idx is None \
+                else self._validate_human_seat(seat_idx)
+            turn_before = (
+                None if self.table.hand_over else self.table.next_to_act()
+            )
+            expired = self.enforce_clock()
+            if expired and turn_before == actor_idx:
                 raise LegalActionError(
                     "shot clock expired: automatic action applied")
             if self.table.hand_over or self.table.street == "idle":
                 raise LegalActionError("no hand in progress")
             turn = self.table.next_to_act()
-            if turn != self.hero_idx:
-                raise LegalActionError("not the hero's turn")
+            if turn != actor_idx:
+                if len(self.human_indices) == 1 and actor_idx == self.hero_idx:
+                    raise LegalActionError("not the hero's turn")
+                raise LegalActionError(
+                    f"not {self.table.seats[actor_idx].name}'s turn")
             amt: Optional[int]
             try:
                 amt = int(amount) if amount is not None else None
             except (TypeError, ValueError):
                 raise LegalActionError(f"illegal amount {amount!r}")
-            self.apply_hero_action(action, amt)
+            self.apply_human_action(actor_idx, action, amt)
             if not self.table.hand_over:
                 self.play_until_human_or_end()
 
-    def export_text(self, fmt: str, viewer_only: bool = False) -> str:
+    def export_text(
+        self,
+        fmt: str,
+        viewer_only: bool = False,
+        viewer_seat: Optional[int] = None,
+    ) -> str:
         """Render an export.  ``viewer_only`` is set for HTTP exports, which
-        must not reveal cards or policy the seated human is not entitled to."""
+        strictly isolate both unshown hole cards/policy and per-seat summary
+        standings/HUD/timeouts to ``viewer_seat`` (never exposing other human
+        participants' private cards or session P&L/HUD)."""
         with self.lock:
-            return self._export_text(fmt, viewer_only)
+            return self._export_text(fmt, viewer_only, viewer_seat=viewer_seat)
 
-    def _export_text(self, fmt: str, viewer_only: bool) -> str:
-        hero_name = self.config.hero_name
+    def _export_text(
+        self,
+        fmt: str,
+        viewer_only: bool,
+        viewer_seat: Optional[int] = None,
+    ) -> str:
+        idx = self.hero_idx if viewer_seat is None \
+            else self._validate_human_seat(viewer_seat)
+        viewer_name = self.table.seats[idx].name
         if fmt == "jsonl":
             if self.logger is not None and self.logger.path.exists():
                 lines = [line for line in
@@ -2259,40 +2727,56 @@ class Arena:
                          if line.strip()]
                 if viewer_only:
                     lines = [json.dumps(viewer_safe_record(json.loads(line),
-                                                           hero_name),
+                                                           viewer_name),
                                         sort_keys=True) for line in lines]
                 return "".join(line + "\n" for line in lines)
             records = self.hand_records
             if viewer_only:
-                records = [viewer_safe_record(r, hero_name) for r in records]
+                records = [viewer_safe_record(r, viewer_name) for r in records]
             return "".join(json.dumps(r, sort_keys=True) + "\n" for r in records)
         if fmt == "txt":
             records = self.hand_records
             if viewer_only:
-                records = [viewer_safe_record(r, hero_name) for r in records]
+                records = [viewer_safe_record(r, viewer_name) for r in records]
             return "".join(
                 hand_to_pokerstars(r, self.config.big_blind,
                                    self.config.small_blind)
                 for r in records)
         if fmt == "summary":
-            return json.dumps(self.session_summary(), indent=2, sort_keys=True)
+            summary = self.session_summary(
+                viewer_seat=idx if viewer_only else None,
+                viewer_only=viewer_only,
+            )
+            return json.dumps(summary, indent=2, sort_keys=True)
         if fmt == "report":
+            if viewer_only:
+                return _render_report_markdown(
+                    self.session_summary(viewer_seat=idx, viewer_only=True))
             out = Path(self.config.out_dir)
             _summary_path, report_path = write_summary_and_report(
                 out, self.session_summary())
             return report_path.read_text(encoding="utf-8")
         raise ValueError(f"unknown export format {fmt!r}")
 
-    def export_pokerstars(self, path: str | Path) -> Path:
+    def export_pokerstars(
+        self,
+        path: str | Path,
+        hero_seat: Optional[int] = None,
+    ) -> Path:
         """Write the full session (operator copy, all dealt cards) as a
         PokerStars hand history via the pokerstars_export pipeline."""
         with self.lock:
+            target_idx = self.hero_idx if hero_seat is None else hero_seat
+            if not 0 <= target_idx < self.table.n():
+                raise ValueError(
+                    f"hero_seat {target_idx} out of range for "
+                    f"{self.table.n()} seats")
             names = [s.name for s in self.table.seats]
             records = [hand_to_evaluator_record(
                 r, self.config.small_blind, self.config.big_blind)
                 for r in self.hand_records]
             exporter = pokerstars_export.Exporter(
-                hero=self.config.hero_name, hero_seat=self.hero_idx,
+                hero=self.table.seats[target_idx].name, hero_seat=target_idx,
                 table="Inkling Live Arena", seat_names=names)
             text = exporter.export(records)
             out = Path(path)
@@ -2349,10 +2833,13 @@ async function refresh(){
 function render(){
  const t=document.getElementById('table');
  let h='<div>Hand #'+state.hand_number+' · '+state.street+' · pot '+state.pot+
-       ' · bet '+state.current_bet+' · button '+state.button+'</div>';
+       ' · bet '+state.current_bet+' · button '+state.button+
+       ' · you: '+state.viewer+(state.to_act?' · to act: '+state.to_act:'')+'</div>';
  h+='<div class="board">'+(state.board||'&nbsp;')+'</div>';
  if(state.clock&&state.clock.remaining_secs!=null){
   h+='<div>your shot clock: '+state.clock.remaining_secs+'s</div>';}
+ else if(state.clock&&state.clock.active_remaining_secs!=null&&state.clock.active_seat){
+  h+='<div>shot clock ('+state.clock.active_seat+'): '+state.clock.active_remaining_secs+'s</div>';}
  for(const s of state.seats){
   h+='<div class="seat '+(s.name===state.to_act?'active':'')+
      (s.name===state.viewer?' hero':'')+'">';
@@ -2396,14 +2883,38 @@ def build_web_server(
     arena: Arena,
     port: int = 8765,
     seat_token: Optional[str] = None,
+    seat_tokens: Optional[Dict[int | str, str] | Sequence[str]] = None,
 ) -> ThreadingHTTPServer:
     """Build (not start) a localhost-only HTTP server exposing the arena.
 
-    When ``seat_token`` is given, every data route requires it as the
-    ``X-Seat-Token`` header or ``token`` query parameter (constant-time
-    compare).  The CLI always passes the hero token.  The Host header must be
-    a loopback name, which blocks DNS-rebinding pages from reaching the seat.
+    Every human seat authenticates via ``X-Seat-Token`` header or ``token``
+    query parameter (constant-time comparison across all human seats) and
+    receives strictly its own seat view and viewer-safe exports.  Multi-human
+    arenas always enforce per-seat tokens (defaulting to ``arena.seat_tokens``).
+    For single-human library/test callers, omitting both ``seat_token`` and
+    ``seat_tokens`` preserves unauthenticated single-hero test compatibility;
+    the CLI always enforces ``arena.seat_tokens``.  The Host header must be a
+    loopback name to block DNS-rebinding pages.
     """
+    if seat_token is not None and seat_tokens is not None:
+        raise ValueError("pass at most one of seat_token and seat_tokens")
+    token_map: Optional[Dict[int, str]]
+    if seat_tokens is not None:
+        token_map = _normalize_seat_tokens(
+            arena.table.seats, arena.human_indices, seat_tokens)
+    elif seat_token is not None:
+        if len(arena.human_indices) > 1:
+            raise ValueError(
+                "multi-human arena requires per-seat seat_tokens, not a "
+                "single seat_token")
+        token_map = _normalize_seat_tokens(
+            arena.table.seats, arena.human_indices,
+            {arena.hero_idx: seat_token})
+    elif len(arena.human_indices) > 1:
+        token_map = dict(arena.seat_tokens)
+    else:
+        token_map = None
+
     allowed_hosts: set = set()  # filled once the real bound port is known
 
     class Handler(BaseHTTPRequestHandler):
@@ -2422,39 +2933,49 @@ def build_web_server(
             self._send(code, json.dumps({"error": message}).encode("utf-8"),
                        "application/json")
 
-        def _gate(self, parsed: Any, needs_token: bool) -> bool:
-            """Enforce Host and (for data routes) seat-token checks."""
+        def _authenticate(
+            self,
+            parsed: Any,
+            needs_token: bool,
+        ) -> Tuple[bool, Optional[int]]:
+            """Enforce Host and (for data routes) per-seat token checks."""
             if self.headers.get("Host", "") not in allowed_hosts:
                 self._send_error_json(403, "host not allowed")
-                return False
-            if not needs_token or seat_token is None:
-                return True
+                return False, None
+            if not needs_token:
+                return True, None
+            if token_map is None:
+                return True, arena.hero_idx
             supplied = self.headers.get("X-Seat-Token") or \
                 (parse_qs(parsed.query).get("token") or [""])[0]
-            if not hmac.compare_digest(supplied.encode("utf-8"),
-                                       seat_token.encode("utf-8")):
+            seat_idx = _match_seat_token(supplied, token_map)
+            if seat_idx is None:
                 self._send_error_json(403, "invalid seat token")
-                return False
-            return True
+                return False, None
+            return True, seat_idx
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             if parsed.path in ("/", "/index.html"):
-                if self._gate(parsed, needs_token=False):
+                ok, _ = self._authenticate(parsed, needs_token=False)
+                if ok:
                     self._send(200, _PAGE.encode("utf-8"),
                                "text/html; charset=utf-8")
             elif parsed.path == "/api/state":
-                if not self._gate(parsed, needs_token=True):
+                ok, viewer_idx = self._authenticate(parsed, needs_token=True)
+                if not ok:
                     return
-                state = arena.web_state()
+                state = arena.web_state(seat_idx=viewer_idx)
                 self._send(200, json.dumps(state).encode("utf-8"),
                            "application/json")
             elif parsed.path == "/api/export":
-                if not self._gate(parsed, needs_token=True):
+                ok, viewer_idx = self._authenticate(parsed, needs_token=True)
+                if not ok:
                     return
                 fmt = (parse_qs(parsed.query).get("format") or ["summary"])[0]
                 try:
-                    text = arena.export_text(fmt, viewer_only=True)
+                    text = arena.export_text(
+                        fmt, viewer_only=True, viewer_seat=viewer_idx)
                 except ValueError as exc:
                     self._send_error_json(400, str(exc))
                     return
@@ -2468,7 +2989,8 @@ def build_web_server(
             if parsed.path != "/api/action":
                 self._send_error_json(404, "not found")
                 return
-            if not self._gate(parsed, needs_token=True):
+            ok, actor_idx = self._authenticate(parsed, needs_token=True)
+            if not ok:
                 return
             length = int(self.headers.get("Content-Length") or 0)
             try:
@@ -2480,9 +3002,12 @@ def build_web_server(
                 self._send_error_json(400, "body must be a JSON object")
                 return
             try:
-                arena.web_action(str(body.get("action", "")),
-                                 body.get("amount"))
-                state = arena.web_state()
+                arena.web_action(
+                    str(body.get("action", "")),
+                    body.get("amount"),
+                    seat_idx=actor_idx,
+                )
+                state = arena.web_state(seat_idx=actor_idx)
                 self._send(200, json.dumps(state).encode("utf-8"),
                            "application/json")
             except LegalActionError as exc:
@@ -2555,14 +3080,84 @@ def parse_top_p(text: str) -> float:
     return value
 
 
+def parse_human_seat_indices(text: str) -> List[int]:
+    """Parse 1..5 explicit 0-based human seat indices in 0..5 (e.g. ``0,2``)."""
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("empty seat index list")
+    indices: List[int] = []
+    for part in parts:
+        try:
+            idx = int(part)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"bad seat index {part!r}")
+        if not 0 <= idx <= 5:
+            raise argparse.ArgumentTypeError(
+                f"seat index {idx} must be in 0..5")
+        indices.append(idx)
+    if not 1 <= len(indices) <= 5:
+        raise argparse.ArgumentTypeError("must specify 1..5 human seat indices")
+    if len(set(indices)) != len(indices):
+        raise argparse.ArgumentTypeError(
+            f"duplicate human seat indices in {text!r}")
+    return indices
+
+
+def parse_human_seats(text: str) -> int | List[int]:
+    """Parse ``--human-seats``: a count in 1..5 or comma-separated seat indices."""
+    cleaned = text.strip()
+    if not cleaned:
+        raise argparse.ArgumentTypeError("empty --human-seats value")
+    if "," in cleaned:
+        return parse_human_seat_indices(cleaned)
+    try:
+        count = int(cleaned)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"bad --human-seats {text!r} (expected 1..5 or indices like 0,2)")
+    if not 1 <= count <= 5:
+        raise argparse.ArgumentTypeError(
+            f"--human-seats count must be in 1..5, got {count}")
+    return count
+
+
+class _TrackSeatsAction(argparse.Action):
+    """Record when ``--seats`` was explicitly supplied on the command line."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_seats_explicit", True)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Live human-vs-Inkling elite table arena (local only).")
     parser.add_argument("--ui", choices=("cli", "web"), default="cli")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--seats", default="human,inkling",
-                        help="comma list from: human, inkling, tight, "
+                        action=_TrackSeatsAction,
+                        help="comma list from: human[:Name], inkling, tight, "
                              "loose_passive, lag, calling_station (max 6)")
+    human_group = parser.add_mutually_exclusive_group()
+    human_group.add_argument(
+        "--human-seats", dest="human_seats",
+        type=parse_human_seats, default=None,
+        help="number of human seats (1..5) or comma-separated 0-based seat "
+             "indices (e.g. 0,2)")
+    human_group.add_argument(
+        "--human-seat-indices", dest="human_seat_indices",
+        type=parse_human_seat_indices, default=None,
+        help="explicit 0-based seat index or comma-separated indices for "
+             "human players (0..5)")
+    parser.add_argument(
+        "--human-names", dest="human_names", default=None,
+        help="optional comma-separated display names for the human seats")
     parser.add_argument("--blinds", type=parse_blinds, default=(50, 100))
     parser.add_argument("--stack", type=int, default=10000)
     parser.add_argument("--mode", choices=("reset", "cash"), default="reset")
@@ -2610,8 +3205,24 @@ def parse_shot_clock(text: str) -> float:
 
 
 def config_from_args(args: argparse.Namespace) -> ArenaConfig:
+    raw_seats = args.seats.split(",")
+    seat_kinds: List[str] = (
+        raw_seats if getattr(args, "_seats_explicit", False)
+        else _DefaultSeatKinds(raw_seats)
+    )
+    human_seats = getattr(args, "human_seats", None)
+    if human_seats is None:
+        human_seats = getattr(args, "human_seat_indices", None)
+    raw_names = getattr(args, "human_names", None)
+    human_names = (
+        [n.strip() for n in raw_names.split(",") if n.strip()]
+        if raw_names else None
+    )
     return ArenaConfig(
-        seat_kinds=args.seats.split(","), small_blind=args.blinds[0],
+        seat_kinds=seat_kinds,
+        human_seats=human_seats,
+        human_names=human_names,
+        small_blind=args.blinds[0],
         big_blind=args.blinds[1], starting_stack=args.stack,
         stack_mode=args.mode, seed=args.seed, endpoint=args.endpoint,
         model=args.model, reasoning_effort=args.effort,
@@ -2621,13 +3232,17 @@ def config_from_args(args: argparse.Namespace) -> ArenaConfig:
         shot_clock_secs=args.shot_clock_secs)
 
 
-def read_hero_line(arena: Arena, prompt: str) -> Optional[str]:
-    """Read the hero's action line while the shot clock runs.
+def read_hero_line(
+    arena: Arena,
+    prompt: str,
+    seat_idx: Optional[int] = None,
+) -> Optional[str]:
+    """Read a human seat's action line while its shot clock runs.
 
     Returns None when the clock expires before a line arrives.  With no clock
     running this is a plain ``input()``.
     """
-    remaining = arena.clock_remaining()
+    remaining = arena.clock_remaining(seat_idx)
     if remaining is None:
         return input(prompt)
     print(prompt, end="", flush=True)
@@ -2655,18 +3270,31 @@ def _finish_session(arena: Arena, args: argparse.Namespace) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    config = config_from_args(args)
-    arena = Arena(config)
+    try:
+        config = config_from_args(args)
+        arena = Arena(config)
+    except ValueError as exc:
+        parser.error(str(exc))
     arena.open_log(Path(config.out_dir) / "session.jsonl")
 
     if args.ui == "web":
         server = build_web_server(arena, port=args.port,
-                                  seat_token=arena.hero_token)
+                                  seat_tokens=arena.seat_tokens)
         bound = server.server_address[1]
-        print(f"Inkling Live Arena: http://127.0.0.1:{bound}/"
-              f"#token={arena.hero_token}")
-        print("  (local only; the token in the URL is the hero seat's login. "
-              "Ctrl-C to stop)")
+        if len(arena.human_indices) == 1:
+            print(f"Inkling Live Arena: http://127.0.0.1:{bound}/"
+                  f"#token={arena.hero_token}")
+            print("  (local only; the token in the URL is the hero seat's "
+                  "login. Ctrl-C to stop)")
+        else:
+            print(f"Inkling Live Arena ({len(arena.human_indices)} human "
+                  f"seats, local only — give each player ONLY their URL):")
+            for idx in arena.human_indices:
+                name = arena.table.seats[idx].name
+                tok = arena.seat_tokens[idx]
+                print(f"  Seat {idx + 1} ({name}): "
+                      f"http://127.0.0.1:{bound}/#token={tok}")
+            print("  (Ctrl-C to stop)")
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -2694,7 +3322,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     break
                 arena.next_hand()
                 continue
-            state = table.public_state(arena.hero_idx)
+            turn = table.next_to_act()
+            if turn is None or table.seats[turn].kind != "human":
+                arena.play_until_human_or_end()
+                continue
+            state = table.public_state(turn)
             print(f"\n--- Hand #{state['hand_number']} {state['street']} "
                   f"pot {state['pot']} board [{state['board']}] ---")
             for s in state["seats"]:
@@ -2702,17 +3334,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"  {s['name']:<16} stack {s['stack']:>6} "
                       f"bet {s['bet_this_street']:>5} "
                       f"{'BTN ' if s['is_button'] else '    '}{cards}")
-            turn = table.next_to_act()
-            if turn != arena.hero_idx:
-                arena.play_until_human_or_end()
-                continue
             print("  legal:", ", ".join(state["legal"]))
-            remaining = arena.clock_remaining()
+            remaining = arena.clock_remaining(turn)
             if remaining is not None:
                 print(f"  shot clock: {remaining:.0f}s")
-            raw = read_hero_line(arena, "your action> ")
+            prompt = (
+                "your action> " if len(arena.human_indices) == 1
+                else f"{table.seats[turn].name} action> "
+            )
+            raw = read_hero_line(arena, prompt, seat_idx=turn)
             if raw is None:
-                arena.enforce_clock(force=True)
+                arena.enforce_clock(force=True, seat_idx=turn)
                 print("  !! shot clock expired: automatic action applied")
                 continue
             raw = raw.strip()
@@ -2720,7 +3352,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 break
             try:
                 action, amount = parse_cli_action(raw)
-                arena.apply_hero_action(action, amount)
+                arena.apply_human_action(turn, action, amount)
             except (LegalActionError, ValueError) as exc:
                 print(f"  !! {exc}")
     except EOFError:

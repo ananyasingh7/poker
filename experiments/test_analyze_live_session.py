@@ -153,11 +153,12 @@ class InvestedAndPokerStarsParsingTests(unittest.TestCase):
         self.assertEqual(len(hands), 1)
         hand = hands[0]
         self.assertEqual(hand.number, 7191089600892374487)
-        self.assertEqual(hand.big_blind, 200)
+        # pokerstars_export prints chips as dollars, so $2.00 is a 2-chip big blind.
+        self.assertEqual(hand.big_blind, 2)
         self.assertEqual(hand.seats, ["Hero", "Villain"])
-        self.assertEqual(hand.won, {"Villain": 40000})
-        self.assertEqual(hand.net["Villain"], 20000)
-        self.assertEqual(hand.net["Hero"], -20000)
+        self.assertEqual(hand.won, {"Villain": 400})
+        self.assertEqual(hand.net["Villain"], 200)
+        self.assertEqual(hand.net["Hero"], -200)
         self.assertEqual(hand.board, ["3h", "2c", "Th", "Qd", "7c"])
         self.assertEqual(set(hand.showdown), {"Hero", "Villain"})
 
@@ -226,8 +227,8 @@ class MetricAccuracyTests(unittest.TestCase):
         metrics = analyzer.seat_metrics(self.hands, "Hero", 0, __import__("random").Random(0))
         self.assertAlmostEqual(metrics["showdown_bb_per_100"], round(200 / 3, 2), places=2)
         self.assertAlmostEqual(metrics["non_showdown_bb_per_100"], round(400 / 3, 2), places=2)
-        self.assertAlmostEqual(metrics["showdown_bb_per_100"] + metrics["non_showdown_bb_per_100"],
-                               metrics["bb_per_100"], places=1)
+        self.assertEqual(round(metrics["showdown_bb_per_100"] + metrics["non_showdown_bb_per_100"], 2),
+                         metrics["bb_per_100"])
 
     def test_villain_metrics_and_undefined_af(self):
         metrics = analyzer.seat_metrics(self.hands, "Villain", 0, __import__("random").Random(0))
@@ -872,6 +873,150 @@ class AuditRegressionTests(unittest.TestCase):
         combined = json.dumps(analysis) + analyzer._render_markdown(analysis)
         for secret in ("SECRET-STRATEGY", "SECRET-RAW-REPLY", "SECRET-THOUGHT"):
             self.assertNotIn(secret, combined)
+
+
+
+CANONICAL_EXPORTER_RECORD = json.loads(
+    """
+    {"version": 1, "rules": {"small_blind": 1, "big_blind": 2}, "seed": 7191089600892374487,
+     "button": 0, "initial_stacks": [200, 200],
+     "decisions": [{"seat": 0, "proposed": {"Ok": {"type": "raise_to", "amount": 200}},
+                    "applied": {"type": "raise_to", "amount": 200}, "error": null},
+                   {"seat": 1, "proposed": {"Ok": {"type": "call"}},
+                    "applied": {"type": "call"}, "error": null}],
+     "events": [{"event": "blind", "seat": 0, "amount": 1},
+                {"event": "blind", "seat": 1, "amount": 2},
+                {"event": "act", "seat": 0, "action": {"type": "raise_to", "amount": 200}},
+                {"event": "act", "seat": 1, "action": {"type": "call"}},
+                {"event": "board", "street": "Flop", "cards": [27, 0, 34]},
+                {"event": "board", "street": "Turn", "cards": [27, 0, 34, 23]},
+                {"event": "board", "street": "River", "cards": [27, 0, 34, 23, 5]},
+                {"event": "reveal", "seat": 0, "cards": [32, 14]},
+                {"event": "reveal", "seat": 1, "cards": [21, 27]},
+                {"event": "award", "amount": 400, "eligible": [0, 1], "winners": [1],
+                 "shares": [400]}],
+     "final_stacks": [0, 400]}
+    """
+)
+
+# One hand with an ante each, a raise-to that excludes the ante, an uncalled
+# return and a collected pot.  True nets: Hero +3, Villain -3 (chips).
+ANTE_SAMPLE = """PokerStars Hand #555: Hold'em No Limit ($1.00/$2.00 USD) - 2026/01/01 00:00:00 ET
+Table 'T' 2-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: Villain ($100.00 in chips)
+Hero: posts the ante $1.00
+Villain: posts the ante $1.00
+Hero: posts small blind $1.00
+Villain: posts big blind $2.00
+*** HOLE CARDS ***
+Dealt to Hero [8h 3d]
+Hero: raises $3.00 to $4.00
+Villain: folds
+Uncalled bet ($2.00) returned to Hero
+Hero collected $6.00 from pot
+*** SUMMARY ***
+Total pot $6.00 | Rake $0.00
+"""
+
+
+class ChipUnitAndAccountingRegressionTests(unittest.TestCase):
+    """Regressions for the chip unit, antes, 4-bets, rate rounding and bad records."""
+
+    def test_canonical_exporter_output_parses_to_record_chip_nets(self):
+        import pokerstars_export as pse
+        text = pse.Exporter().export([CANONICAL_EXPORTER_RECORD])
+        hand = analyzer.parse_pokerstars_hands(text, public_only=False)[0]
+        # initial_stacks [200, 200] -> final_stacks [0, 400]: chip nets -200 / +200.
+        self.assertEqual(hand.net, {"Hero": -200, "Player2": 200})
+        self.assertEqual(hand.big_blind, 2)
+        self.assertEqual(hand.integrity_warnings, [])
+
+    def test_ante_is_invested_but_not_absorbed_by_raise_to(self):
+        hand = analyzer.parse_pokerstars_hands(ANTE_SAMPLE, public_only=False)[0]
+        self.assertEqual(hand.integrity_warnings, [])
+        self.assertEqual(hand.net, {"Hero": 3, "Villain": -3})
+        self.assertEqual(sum(hand.net.values()), 0)
+
+    def test_live_arena_pokerstars_export_matches_session_chip_nets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            arena = run_arena_session(out, ["human", "inkling", "tight"], hands=6)
+            hh_path = arena.export_pokerstars(out / "hands.txt")
+            loaded = analyzer.load_session(out, hh_path, public_only=False)
+        mismatch = [w for w in loaded.warnings
+                    if "net chips" in w or "net for" in w or "hand count" in w]
+        self.assertEqual(mismatch, [], loaded.warnings)
+        jsonl_by_number = {h.number: h.net for h in loaded.hands}
+        self.assertEqual(len(loaded.hh_hands), len(loaded.hands))
+        for hh_hand in loaded.hh_hands:
+            self.assertEqual(hh_hand.net, jsonl_by_number[hh_hand.number],
+                             f"hand {hh_hand.number}")
+            self.assertEqual(hh_hand.big_blind, loaded.hands[0].big_blind)
+
+    def test_opener_4bet_and_cold_4bet_are_counted_and_not_3bets(self):
+        opener = make_hand(
+            1, ["Hero", "Villain"], [],
+            [("preflop", "Hero", "raise", 250), ("preflop", "Villain", "raise", 750),
+             ("preflop", "Hero", "raise", 2000), ("preflop", "Villain", "fold", 0)],
+            {})
+        hero = analyzer.hand_seat_facts(opener, "Hero")
+        self.assertTrue(hero["fourbet"] and hero["fourbet_opp"])
+        self.assertFalse(hero["threebet"])
+        villain = analyzer.hand_seat_facts(opener, "Villain")
+        self.assertTrue(villain["threebet"] and villain["threebet_opp"])
+        self.assertFalse(villain["fourbet"])
+        self.assertTrue(villain["fourbet_opp"])  # faced the 4-bet after its 3-bet
+
+        cold = make_hand(
+            2, ["Hero", "Villain", "Bob"], [],
+            [("preflop", "Hero", "raise", 250), ("preflop", "Villain", "raise", 750),
+             ("preflop", "Bob", "raise", 2000), ("preflop", "Hero", "fold", 0),
+             ("preflop", "Villain", "fold", 0)],
+            {})
+        bob = analyzer.hand_seat_facts(cold, "Bob")
+        self.assertTrue(bob["fourbet"] and bob["fourbet_opp"])
+        self.assertFalse(bob["threebet"])  # two raises stood: a 4-bet, not a 3-bet
+        self.assertTrue(bob["threebet_opp"])  # a raise was already made before his first action
+
+        metrics = analyzer.seat_metrics([opener, cold], "Bob", 0, random.Random(0))
+        self.assertEqual((metrics["fourbet_count"], metrics["fourbet_opportunities"]), (1, 1))
+        self.assertEqual(metrics["fourbet_pct"], 100.0)
+        self.assertEqual(metrics["threebet_count"], 0)
+
+    def test_redline_and_blueline_rates_sum_exactly_to_bb_per_100(self):
+        hands = [
+            make_hand(1, ["Hero", "Villain"], [], [], {"Hero": 1},
+                      showdown=["Hero", "Villain"]),
+            make_hand(2, ["Hero", "Villain"], [], [], {"Hero": 1}),
+            make_hand(3, ["Hero", "Villain"], [], [], {}),
+        ]
+        metrics = analyzer.seat_metrics(hands, "Hero", 0, random.Random(0))
+        self.assertEqual(metrics["bb_per_100"], 0.67)
+        self.assertEqual(metrics["showdown_bb_per_100"], 0.33)
+        self.assertEqual(metrics["non_showdown_bb_per_100"], 0.34)
+        self.assertEqual(round(metrics["showdown_bb_per_100"]
+                               + metrics["non_showdown_bb_per_100"], 2),
+                         metrics["bb_per_100"])
+
+    def test_malformed_numeric_fields_skip_only_that_record(self):
+        history = [{"type": "action", "street": "preflop", "seat": "hero",
+                    "action": "folds"}]
+        good = jsonl_hand(1, history=history, results=[{"seat": "Bot", "wins": SB + BB}],
+                          net={"hero": -SB, "Bot": SB})
+        null_pot = jsonl_hand(2, history=history, results=[{"seat": "Bot", "wins": SB + BB}],
+                              net={"hero": -SB, "Bot": SB})
+        null_pot["pot_total"] = None
+        bad_uncalled = jsonl_hand(
+            3, history=history + [{"type": "uncalled", "seat": "Bot", "amount": "lots"}],
+            results=[{"seat": "Bot", "wins": SB + BB}], net={"hero": -SB, "Bot": SB})
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = [json.dumps(r) for r in (good, null_pot, bad_uncalled)]
+            Path(tmp, "session.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            loaded = analyzer.load_session(Path(tmp), None, public_only=False)
+        self.assertEqual([h.number for h in loaded.hands], [1])
+        self.assertTrue(any("line 2" in w and "skipped" in w for w in loaded.warnings))
+        self.assertTrue(any("line 3" in w and "skipped" in w for w in loaded.warnings))
 
 
 if __name__ == "__main__":

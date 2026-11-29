@@ -22,6 +22,10 @@ Definitions used by the metrics:
 * 3-bet: a preflop raise made after another seat already raised.  The 3-bet
   opportunity follows the arena HUD definition (a raise was made before the
   seat's first preflop action).
+* 4-bet: the seat's raise made with exactly two raises already on the board
+  (opener and cold 4-bets both count).  Opportunity: the seat acts with two or
+  more raises on the board.  A 4-bet is never also a 3-bet.
+* Chips: PokerStars dollar figures are chip counts (the exporter's 1:1 unit).
 * AF: postflop (bets + raises) / postflop calls.  ``None`` when there are no
   calls (the aggression count is still reported).  AFq: postflop (bets +
   raises) / all postflop actions (bets, raises, calls, checks, folds).
@@ -63,7 +67,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import live_table_arena as arena  # noqa: E402
 
 SCHEMA_VERSION = "live_session_analysis/1"
-CHIPS_PER_DOLLAR = 100
 SCRIPTED_PERSONALITIES = ("tight", "loose_passive", "lag", "calling_station")
 DEFAULT_BOOTSTRAP = 2000
 DEFAULT_TOP = 10
@@ -143,19 +146,25 @@ def _visible_holes(all_holes: Dict[str, List[str]], revealed: Set[str],
 
 def _invested(actions: Sequence[Dict[str, Any]],
               blinds: Sequence[Tuple[str, int]],
-              uncalled: Sequence[Tuple[str, int]]) -> Dict[str, int]:
+              uncalled: Sequence[Tuple[str, int]],
+              antes: Sequence[Tuple[str, int]] = ()) -> Dict[str, int]:
     """Chips each seat put in, from blinds/posts, actions and uncalled returns.
 
     Calls carry the increment; bets and raises carry the street total (the
     arena's history and PokerStars' "to" amount), so the increment is
     ``amount - already_committed_this_street``.  A bet can follow chips already
     in front of the seat, e.g. a big blind taking its option.
+
+    Antes count toward invested but not toward the street commitment: a raise-to
+    total does not include the ante, so subtracting it would absorb the ante.
     """
     invested: Dict[str, int] = defaultdict(int)
     street_commit: Dict[Tuple[str, str], int] = defaultdict(int)
     for seat, amount in blinds:
         invested[seat] += amount
         street_commit[("preflop", seat)] += amount
+    for seat, amount in antes:
+        invested[seat] += amount
     for act in actions:
         key = (act["street"], act["seat"])
         amount = int(act.get("amount") or 0)
@@ -275,6 +284,7 @@ _HH_SEAT = re.compile(r"^Seat \d+: (.+?) \(\$[\d.]+ in chips\)")
 _HH_STREET = re.compile(r"^\*\*\* (HOLE CARDS|FLOP|TURN|RIVER|SHOW DOWN|SUMMARY) \*\*\*")
 _HH_DEALT = re.compile(r"^Dealt to (.+?) \[([^\]]*)\]")
 _HH_POSTS = re.compile(r"^(.+?): posts .*?\$([\d.]+)")
+_HH_ANTE = re.compile(r"^(.+?): posts the ante \$([\d.]+)")
 _HH_ACTION = re.compile(
     r"^(.+?): (folds|checks|calls|bets|raises)(?: \$([\d.]+))?(?: to \$([\d.]+))?")
 _HH_UNCALLED = re.compile(r"^Uncalled bet \(\$([\d.]+)\) returned to (.+)$")
@@ -285,7 +295,12 @@ _STREET_BY_MARKER = {"FLOP": "flop", "TURN": "turn", "RIVER": "river"}
 
 
 def _chips(dollars_text: str) -> int:
-    return round(float(dollars_text) * CHIPS_PER_DOLLAR)
+    """Chip count for a PokerStars dollar figure.
+
+    ``pokerstars_export`` (and therefore the arena's export) prints chip counts
+    as dollars, one chip per dollar, so the figure is the chip amount.
+    """
+    return round(float(dollars_text))
 
 
 def parse_pokerstars_hands(text: str, public_only: bool,
@@ -323,6 +338,7 @@ def _parse_pokerstars_block(block: str, public_only: bool) -> Optional[Hand]:
     seats: List[str] = []
     blinds: List[Tuple[str, int]] = []
     actions: List[Dict[str, Any]] = []
+    antes: List[Tuple[str, int]] = []
     uncalled: List[Tuple[str, int]] = []
     won: Dict[str, int] = defaultdict(int)
     board: List[str] = []
@@ -370,6 +386,10 @@ def _parse_pokerstars_block(block: str, public_only: bool) -> Optional[Hand]:
             uncalled.append((uncalled_match.group(2),
                              _chips(uncalled_match.group(1))))
             continue
+        ante = _HH_ANTE.match(line)
+        if ante:
+            antes.append((ante.group(1), _chips(ante.group(2))))
+            continue
         posts = _HH_POSTS.match(line)
         if posts:
             blinds.append((posts.group(1), _chips(posts.group(2))))
@@ -389,7 +409,7 @@ def _parse_pokerstars_block(block: str, public_only: bool) -> Optional[Hand]:
 
     if not seats:
         raise HandParseError(f"hand {number} lists no seats")
-    invested = _invested(actions, blinds, uncalled)
+    invested = _invested(actions, blinds, uncalled, antes)
     names = set(seats) | set(invested) | set(won)
     net = {name: won.get(name, 0) - invested.get(name, 0) for name in names}
     showdown = sorted(revealed_or_mucked)
@@ -449,7 +469,8 @@ def load_session(session: Path, hh_path: Optional[Path], public_only: bool) -> L
                     continue
                 try:
                     hand = hand_from_jsonl_record(record, public_only, table_big_blind)
-                except HandParseError as exc:
+                except (HandParseError, TypeError, ValueError, KeyError) as exc:
+                    # A malformed field (e.g. "pot_total": null) skips only this hand.
                     warnings.append(f"session.jsonl line {line_no}: {exc}; skipped")
                     continue
                 if hand.number in seen:
@@ -501,6 +522,17 @@ def reconcile_hands(jsonl_hands: Sequence[Hand], hh_hands: Sequence[Hand],
         if jsonl_totals.get(seat, 0) != hh_totals.get(seat, 0):
             warnings.append(f"net chips for {seat} differ between sources: "
                             f"{jsonl_totals.get(seat, 0)} vs {hh_totals.get(seat, 0)}")
+    # Live exports write hand_id = hand_number, so hands align by number.
+    jsonl_by_number = {hand.number: hand for hand in jsonl_hands}
+    for hh_hand in hh_hands:
+        mate = jsonl_by_number.get(hh_hand.number)
+        if mate is None:
+            continue
+        for seat in sorted(set(mate.net) | set(hh_hand.net)):
+            ours, theirs = mate.net.get(seat, 0), hh_hand.net.get(seat, 0)
+            if ours != theirs:
+                warnings.append(f"hand {hh_hand.number}: net for {seat} differs: "
+                                f"session.jsonl {ours} vs PokerStars {theirs}")
 
 
 # ---------------------------------------------------------------------------
@@ -601,11 +633,26 @@ def hand_seat_facts(hand: Hand, seat: str) -> Dict[str, Any]:
         threebet = (len(raises_before) == 1
                     and preflop[raises_before[0]]["seat"] != seat
                     and threebet_opp)
+    # 4-bet: the seat's raise made with exactly two raises already on the board
+    # (its own opening raise counts, so opener 4-bets and cold 4-bets both match).
+    # Each raise has one raise count before it, so at most one raise per hand can
+    # be a 4-bet.  Opportunity: the seat acts with two or more raises on the board.
+    raises_so_far = 0
+    fourbet = fourbet_opp = False
+    for act in preflop:
+        if act["seat"] == seat:
+            if raises_so_far >= 2:
+                fourbet_opp = True
+            if act["action"] == "raise" and raises_so_far == 2:
+                fourbet = True
+        if act["action"] == "raise":
+            raises_so_far += 1
     postflop = [a for a in hand.actions if a["street"] != "preflop" and a["seat"] == seat]
     saw_flop = (not folded_pre) and len(hand.board) >= 3
     return {
         "vpip": vpip, "pfr": pfr,
         "threebet": threebet, "threebet_opp": threebet_opp,
+        "fourbet": fourbet, "fourbet_opp": fourbet_opp,
         "agg": sum(1 for a in postflop if a["action"] in ("bet", "raise")),
         "calls": sum(1 for a in postflop if a["action"] == "call"),
         "passive_other": sum(1 for a in postflop if a["action"] in ("check", "fold")),
@@ -659,12 +706,15 @@ def seat_metrics(hands: Sequence[Hand], seat: str, bootstrap: int,
     flop_seen = sum(1 for f in facts if f["saw_flop"])
     sd_after_flop = sum(1 for f in sd_facts if f["saw_flop"])
     sd_net = sum(f["net_bb"] for f in sd_facts)
+    sd_bb_100 = round(100.0 * sd_net / count, 2) if count else None
     nsd_net = sum(f["net_bb"] for f in nsd_facts)
     agg = sum(f["agg"] for f in facts)
     calls = sum(f["calls"] for f in facts)
     passive_other = sum(f["passive_other"] for f in facts)
     threebet_n = sum(1 for f in facts if f["threebet"])
     threebet_opps = sum(1 for f in facts if f["threebet_opp"])
+    fourbet_n = sum(1 for f in facts if f["fourbet"])
+    fourbet_opps = sum(1 for f in facts if f["fourbet_opp"])
     return {
         "hands": count,
         "net_chips": net_chips,
@@ -677,6 +727,9 @@ def seat_metrics(hands: Sequence[Hand], seat: str, bootstrap: int,
         "threebet_pct": _pct(threebet_n, threebet_opps),
         "threebet_count": threebet_n,
         "threebet_opportunities": threebet_opps,
+        "fourbet_pct": _pct(fourbet_n, fourbet_opps),
+        "fourbet_count": fourbet_n,
+        "fourbet_opportunities": fourbet_opps,
         "af": round(agg / calls, 2) if calls else None,
         "afq_pct": _pct(agg, agg + calls + passive_other),
         "postflop_aggressions": agg,
@@ -685,8 +738,10 @@ def seat_metrics(hands: Sequence[Hand], seat: str, bootstrap: int,
         "saw_flop_hands": flop_seen,
         "showdowns": len(sd_facts),
         "wtsd_pct": _pct(sd_after_flop, flop_seen),
-        "showdown_bb_per_100": round(100.0 * sd_net / count, 2) if count else None,
-        "non_showdown_bb_per_100": round(100.0 * nsd_net / count, 2) if count else None,
+        # The non-showdown rate takes the rounding residual so the two published
+        # rates sum exactly to bb_per_100 (rounding each side separately drifts).
+        "showdown_bb_per_100": sd_bb_100,
+        "non_showdown_bb_per_100": None if bb_100 is None else round(bb_100 - sd_bb_100, 2),
         "showdown_hands": len(sd_facts),
         "non_showdown_hands": len(nsd_facts),
         "showdown_net_bb": round(sd_net, 2),

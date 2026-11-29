@@ -1072,10 +1072,182 @@ class MalformedInputRegressionTests(unittest.TestCase):
         diag = analysis["inkling_diagnostics"]["Bot"]
         self.assertEqual(diag["decisions"], 2)
         self.assertEqual(diag["latency_missing"], 1)
-        self.assertTrue(any("non-numeric latency_ms" in w for w in analysis["warnings"]))
-        self.assertTrue(any("non-numeric strategy_rejected" in w
+        self.assertTrue(any("invalid latency_ms" in w for w in analysis["warnings"]))
+        self.assertTrue(any("invalid strategy_rejected" in w
                             for w in analysis["warnings"]))
         self.assertEqual(rc, 0)
+
+
+FRACTIONAL_CENTS_SAMPLE = """PokerStars Hand #77: Hold'em No Limit ($0.50/$1.00 USD) - 2026/01/01 00:00:00 ET
+Table 'T' 2-max Seat #1 is the button
+Seat 1: Hero ($50.00 in chips)
+Seat 2: Villain ($100.00 in chips)
+Hero: posts small blind $0.50
+Villain: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [8h 3d]
+Hero: raises $1.50 to $2.00
+Villain: folds
+Uncalled bet ($1.00) returned to Hero
+Hero collected $2.00 from pot
+*** SUMMARY ***
+Total pot $2.00 | Rake $0.00
+"""
+
+
+class ReviewRoundFourRegressionTests(unittest.TestCase):
+    """Regressions for the net split, PokerStars input, bad records and CLI polish."""
+
+    # 1. Redline/blueline net_bb conservation -----------------------------------
+
+    def test_showdown_and_non_showdown_net_bb_sum_exactly_to_total(self):
+        hands = [
+            make_hand(1, ["Hero", "Villain"], [], [], {"Hero": 425},
+                      bb=200, showdown=["Hero", "Villain"]),
+            make_hand(2, ["Hero", "Villain"], [], [], {"Hero": 425}, bb=200),
+        ]
+        metrics = analyzer.seat_metrics(hands, "Hero", 0, random.Random(0))
+        self.assertEqual(metrics["net_bb"], 4.25)
+        self.assertEqual(round(metrics["showdown_net_bb"] + metrics["non_showdown_net_bb"], 2),
+                         metrics["net_bb"])
+
+    def test_residual_split_holds_for_small_big_blind(self):
+        hands = [
+            make_hand(1, ["Hero", "Villain"], [], [], {"Hero": 1},
+                      bb=3, showdown=["Hero", "Villain"]),
+            make_hand(2, ["Hero", "Villain"], [], [], {"Hero": 1}, bb=3),
+            make_hand(3, ["Hero", "Villain"], [], [], {}, bb=3),
+        ]
+        metrics = analyzer.seat_metrics(hands, "Hero", 0, random.Random(0))
+        self.assertEqual(metrics["net_bb"], 0.67)
+        self.assertEqual(round(metrics["showdown_net_bb"] + metrics["non_showdown_net_bb"], 2),
+                         metrics["net_bb"])
+
+    # 2. PokerStars input ------------------------------------------------------
+
+    def test_zero_big_blind_block_is_rejected_not_crashing(self):
+        text = POKERSTARS_SAMPLE.replace("($1.00/$2.00 USD)", "($0.00/$0.00 USD)")
+        with self.assertRaises(analyzer.HandParseError):
+            analyzer.parse_pokerstars_hands(text, False)
+        warnings: List[str] = []
+        hands = analyzer.parse_pokerstars_hands(text + "\n\n" + POKERSTARS_SAMPLE,
+                                                False, warnings)
+        self.assertEqual(len(hands), 1)
+        self.assertTrue(any("skipped" in w for w in warnings), warnings)
+
+    def test_fractional_cent_file_keeps_chips_conserved_in_cents(self):
+        warnings: List[str] = []
+        hand = analyzer.parse_pokerstars_hands(FRACTIONAL_CENTS_SAMPLE, False, warnings)[0]
+        self.assertEqual(hand.big_blind, 100)  # $1.00 in cents
+        self.assertEqual(hand.net, {"Hero": 100, "Villain": -100})
+        self.assertEqual(sum(hand.net.values()), 0)
+        self.assertTrue(any("fractional dollars" in w for w in warnings), warnings)
+
+    def test_whole_dollar_file_keeps_one_chip_per_dollar(self):
+        self.assertEqual(analyzer._pokerstars_amount_scale(POKERSTARS_SAMPLE), 1)
+        self.assertEqual(analyzer._pokerstars_amount_scale(FRACTIONAL_CENTS_SAMPLE), 100)
+
+    def test_truncated_blocks_are_rejected_and_skipped(self):
+        no_summary = POKERSTARS_SAMPLE.split("*** SUMMARY ***")[0]
+        no_holes = POKERSTARS_SAMPLE.replace("*** HOLE CARDS ***\n", "")
+        for text in (no_summary, no_holes):
+            with self.assertRaises(analyzer.HandParseError):
+                analyzer.parse_pokerstars_hands(text, False)
+            warnings: List[str] = []
+            hands = analyzer.parse_pokerstars_hands(
+                "\n\n".join([POKERSTARS_SAMPLE, text, POKERSTARS_SAMPLE]), False, warnings)
+            self.assertEqual(len(hands), 2)
+            self.assertTrue(any("truncated" in w for w in warnings), warnings)
+
+    def test_invalid_card_in_pokerstars_block_is_skipped(self):
+        bad = POKERSTARS_SAMPLE.replace("Dealt to Hero [8h 3d]", "Dealt to Hero [8h 3x]")
+        warnings: List[str] = []
+        hands = analyzer.parse_pokerstars_hands(
+            "\n\n".join([POKERSTARS_SAMPLE, bad]), False, warnings)
+        self.assertEqual(len(hands), 1)
+        self.assertTrue(any("invalid card" in w for w in warnings), warnings)
+
+    # 3. Malformed JSONL containers, bools, non-finite telemetry ---------------
+
+    def test_malformed_jsonl_records_are_each_skipped_without_raising(self):
+        history = [{"type": "action", "street": "preflop", "seat": "hero", "action": "folds"}]
+        good = jsonl_hand(1, history=history, results=[{"seat": "Bot", "wins": SB + BB}],
+                          net={"hero": -SB, "Bot": SB})
+        base = dict(good)
+        broken = [
+            dict(base, hand_number=True),                       # bool collides with hand 1
+            dict(base, hand_number=2, bb_amount=True),          # bool big blind
+            dict(base, hand_number=3, net="junk"),              # non-dict net
+            dict(base, hand_number=4, history=[None]),          # null history entry
+            dict(base, hand_number=5, decisions=[None]),        # null decision
+            dict(base, hand_number=6, pot_total=float("inf")),  # non-finite amount
+            dict(base, hand_number=7, final_board="Ah Kd 2c 7s 9h Qc"),  # six cards
+            dict(base, hand_number=8, final_board="Zz"),        # invalid card token
+            dict(base, hand_number=9, history=[dict(history[0], seat=None,
+                                                    action="folds")]),
+        ]
+        lines = [json.dumps(good)] + [json.dumps(r) for r in broken]
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "session.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            loaded = analyzer.load_session(Path(tmp), None, public_only=False)
+        self.assertEqual([h.number for h in loaded.hands], [1])
+        self.assertEqual(len([w for w in loaded.warnings if "skipped" in w]), len(broken))
+
+    def test_bad_telemetry_is_ignored_and_output_stays_strict_json(self):
+        history = [{"type": "action", "street": "preflop", "seat": "hero", "action": "folds"}]
+        def hand(number, decision):
+            return jsonl_hand(number, history=history,
+                              results=[{"seat": "Bot", "wins": SB + BB}],
+                              net={"hero": -SB, "Bot": SB}, decisions=[decision])
+        base = {"seat": "Bot", "street": "preflop", "action": "call", "amount": None,
+                "fallback": False, "reason": ""}
+        records = [
+            hand(1, dict(base, latency_ms=float("nan"))),
+            hand(2, dict(base, latency_ms=float("inf"))),
+            hand(3, dict(base, latency_ms=-5.0)),
+            hand(4, dict(base, latency_ms=12.5, strategy_rejected=True)),
+            hand(5, dict(base, latency_ms=12.5, strategy_rejected=7)),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "session.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+            analysis = analyzer.analyze(Path(tmp))
+            # Strict JSON: no NaN/Infinity literals may reach analysis.json.
+            json.dumps(analysis, allow_nan=False)
+        self.assertEqual(analysis["hands"], 5)
+        diag = analysis["inkling_diagnostics"]["Bot"]
+        self.assertEqual(diag["latency_samples"], 2)  # only hands 4 and 5 keep latency
+        self.assertEqual(diag["latency_ms"]["max"], 12.5)
+        self.assertTrue(any("invalid strategy_rejected" in w for w in analysis["warnings"]))
+
+    # 4. Consistency and CLI polish --------------------------------------------
+
+    def test_markdown_reports_fourbet_and_blueline_terms(self):
+        hands = hh_fixture_hands()
+        analysis = analyzer.build_analysis(
+            analyzer.LoadedSession(hands=hands, summary={}, warnings=[],
+                                   sources={}, hh_hands=[]),
+            analyzer.SeatRoles(inkling=[], humans=["Hero"], scripted=["Villain"],
+                               inferred=True),
+            public_only=False, bootstrap=0, top=5, notable_max=5, seed=0)
+        report = analyzer._render_markdown(analysis)
+        self.assertIn("| 3-bet | 4-bet | AF | AFq |", report)
+        self.assertIn("Blueline (showdown) and redline (non-showdown)", report)
+        self.assertNotIn("Redline (showdown)", report)
+
+    def test_negative_top_and_notable_max_are_usage_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "session.jsonl").write_text(json.dumps(jsonl_hand(
+                1, history=[{"type": "action", "street": "preflop", "seat": "hero",
+                             "action": "folds"}],
+                results=[{"seat": "Bot", "wins": SB + BB}],
+                net={"hero": -SB, "Bot": SB})) + "\n", encoding="utf-8")
+            for flag in ("--top", "--notable-max", "--bootstrap"):
+                with self.subTest(flag=flag), \
+                        contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit) as caught:
+                    analyzer.main([tmp, flag, "-1"])
+                self.assertEqual(caught.exception.code, 2)
 
 
 if __name__ == "__main__":

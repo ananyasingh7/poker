@@ -11,7 +11,13 @@ SCRIPT = Path(__file__).with_name("durable_job.sh")
 
 
 def run(*args, jobs_dir):
-    env = dict(os.environ, POKER_JOBS_DIR=str(jobs_dir))
+    root = Path(jobs_dir)
+    env = dict(
+        os.environ,
+        POKER_JOBS_DIR=str(root / "jobs"),
+        POKER_JOB_RUNTIME_DIR=str(root / "runtime"),
+        PATH="/usr/bin:/bin:/usr/sbin:/sbin",
+    )
     return subprocess.run(["/bin/bash", str(SCRIPT), *args], capture_output=True, text=True, env=env)
 
 
@@ -94,6 +100,63 @@ class StateFiles(unittest.TestCase):
     def test_stale_submit_without_pid_is_failed(self):
         (self.dir / "submitted").write_text(f"{int(time.time()) - 600}\n")
         self.assertEqual(self.state()[:2], ["failed", "lost"])
+
+
+class LaunchAgentIsolation(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.worktree = Path(self.tmp.name) / "worktree"
+        self.worktree.mkdir()
+
+    def test_service_target_is_exact_label(self):
+        short = run("_service-target", "selftest-pre", jobs_dir=self.tmp.name)
+        longer = run("_service-target", "selftest-pre-extra", jobs_dir=self.tmp.name)
+        self.assertEqual(short.returncode, 0, short.stderr)
+        self.assertEqual(short.stdout.strip().rsplit("/", 1)[-1], "com.poker.job.selftest-pre")
+        self.assertEqual(longer.stdout.strip().rsplit("/", 1)[-1], "com.poker.job.selftest-pre-extra")
+        self.assertNotEqual(short.stdout.strip(), longer.stdout.strip())
+
+    def test_plist_detaches_from_worktree_and_session(self):
+        name = "selftest-plist"
+        rendered = run(
+            "_plist", name, "--cwd", str(self.worktree), "--", "true",
+            jobs_dir=self.tmp.name,
+        )
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        plist = rendered.stdout
+        self.assertIn("<key>AbandonProcessGroup</key><true/>", plist)
+        self.assertIn("<key>KeepAlive</key><false/>", plist)
+        self.assertIn("<key>RunAtLoad</key><true/>", plist)
+        self.assertIn("<key>StandardInPath</key><string>/dev/null</string>", plist)
+        self.assertIn("<string>com.poker.job.selftest-plist</string>", plist)
+        self.assertNotIn("-lc", plist)
+        self.assertNotIn("bash -l", plist)
+        self.assertNotIn(str(self.worktree), plist)
+        runtime = Path(self.tmp.name) / "runtime" / name
+        program = str(runtime / "run.sh")
+        self.assertIn(program, plist)
+        self.assertIn(f"<key>WorkingDirectory</key>\n  <string>{runtime}</string>", plist)
+        cmd = (runtime / "cmd.sh").read_text()
+        self.assertIn(str(self.worktree), cmd)
+        wrapper = (runtime / "run.sh").read_text()
+        self.assertNotIn("bash -l", wrapper)
+        self.assertNotIn("-lc", wrapper)
+        self.assertIn("setsid", wrapper)
+        self.assertIn("com.poker.job.selftest-plist", wrapper)
+        # Rendering must not bootstrap a job.
+        listed = subprocess.run(
+            ["launchctl", "print", f"gui/{os.getuid()}/com.poker.job.selftest-plist"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(listed.returncode, 0)
+
+    def test_no_broad_kill_helpers(self):
+        text = SCRIPT.read_text()
+        self.assertNotIn("killall", text)
+        self.assertNotIn("pkill -f", text)
+        self.assertNotIn("bash -lc", text)
+        self.assertNotIn("launchctl submit", text)
 
 
 if __name__ == "__main__":

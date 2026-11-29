@@ -1,11 +1,14 @@
 #!/bin/bash
-# ABOUTME: Durable local job runner: launches long commands under launchd, outside the agent process tree.
+# ABOUTME: Durable local job runner. One-shot LaunchAgent in gui/$UID, outside the agent process tree.
 # ABOUTME: Subcommands: start NAME -- CMD..., status NAME, logs NAME, stop NAME. State lives in runs/jobs/NAME/.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 JOBS_DIR="${POKER_JOBS_DIR:-$REPO_ROOT/runs/jobs}"
+# Program path must not sit inside a task worktree: the swarm stall reaper SIGTERMs any
+# process whose argv contains the worktree path. State files may still live in the worktree.
+RUNTIME_ROOT="${POKER_JOB_RUNTIME_DIR:-$HOME/.poker-durable-jobs}"
 LABEL_PREFIX="com.poker.job."
 LLAMA_DEFAULT_PORT=9935
 
@@ -16,12 +19,29 @@ usage: durable_job.sh start NAME [--cwd DIR] -- CMD...
        durable_job.sh logs NAME [-f]
        durable_job.sh stop NAME
 NAME must match [A-Za-z0-9._-]+ (max 64 chars).
+Stop and bootout touch only gui/$UID/com.poker.job.NAME (the exact label).
 USAGE
 }
 
 die() { echo "durable_job: $*" >&2; exit 2; }
 
 valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; }
+
+uid_of() { id -u; }
+
+label_of() { printf '%s%s' "$LABEL_PREFIX" "$1"; }
+
+# Exact launchd service target. A shorter name must not match a longer label.
+service_target() { printf 'gui/%s/%s' "$(uid_of)" "$(label_of "$1")"; }
+
+xml_escape() {
+    local s=$1
+    s=${s//&/&amp;}
+    s=${s//</&lt;}
+    s=${s//>/&gt;}
+    s=${s//\"/&quot;}
+    printf '%s' "$s"
+}
 
 # Echo the llama-server port if CMD... launches llama-server, else nothing.
 llama_port_of() {
@@ -61,66 +81,203 @@ job_state() {
     echo "failed lost $pid"   # wrapper died without recording an exit code
 }
 
-cmd_start() {
-    local name="${1:-}"; shift || true
-    valid_name "$name" || die "invalid or missing NAME"
-    local cwd="$REPO_ROOT"
+# Unload exactly one label. Never a prefix, never a glob.
+bootout_exact() {
+    local name="$1" target
+    target="$(service_target "$name")"
+    launchctl bootout "$target" 2>/dev/null || true
+    # Legacy submitted jobs are not bootstrapped plists. remove takes one exact label.
+    # Only call it when that exact service is loaded, so a shorter name cannot sweep a longer one.
+    if launchctl print "$target" >/dev/null 2>&1; then
+        launchctl remove "$(label_of "$name")" 2>/dev/null || true
+        launchctl bootout "$target" 2>/dev/null || true
+    fi
+    launchctl disable "$target" 2>/dev/null || true
+}
+
+write_job_files() {
+    local name="$1" cwd="$2" dir="$3" runtime="$4"
+    shift 4
+    local label target
+    label="$(label_of "$name")"
+    target="$(service_target "$name")"
+    mkdir -p "$dir" "$runtime"
+    printf '%s\n' "$cwd" > "$dir/cwd"
+    printf '%s\n' "$runtime" > "$dir/runtime_dir"
+    printf '%s\n' "$label" > "$dir/label"
+    # cmd.sh holds the quoted command. Its path is outside the worktree, so argv does not
+    # contain the worktree even though the script cds there.
+    {
+        echo '#!/bin/bash'
+        printf 'cd %q || exit 126\n' "$cwd"
+        printf 'exec'
+        printf ' %q' "$@"
+        echo
+    } > "$runtime/cmd.sh"
+    cat > "$runtime/run.sh" <<RUN
+#!/bin/bash
+# One-shot wrapper. KeepAlive is off; bootout the exact label after exit so nothing reruns.
+set -u
+dir=$(printf '%q' "$dir")
+runtime=$(printf '%q' "$runtime")
+target=$(printf '%q' "$target")
+name=$(printf '%q' "$name")
+# Bootout from a detached process. Calling launchctl bootout in this process
+# SIGTERMs the job and waits for it, which deadlocks and overwrites the exit code.
+bootout_later() {
+    python3 -c 'import os,sys,time
+try:
+    os.setsid()
+except OSError:
+    pass
+if os.fork() > 0:
+    os._exit(0)
+time.sleep(0.5)
+os.execv("/bin/launchctl", ["launchctl", "bootout", sys.argv[1]])' "\$target" >/dev/null 2>&1 || true
+}
+# A relaunch after exit_code exists must not run the command again.
+if [[ -f "\$dir/exit_code" ]]; then bootout_later; exit 0; fi
+# New session when launchd did not already make this process the session leader.
+if [[ -z "\${POKER_JOB_SESSION:-}" ]]; then
+    export POKER_JOB_SESSION=1
+    if command -v python3 >/dev/null 2>&1; then
+        exec python3 -c 'import os,sys
+try:
+    os.setsid()
+except OSError:
+    pass
+os.execv("/bin/bash", ["/bin/bash", sys.argv[1]])' "\$0"
+    fi
+fi
+echo \$\$ > "\$dir/pid"
+date '+%F %T' > "\$dir/started_at"
+echo "\$(date '+%F %T') START \$name" >> "\$dir/job.log"
+wrote=0
+finish() {
+    [[ "\$wrote" == 1 ]] && return 0
+    wrote=1
+    local rc=\$1
+    echo "\$(date '+%F %T') END \$name exit=\$rc" >> "\$dir/job.log"
+    echo "\$rc" > "\$dir/exit_code.tmp" && mv "\$dir/exit_code.tmp" "\$dir/exit_code"
+    date '+%F %T' > "\$dir/finished_at"
+    bootout_later
+}
+on_signal() { finish 143; exit 143; }
+trap on_signal TERM INT HUP
+set +e
+/bin/bash "\$runtime/cmd.sh" >> "\$dir/job.log" 2>&1
+rc=\$?
+set -e
+finish "\$rc"
+exit "\$rc"
+RUN
+    chmod +x "$runtime/cmd.sh" "$runtime/run.sh"
+    # PATH captured at submit time. A login shell inherited the agent session and
+    # sourced .profile from a launchd daemon, so the program is non-interactive bash.
+    local path_val="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+    local home_val="${HOME:-/}"
+    local user_val="${USER:-$(id -un)}"
+    local lang_val="${LANG:-en_US.UTF-8}"
+    {
+        echo '<?xml version="1.0" encoding="UTF-8"?>'
+        echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+        echo '<plist version="1.0"><dict>'
+        echo '  <key>Label</key>'
+        printf '  <string>%s</string>\n' "$(xml_escape "$label")"
+        echo '  <key>ProgramArguments</key>'
+        echo '  <array>'
+        printf '    <string>%s</string>\n' "$(xml_escape "/bin/bash")"
+        printf '    <string>%s</string>\n' "$(xml_escape "$runtime/run.sh")"
+        echo '  </array>'
+        echo '  <key>WorkingDirectory</key>'
+        printf '  <string>%s</string>\n' "$(xml_escape "$runtime")"
+        echo '  <key>StandardInPath</key><string>/dev/null</string>'
+        echo '  <key>StandardOutPath</key>'
+        printf '  <string>%s</string>\n' "$(xml_escape "$dir/launchd.out")"
+        echo '  <key>StandardErrorPath</key>'
+        printf '  <string>%s</string>\n' "$(xml_escape "$dir/launchd.err")"
+        # Default is false: when the root dies, launchd SIGTERMs the process group.
+        # That second signal is what llama-server logged as "second interrupt".
+        echo '  <key>AbandonProcessGroup</key><true/>'
+        echo '  <key>KeepAlive</key><false/>'
+        # Bootstrap only loads the job. RunAtLoad starts it once; KeepAlive stays off.
+        echo '  <key>RunAtLoad</key><true/>'
+        echo '  <key>EnvironmentVariables</key><dict>'
+        printf '    <key>PATH</key><string>%s</string>\n' "$(xml_escape "$path_val")"
+        printf '    <key>HOME</key><string>%s</string>\n' "$(xml_escape "$home_val")"
+        printf '    <key>USER</key><string>%s</string>\n' "$(xml_escape "$user_val")"
+        printf '    <key>LANG</key><string>%s</string>\n' "$(xml_escape "$lang_val")"
+        printf '    <key>POKER_DURABLE_JOB</key><string>%s</string>\n' "$(xml_escape "$name")"
+        if [[ -n "${POKER_LOCAL_MODELS:-}" ]]; then
+            printf '    <key>POKER_LOCAL_MODELS</key><string>%s</string>\n' "$(xml_escape "$POKER_LOCAL_MODELS")"
+        fi
+        echo '  </dict>'
+        echo '</dict></plist>'
+    } > "$runtime/job.plist"
+}
+
+# Sets START_NAME, START_CWD, START_CMD. Bash 3.2 has no namerefs.
+parse_start_args() {
+    START_NAME="${1:-}"; shift || true
+    valid_name "$START_NAME" || die "invalid or missing NAME"
+    START_CWD="$REPO_ROOT"
     while [[ $# -gt 0 && "$1" != "--" ]]; do
         case "$1" in
-            --cwd) [[ $# -ge 2 ]] || die "--cwd needs a directory"; cwd="$2"; shift 2 ;;
+            --cwd) [[ $# -ge 2 ]] || die "--cwd needs a directory"; START_CWD="$2"; shift 2 ;;
             *) die "unexpected argument before --: $1" ;;
         esac
     done
     [[ "${1:-}" == "--" ]] || die "missing -- before command"
     shift
     [[ $# -gt 0 ]] || die "empty command"
-    [[ -d "$cwd" ]] || die "cwd does not exist: $cwd"
+    [[ -d "$START_CWD" ]] || die "cwd does not exist: $START_CWD"
+    START_CMD=("$@")
+}
 
-    local dir="$JOBS_DIR/$name" label="$LABEL_PREFIX$name"
+cmd_start() {
+    parse_start_args "$@"
+    local name="$START_NAME" cwd="$START_CWD"
+    local dir="$JOBS_DIR/$name" runtime="$RUNTIME_ROOT/$name"
     if [[ -d "$dir" ]]; then
         read -r state rc pid <<<"$(job_state "$dir")"
         if [[ "$state" == "running" ]]; then
             echo "$name: already running (pid $pid); not starting a second copy"; return 0
         fi
     fi
-    local lport; lport="$(llama_port_of "$@")"
+    local lport; lport="$(llama_port_of "${START_CMD[@]}")"
     if [[ -n "$lport" ]] && port_serving "$lport"; then
         echo "$name: llama-server already serving on :$lport; not starting a second one"; return 0
     fi
 
-    launchctl remove "$label" 2>/dev/null || true
-    rm -rf "$dir"; mkdir -p "$dir"
-    printf '%s\n' "$cwd" > "$dir/cwd"
-    # cmd.sh holds the quoted command; run.sh records pid/exit code around it.
-    { echo '#!/bin/bash'; printf 'cd %q || exit 126\n' "$cwd"; printf 'exec'; printf ' %q' "$@"; echo; } > "$dir/cmd.sh"
-    cat > "$dir/run.sh" <<RUN
-#!/bin/bash
-# launchd restarts exited submit jobs; never rerun once an exit code is recorded.
-[ -f "$dir/exit_code" ] && { launchctl remove "$label" 2>/dev/null; exit 0; }
-echo \$\$ > "$dir/pid"
-date '+%F %T' > "$dir/started_at"
-echo "\$(date '+%F %T') START $name" >> "$dir/job.log"
-/bin/bash "$dir/cmd.sh" >> "$dir/job.log" 2>&1
-rc=\$?
-echo "\$(date '+%F %T') END $name exit=\$rc" >> "$dir/job.log"
-echo \$rc > "$dir/exit_code.tmp" && mv "$dir/exit_code.tmp" "$dir/exit_code"
-date '+%F %T' > "$dir/finished_at"
-launchctl remove "$label" 2>/dev/null
-RUN
-    chmod +x "$dir/cmd.sh" "$dir/run.sh"
+    bootout_exact "$name"
+    tmux kill-session -t "poker-job-$name" 2>/dev/null || true
+    rm -rf "$dir" "$runtime"
+    write_job_files "$name" "$cwd" "$dir" "$runtime" "${START_CMD[@]}"
     date +%s > "$dir/submitted"
     : > "$dir/job.log"
 
-    if launchctl submit -l "$label" -o "$dir/launchd.out" -e "$dir/launchd.err" -- /bin/bash -lc "exec /bin/bash '$dir/run.sh'" 2>"$dir/submit.err"; then
+    local target; target="$(service_target "$name")"
+    launchctl enable "$target" 2>/dev/null || true
+    if launchctl bootstrap "gui/$(uid_of)" "$runtime/job.plist" 2>"$dir/submit.err"; then
         echo launchd > "$dir/launcher"
-        echo "$name: submitted to launchd as $label (logs: $dir/job.log)"
+        echo "$name: bootstrapped $target (logs: $dir/job.log)"
     else
-        command -v tmux >/dev/null 2>&1 || die "launchctl submit failed ($(cat "$dir/submit.err")) and tmux is unavailable"
-        tmux kill-session -t "poker-job-$name" 2>/dev/null || true
-        tmux new-session -d -s "poker-job-$name" "/bin/bash '$dir/run.sh'" || die "tmux fallback failed"
+        command -v tmux >/dev/null 2>&1 || die "launchctl bootstrap failed ($(cat "$dir/submit.err")) and tmux is unavailable"
+        tmux new-session -d -s "poker-job-$name" -c "$runtime" "/bin/bash $(printf '%q' "$runtime/run.sh")" \
+            || die "tmux fallback failed"
         echo tmux > "$dir/launcher"
         echo "$name: launched in tmux session poker-job-$name (logs: $dir/job.log)"
     fi
+}
+
+cmd_plist() {
+    # Test hook: write the plist and wrapper, do not bootstrap.
+    parse_start_args "$@"
+    local name="$START_NAME" cwd="$START_CWD"
+    local dir="$JOBS_DIR/$name" runtime="$RUNTIME_ROOT/$name"
+    rm -rf "$dir" "$runtime"
+    write_job_files "$name" "$cwd" "$dir" "$runtime" "${START_CMD[@]}"
+    cat "$runtime/job.plist"
 }
 
 cmd_status() {
@@ -150,11 +307,16 @@ cmd_stop() {
     [[ -d "$dir" ]] || { echo "$name: unknown (no such job)"; return 3; }
     read -r state rc pid <<<"$(job_state "$dir")"
     touch "$dir/stopped"
-    launchctl remove "$LABEL_PREFIX$name" 2>/dev/null || true
+    bootout_exact "$name"
     tmux kill-session -t "poker-job-$name" 2>/dev/null || true
+    local runtime=""; [[ -f "$dir/runtime_dir" ]] && runtime="$(cat "$dir/runtime_dir")"
     if [[ "$pid" != "-" ]] && kill -0 "$pid" 2>/dev/null; then
-        pkill -TERM -P "$pid" 2>/dev/null || true   # the job command
-        kill -TERM "$pid" 2>/dev/null || true
+        local cmd=""; cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+        # Recycled pids are left alone. Only the wrapper we started (its path is outside the worktree).
+        if [[ -n "$runtime" && "$cmd" == *"$runtime"* ]]; then
+            pkill -TERM -P "$pid" 2>/dev/null || true   # the job command, children of this pid only
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
     fi
     [[ -f "$dir/exit_code" ]] || echo 143 > "$dir/exit_code"
     echo "$name: stopped"
@@ -167,8 +329,10 @@ main() {
         status) cmd_status "$@" ;;
         logs) cmd_logs "$@" ;;
         stop) cmd_stop "$@" ;;
-        _llama-port) llama_port_of "$@" ;;     # test hook
-        _state) job_state "$1" ;;              # test hook
+        _llama-port) llama_port_of "$@" ;;
+        _state) job_state "$1" ;;
+        _plist) cmd_plist "$@" ;;
+        _service-target) valid_name "${1:-}" || die "invalid or missing NAME"; service_target "$1" ;;
         -h|--help|help|"") usage; [[ -n "$sub" ]] || return 2 ;;
         *) usage >&2; die "unknown subcommand: $sub" ;;
     esac

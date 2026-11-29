@@ -229,8 +229,16 @@ def default_datum_builder(payload: Dict[str, Any]) -> Any:
         return _tinker.Datum(
             model_input=_tinker.ModelInput.from_ints(payload["tokens"]),
             loss_fn_inputs={
-                "weights": _tinker.TensorData.from_list(payload["weights"]),
-                "target_tokens": _tinker.TensorData.from_list(payload["target_tokens"]),
+                "weights": _tinker.TensorData(
+                    data=payload["weights"],
+                    dtype="float32",
+                    shape=[len(payload["weights"])],
+                ),
+                "target_tokens": _tinker.TensorData(
+                    data=payload["target_tokens"],
+                    dtype="int64",
+                    shape=[len(payload["target_tokens"])],
+                ),
             },
         )
     return payload

@@ -94,9 +94,14 @@ class FakeTrainingClient:
             FakeFBResult(loss_fn_outputs=[FakeOutput(logprobs=[-0.5, -0.7]) for _ in batch])
         )
 
-    def optim_step(self, params):
+    def optim_step(self, optim_params=None, *, adam_params=None):
+        """Mirror tinker 0.39 ``TrainingClient.optim_step`` (adam_params kwarg)."""
+        params = adam_params if adam_params is not None else optim_params
+        learning_rate = (
+            params["learning_rate"] if isinstance(params, dict) else params.learning_rate
+        )
         self.optim_steps.append(params)
-        self.service.optim_lrs.append(params["learning_rate"])
+        self.service.optim_lrs.append(learning_rate)
         return FakeFuture(None)
 
     def save_weights_external(self, name):
@@ -410,7 +415,9 @@ class TestEVWeightScaling(unittest.TestCase):
         clock = FakeClock(
             [IN_WINDOW, datetime(2026, 2, 10, 0, 0), datetime(2026, 2, 10, 1, 0)]
         )
-        run_training(**train_kwargs(dataset, tmp / "run", service, clock, batch_size=1))
+        kwargs = train_kwargs(dataset, tmp / "run", service, clock, batch_size=1)
+        kwargs["datum_builder"] = lambda payload: payload  # inspect raw payloads
+        run_training(**kwargs)
         high_batch, low_batch = service.fb_batches[0], service.fb_batches[1]
         self.assertEqual(high_batch[0]["weights"], [8.0] * len(high_batch[0]["weights"]))
         self.assertEqual(low_batch[0]["weights"], [0.1] * len(low_batch[0]["weights"]))

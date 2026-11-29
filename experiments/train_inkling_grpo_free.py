@@ -938,6 +938,7 @@ class TinkerBackend:
         self.renderer: Any = None
         self.header: list[int] = []
         self.stops: list[int] = []
+        self._snapshot_samplers: dict[str, Any] = {}
 
     def _tensor_data(self, values: list[int] | list[float], dtype: str) -> Any:
         if self.sdk is not None and hasattr(self.sdk, "TensorData"):
@@ -989,7 +990,13 @@ class TinkerBackend:
         guard()
         # Anchor KL regularization to the starting Stage 2A/2B CoT SFT checkpoint
         # when provided, or to the canonical free base model when starting fresh.
-        if anchor_path:
+        if anchor_path and anchor_path == load_path:
+            # SDK 0.39.2: ``save_weights_external`` paths are HF-format exports and
+            # are not guaranteed loadable by ``create_sampling_client(model_path=)``.
+            # The just-loaded training client already holds exactly the anchor
+            # weights, so snapshot those into a sampler instead.
+            self.reference = _resolved(self.client.save_weights_and_get_sampling_client())
+        elif anchor_path:
             self.reference = _resolved(
                 self.service.create_sampling_client(model_path=anchor_path)
             )
@@ -1081,9 +1088,12 @@ class TinkerBackend:
         guard()
         if snapshot_path is None:
             return self._make_sampler_fn(self.reference, guard)
-        sampler = _resolved(
-            self.service.create_sampling_client(model_path=snapshot_path)
-        )
+        sampler = self._snapshot_samplers.get(snapshot_path)
+        if sampler is None:  # e.g. after a nightly resume: only the path survives
+            sampler = _resolved(
+                self.service.create_sampling_client(model_path=snapshot_path)
+            )
+            self._snapshot_samplers[snapshot_path] = sampler
         return self._make_sampler_fn(sampler, guard)
 
     def backward(self, payloads: Sequence[dict[str, Any]]) -> None:
@@ -1118,16 +1128,24 @@ class TinkerBackend:
         _resolved(self.client.optim_step(params))
 
     def save(self, step: int) -> str:
-        return str(_resolved(self.client.save_weights_external(f"grpo-{step:06d}")).path)
+        path = str(_resolved(self.client.save_weights_external(f"grpo-{step:06d}")).path)
+        # Cache a sampler of the exact saved weights so self-play snapshots never
+        # depend on sampling directly from an external-format checkpoint path.
+        self._snapshot_samplers[path] = _resolved(
+            self.client.save_weights_and_get_sampling_client()
+        )
+        return path
 
     def delete(self, path: str) -> None:
+        self._snapshot_samplers.pop(path, None)
         _resolved(
             self.service.create_rest_client().delete_checkpoint_from_tinker_path(path)
         )
 
     def close(self) -> None:
         if hasattr(self.service, "close"):
-            self.service.close()
+            # SDK 0.39.2: ``close(status, detail=None)`` requires a terminal status.
+            _resolved(self.service.close("success"))
 
 
 # ---------------------------------------------------------------------------

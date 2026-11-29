@@ -239,5 +239,69 @@ class LaunchAgentIsolation(unittest.TestCase):
         self.assertIn("swarm-data/worktrees", rendered.stderr)
 
 
+class ReapedArgv(unittest.TestCase):
+    """The child's argv and lsof cwd must never contain a task worktree path."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_command_path_inside_a_worktree_is_refused(self):
+        script = str(SCRIPT.resolve())  # lives in this task worktree
+        if "/swarm-data/worktrees" not in script:
+            self.skipTest("test checkout is not under swarm-data/worktrees")
+        for command in ([script, "x"], ["/bin/echo", script], ["/bin/echo", "--flag=" + script]):
+            r = run("_plist", "selftest-badarg", "--", *command, jobs_dir=self.tmp.name)
+            self.assertEqual(r.returncode, 2, command)
+            self.assertIn("swarm task worktree", r.stderr)
+        self.assertFalse((Path(self.tmp.name) / "runtime" / "selftest-badarg").exists())
+
+    def test_relative_command_resolving_into_a_worktree_is_refused(self):
+        repo = SCRIPT.resolve().parents[1]
+        if "/swarm-data/worktrees" not in str(repo):
+            self.skipTest("test checkout is not under swarm-data/worktrees")
+        link = Path(self.tmp.name) / "linked"
+        link.symlink_to(repo)
+        r = run("_plist", "selftest-linkarg", "--cwd", self.tmp.name, "--",
+                "/bin/echo", "linked/experiments/durable_job.sh", jobs_dir=self.tmp.name)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("resolves under a swarm task worktree", r.stderr)
+
+    def test_live_process_has_no_worktree_in_argv_or_cwd(self):
+        if subprocess.run(["launchctl", "print", f"gui/{os.getuid()}"],
+                          capture_output=True).returncode != 0:
+            self.skipTest("no launchd gui domain")
+        name = f"selftest-live-{os.getpid()}"
+        cwd = Path(self.tmp.name) / "cwd"
+        cwd.mkdir()
+        started = run("start", name, "--cwd", str(cwd), "--", "/bin/sleep", "30",
+                      jobs_dir=self.tmp.name)
+        try:
+            self.assertEqual(started.returncode, 0, started.stderr)
+            pid = None
+            for _ in range(40):
+                state = run("status", name, jobs_dir=self.tmp.name).stdout
+                if "running pid=" in state:
+                    candidate = state.split("pid=")[1].split()[0]
+                    if candidate.isdigit():  # "-" until the wrapper records its pid
+                        pid = candidate
+                        break
+                time.sleep(0.25)
+            self.assertIsNotNone(pid, "job never reported running")
+            time.sleep(0.5)
+            pids = [pid] + subprocess.run(
+                ["pgrep", "-P", pid], capture_output=True, text=True).stdout.split()
+            argv = subprocess.run(["ps", "-o", "command=", "-p", ",".join(pids)],
+                                  capture_output=True, text=True).stdout
+            lsof = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fn", "-p", ",".join(pids)],
+                                  capture_output=True, text=True).stdout
+            self.assertIn("sleep", argv)
+            self.assertNotIn("/swarm-data/worktrees", argv)
+            self.assertIn(os.path.realpath(cwd), lsof)
+            self.assertNotIn("/swarm-data/worktrees", lsof)
+        finally:
+            run("stop", name, jobs_dir=self.tmp.name)
+
+
 if __name__ == "__main__":
     unittest.main()

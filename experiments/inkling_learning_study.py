@@ -147,8 +147,8 @@ PROTOCOL = {
     "notebook_every": 5,
     "max_tokens": 2048,
     "probe_max_tokens": 512,
-    "timeout_ms": 120_000,
-    "probe_timeout_s": 120,
+    "timeout_ms": 900_000,
+    "probe_timeout_s": 900,
     "max_attempts": 2,
     "max_consecutive_failures": 0,
     "spend_limit_usd": 0.0001,
@@ -942,6 +942,11 @@ def execute(args) -> None:
         # analysis reads whichever seeds completed (coverage is reported).
         previous["design"].pop("seeds", None)
         current.pop("seeds", None)
+        # Request timeouts are serving-capacity settings, not science: with
+        # four lanes sharing one server a notebook call can exceed 120 s.
+        for design_part in (previous["design"], current):
+            for key in ("timeout_ms", "probe_timeout_s"):
+                design_part.get("protocol", {}).pop(key, None)
         if previous["design"] != current:
             raise ValueError("Design differs from manifest; use a new --runs directory")
     else:

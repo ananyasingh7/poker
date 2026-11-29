@@ -630,7 +630,9 @@ class Table:
             if amount is None:
                 raise LegalActionError(f"{action} requires an amount")
             amount = int(amount)
-            if to_call == 0:
+            # Opening bet only when nothing is bet this street.  The
+            # preflop BB option (to_call == 0, current_bet > 0) is a raise.
+            if self.current_bet == 0:
                 if not la["bet"]:
                     raise LegalActionError("cannot open bet now")
                 lo, hi = la["bet"]
@@ -645,7 +647,7 @@ class Table:
                 self._after_aggression(seat_idx, amount, prev_bet)
             else:
                 if not la["raise"]:
-                    if la["call_allin"]:
+                    if to_call > 0 and la["call_allin"]:
                         self.apply_action(seat_idx, "call_allin")
                         return
                     raise LegalActionError("cannot raise now")

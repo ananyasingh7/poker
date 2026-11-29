@@ -254,3 +254,20 @@ experiments/durable_job.sh stop NAME
   End your turn after `start`; check `status NAME` at the start of your next turn
   and read `logs NAME`. Do not wait on it in-turn.
 - Zero spend still applies: only loopback endpoints, no paid APIs.
+
+### D.1 Known limitation: launchd cannot read /Volumes/FastSSD
+
+macOS privacy (TCC) denies launchd-spawned jobs access to the external volume
+(`Operation not permitted`; `llama-server` hangs at dyld open with 0 CPU). The
+boot disk is too small for a second copy of the 17.6 GB gguf, so for any job that
+loads the SSD-resident model, start detached from an agent shell (which has the
+access) with GNU `screen` (tmux is not installed):
+
+```
+screen -dmS NAME sh -c 'CMD > runs/NAME.log 2>&1'   # list: screen -ls, stop: screen -S NAME -X quit
+```
+
+Serve once with continuous batching and run several study lanes against it:
+`INKLING_PARALLEL=4 scripts/serve-inkling-local.sh --port 9934 --ctx-size 32768 --reasoning on --effort low`
+(ctx-size is shared across slots), then one `experiments/run_phase1_chain.sh DIRECTION ARM` lane per
+screen session without `--spawn-server`. Check `screen -ls` at the start of each turn.

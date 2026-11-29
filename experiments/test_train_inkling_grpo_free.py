@@ -15,6 +15,7 @@ import io
 import json
 import random
 import sys
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -223,6 +224,7 @@ class _FakeTrainingClient:
         self.optim_calls: list[Any] = []
         self.saved_external: list[str] = []
         self.sampler = _FakeSamplingClient("learner")
+        self.sampler_snapshots = 0
 
     def get_info(self) -> Any:
         return SimpleNamespace(
@@ -230,10 +232,12 @@ class _FakeTrainingClient:
             lora_rank=self.rank,
         )
 
-    def get_tokenizer(self) -> _FakeTokenizer:
-        return _FakeTokenizer()
+    def get_tokenizer(self) -> Any:
+        # Faithful to tinker 0.39.2 on thinkingmachines/* models.
+        raise RuntimeError("Thinking Machines models do not support get_tokenizer.")
 
     def save_weights_and_get_sampling_client(self) -> _FakeFuture:
+        self.sampler_snapshots += 1
         return _FakeFuture(self.sampler)
 
     def forward_backward(self, batch: list[_FakeDatum], loss_fn: str) -> _FakeFuture:
@@ -271,6 +275,8 @@ class _FakeTinkerService:
         return _FakeFuture(tc)
 
     def create_sampling_client(self, **kwargs: Any) -> _FakeFuture:
+        if "/external_weights/" in str(kwargs.get("model_path", "")):
+            raise ValueError("external weights are not sampler checkpoints")
         self.sampling_specs.append(dict(kwargs))
         tag = kwargs.get("model_path") or kwargs.get("base_model") or "unknown"
         return _FakeFuture(_FakeSamplingClient(str(tag)))
@@ -285,13 +291,87 @@ class _FakeTinkerService:
 
         return _Rest()
 
-    def close(self) -> None:
+    def close(self, status: str, detail: str | None = None) -> _FakeFuture:
+        # Mirrors tinker 0.39.2 ``ServiceClient.close(status, detail=None)``.
+        assert status in ("success", "errored", "interrupted")
         self.closed = True
+        return _FakeFuture(None)
 
 
 # ---------------------------------------------------------------------------
 # Test Suite
 # ---------------------------------------------------------------------------
+
+
+SDK_SIGNATURE_CHECK = r"""
+import inspect, json, sys, tinker
+from tinker import types as t
+from tinker.lib.public_interfaces import rest_client as r
+bad = []
+def bind(fn, *a, **k):
+    try: inspect.signature(fn).bind(*a, **k)
+    except TypeError as e: bad.append(f"{fn.__qualname__}: {e}")
+S, T, C = tinker.ServiceClient, tinker.TrainingClient, tinker.SamplingClient
+bind(S.create_lora_training_client, None, base_model="m", rank=16)
+bind(S.create_training_client_from_state, None, "p", base_model="m")
+bind(S.create_sampling_client, None, model_path="p")
+bind(S.create_sampling_client, None, base_model="m")
+bind(S.close, None, "success")
+bind(T.load_state, None, "p")
+bind(T.forward_backward, None, [], "importance_sampling")
+bind(T.optim_step, None, t.AdamParams(learning_rate=1e-5, beta1=0.9, beta2=0.95, eps=1e-8))
+bind(T.save_weights_external, None, "grpo-000001")
+bind(T.save_weights_and_get_sampling_client, None)
+bind(C.sample, None, prompt=1, num_samples=1, sampling_params=t.SamplingParams(max_tokens=1, temperature=1.0, seed=1, stop=[1]))
+bind(C.compute_logprobs, None, 1)
+bind(r.RestClient.delete_checkpoint_from_tinker_path, None, "tinker://x")
+assert "loss_fn" in inspect.signature(T.forward_backward).parameters
+assert {"path"} <= set(t.SaveWeightsExternalResponse.model_fields)
+assert "model_name" in t.GetInfoResponse.model_fields["model_data"].annotation.model_fields
+assert "lora_rank" in t.GetInfoResponse.model_fields
+assert "importance_sampling" in t.LossFnType.__args__
+t.Datum(model_input=t.ModelInput.from_ints([1, 2]), loss_fn_inputs={
+    "target_tokens": t.TensorData(data=[1, 2], dtype="int64", shape=[2]),
+    "logprobs": t.TensorData(data=[0.1, 0.2], dtype="float32", shape=[2])})
+print(json.dumps({"version": tinker.__version__, "bad": bad}))
+"""
+REAL_TINKER_PYTHON = Path("/Users/ananyasingh/poker/runs/inkling-training-env/bin/python")
+
+
+class RealSdkSignatureTests(unittest.TestCase):
+    @unittest.skipUnless(REAL_TINKER_PYTHON.is_file(), "inkling training venv not present")
+    def test_calls_bind_against_installed_tinker_sdk(self) -> None:
+        # Offline: only inspects signatures/pydantic types; never opens a client.
+        out = subprocess.run(
+            [str(REAL_TINKER_PYTHON), "-I", "-c", SDK_SIGNATURE_CHECK],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        report = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(report["bad"], [])
+
+    @unittest.skipUnless(REAL_TINKER_PYTHON.is_file(), "inkling training venv not present")
+    def test_real_tml_tokenizer_renderer_header_and_stops(self) -> None:
+        code = (
+            "import json, tinker\n"
+            "from tinker_cookbook import renderers, tokenizer_utils\n"
+            f"m={grpo.BASE_MODEL!r}\n"
+            "tok=tokenizer_utils.get_tokenizer(m); r=renderers.get_renderer('tml_v0',tok)\n"
+            "u=[{'role':'user','content':'hello'}]\n"
+            "full=r.build_supervised_examples(u+[{'role':'assistant','content':'hello'}])[0][0].to_ints()\n"
+            "off=r.build_generation_prompt(u).length\n"
+            "h=full[off:off+2]\n"
+            "end=next(t for t in reversed(full) if tok.decode([t])=='<|end_message|>')\n"
+            "stops=list(dict.fromkeys([end,*r.get_stop_sequences()]))\n"
+            "tinker.types.SamplingParams(max_tokens=1,stop=stops)\n"
+            "print(json.dumps([tok.decode(h),stops]))\n"
+        )
+        out = subprocess.run(
+            [str(REAL_TINKER_PYTHON), "-I", "-c", code],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        header, stops = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(header, "<|message_model|><|content_text|>")
+        self.assertEqual(stops, [200010, 200006])
 
 
 class TrainerTests(unittest.TestCase):
@@ -541,6 +621,26 @@ class TrainerTests(unittest.TestCase):
             finally:
                 grpo.datetime = orig_dt
 
+    def test_night_two_resume_never_samples_external_weights_paths(self) -> None:
+        svc = _FakeTinkerService()
+        backend = grpo.TinkerBackend(
+            grpo.BASE_MODEL, service=svc, sdk=_FakeSDK,
+            renderer_factory=lambda _n, tok: _FakeRenderer(tok),
+            tokenizer_factory=lambda _m: _FakeTokenizer(),
+        )
+        guard = lambda: None
+        backend.open(
+            "tinker://r/external_weights/grpo-000001", guard,
+            anchor_path="tinker://r/external_weights/final",
+        )
+        backend.snapshot_policy("tinker://r/external_weights/grpo-000001", guard)
+        self.assertEqual(svc.sampling_specs, [])
+        self.assertEqual(
+            [tc.loaded_from for tc in svc.training_clients],
+            ["tinker://r/external_weights/grpo-000001", "tinker://r/external_weights/final",
+             "tinker://r/external_weights/grpo-000001"],
+        )
+
     def test_tinker_backend_sdk_wiring_and_sft_kl_anchor(self) -> None:
         # 1. Starting from a Stage 2A/2B CoT SFT checkpoint (multi-line checkpoints.jsonl)
         sft_dir = self.directory / "sft_2b"
@@ -569,6 +669,7 @@ class TrainerTests(unittest.TestCase):
                 service=fake_service,
                 sdk=_FakeSDK,
                 renderer_factory=lambda _name, tok: _FakeRenderer(tok),
+                tokenizer_factory=lambda _m: _FakeTokenizer(),
             )
 
         def sdk_rollout(
@@ -601,7 +702,9 @@ class TrainerTests(unittest.TestCase):
         tc = fake_service.training_clients[0]
         self.assertEqual(tc.loaded_from, "tinker://sft/final")
         # KL reference MUST anchor to the SFT parent checkpoint, NOT raw base model!
-        self.assertEqual(fake_service.sampling_specs[0], {"model_path": "tinker://sft/final"})
+        # (SDK 0.39.2: anchor is a snapshot of the loaded client, not an external path.)
+        self.assertEqual(fake_service.sampling_specs, [])
+        self.assertGreaterEqual(tc.sampler_snapshots, 1)
         batch, loss_fn = tc.fb_calls[0]
         self.assertEqual(loss_fn, "importance_sampling")
         self.assertTrue(all(isinstance(d, _FakeDatum) for d in batch))
@@ -636,6 +739,7 @@ class TrainerTests(unittest.TestCase):
                     service=bad_rank_service,
                     sdk=_FakeSDK,
                     renderer_factory=lambda _n, tok: _FakeRenderer(tok),
+                    tokenizer_factory=lambda _m: _FakeTokenizer(),
                 ),
                 rollout_runner=sdk_rollout,
                 clock=lambda: OPEN,

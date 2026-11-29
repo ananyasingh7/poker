@@ -36,6 +36,7 @@ from train_inkling_cot_free import (  # noqa: E402
     example_weight,
     example_weights,
     filter_by_length,
+    _output_logprobs,
     load_examples,
     run_training,
 )
@@ -373,6 +374,20 @@ class TestCosineLR(unittest.TestCase):
         self.assertAlmostEqual(lrs[0], 6e-5)
         self.assertAlmostEqual(lrs[1], 4.5e-5)  # cosine(1/3): 0.75 * peak
         self.assertAlmostEqual(lrs[2], 1.5e-5)  # cosine(2/3): 0.25 * peak
+
+
+class TestOutputLogprobs(unittest.TestCase):
+    def test_tensor_data_like_value_is_converted(self):
+        class FakeTensorData:
+            def tolist(self):
+                return [-0.5, -1.25]
+
+        self.assertEqual(_output_logprobs({"logprobs": FakeTensorData()}), [-0.5, -1.25])
+
+    def test_plain_list_and_missing_values(self):
+        self.assertEqual(_output_logprobs(SimpleNamespace(logprobs=[-0.1])), [-0.1])
+        self.assertEqual(_output_logprobs({}), [])
+        self.assertEqual(_output_logprobs(SimpleNamespace(logprobs=None)), [])
 
 
 class TestEVWeightScaling(unittest.TestCase):

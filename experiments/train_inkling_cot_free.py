@@ -448,10 +448,7 @@ def run_training(
         outputs = fb.result().loss_fn_outputs if hasattr(fb.result(), "loss_fn_outputs") else fb.result()["loss_fn_outputs"]
         opt.result()
 
-        logprobs = [
-            list(getattr(o, "logprobs", None) or o.get("logprobs") or [])
-            for o in outputs
-        ]
+        logprobs = [_output_logprobs(o) for o in outputs]
         if all(lp for lp in logprobs):
             nll = -sum(
                 sum(lp) / len(lp) for lp in logprobs if lp
@@ -491,6 +488,23 @@ def run_training(
         "total_steps": total_steps,
         "stopped": stopped,
     }
+
+
+def _output_logprobs(output: Any) -> List[float]:
+    """Extract per-token logprobs from a forward-backward output.
+
+    Real tinker outputs expose ``logprobs`` as a ``TensorData`` (use
+    ``tolist``); mock/test outputs expose a plain list. Missing values -> [].
+    """
+    if isinstance(output, dict):
+        raw = output.get("logprobs")
+    else:
+        raw = getattr(output, "logprobs", None)
+    if raw is None:
+        return []
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    return [float(v) for v in raw]
 
 
 def _adam_params(lr: float) -> Any:

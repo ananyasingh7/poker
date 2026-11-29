@@ -293,6 +293,19 @@ experiments/durable_job.sh stop NAME
   and read `logs NAME`. Do not wait on it in-turn.
 - Zero spend still applies: only loopback endpoints, no paid APIs.
 
+### D.1 Known limitation: launchd cannot read /Volumes/FastSSD
+
+macOS privacy (TCC) denies launchd-spawned jobs access to the external volume
+(`Operation not permitted`; `llama-server` hangs at dyld open with 0 CPU). Use the
+shared internal copy `~/poker-local-models/` (see its README.txt; rpath-patched
+llama-server plus the gguf) for any durable job:
+`experiments/serve_phase1_par4.sh` serves it with 4 continuous-batching slots
+(`INKLING_PARALLEL=4`, ctx-size 32768 shared across slots), and
+`experiments/run_phase1_chain.sh DIRECTION ARM [SEEDS]` runs one study lane against it.
+GNU `screen` from an agent shell has TCC access but dies at session teardown. Request
+timeouts must be generous (900 s) when lanes share one server.
+Run study jobs from a copy outside any task worktree (see the Phase 1 report).
+
 Never `pkill`, `killall`, or `kill` `llama-server` or anything matching `com.poker.job`.
 Never `launchctl remove` or `launchctl bootout` a prefix of `com.poker.job`. Stop one
 job with `durable_job.sh stop NAME` only. Do not signal a running `p1-*` job or the

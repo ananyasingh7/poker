@@ -9,6 +9,7 @@ effort=${INKLING_EFFORT:-}
 lora=${INKLING_LORA:-}
 port=${INKLING_PORT:-9934}
 ctx_size=${INKLING_CTX_SIZE:-8192}
+parallel=${INKLING_PARALLEL:-1}
 
 usage() {
     cat <<'USAGE'
@@ -16,6 +17,7 @@ Usage: serve-inkling-local.sh [--reasoning on|off] [--effort none|low|medium]
                               [--lora PATH] [--port PORT] [--ctx-size TOKENS]
 Defaults are reasoning off, effort none, no adapter, port 9934, and context 8192.
 Set only --reasoning on to use low effort. Set only --effort low or medium to enable reasoning.
+Set INKLING_PARALLEL=N for N slots (ctx-size is shared: pass N x per-slot context).
 Environment overrides: LLAMA_SERVER, INKLING_BASE, INKLING_REASONING, INKLING_EFFORT,
                        INKLING_LORA, INKLING_PORT, INKLING_CTX_SIZE.
 CLI options override the corresponding environment settings.
@@ -61,7 +63,7 @@ case "$ctx_size" in ''|*[!0-9]*) die 'Context size must be a positive integer' ;
 unset LLAMA_ARG_MODEL_URL LLAMA_ARG_HF_REPO LLAMA_ARG_HF_FILE LLAMA_ARG_HF_REPO_DRAFT
 unset LLAMA_ARG_MODELS_DIR LLAMA_ARG_MODELS_PRESET
 set -- -m "$base" --alias inkling-phase0 --host 127.0.0.1 --port "$port" \
-    --ctx-size "$ctx_size" --parallel 1 --gpu-layers all --jinja \
+    --ctx-size "$ctx_size" --parallel "$parallel" --gpu-layers all --jinja \
     --reasoning "$reasoning" --reasoning-format deepseek \
     --chat-template-kwargs "{\"reasoning_effort\":\"$effort\"}"
 if [ -n "$lora" ]; then

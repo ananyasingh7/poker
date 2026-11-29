@@ -1,9 +1,11 @@
 # Phase 2A/2B full-table CoT SFT — v1 report (t_e33ad5c0)
 
-Status: **dataset complete and committed; tonight's SFT window closed cleanly
-per chief — no checkpoints deleted, launch blocked on Tinker free-tier
-checkpoint quota pending the human's approval.** Resume point and unblock
-plan in §4. (Update in place once the training run completes.)
+Status: **training complete (2026-11-29, 1,004/1,004 steps, exit 0). Final
+external adapter downloaded and converted to local GGUF. Zero paid spend
+verified via Tinker billing. Held-out evaluation NOT yet run.** The earlier
+402 quota blocker (§4) did not recur on the 2026-11-28 23:30 launch; no
+checkpoints were deleted. Run results in §5; prior-attempt history kept in
+§§2–4 for audit.
 
 ## 1. Dataset (committed)
 
@@ -130,3 +132,98 @@ Resume point for the next window (23:30-05:30 local only):
   step 000140, (4) `57959888-21bc-5ef8-a671-de6640ebb806:train:0` step 000048,
   (5) `8aec7589-6bb2-5cb4-900f-162ae7dbbeb9:train:0` step 000010. Until then
   any relaunch hits the same 402.
+
+## 5. Run results — 2026-11-28/29 window (t_5e2fd021)
+
+Run: fresh-from-base, `thinkingmachines/Inkling-2-Mini:peft:65536:free`,
+LoRA rank 16, peak LR 5e-5 (cosine to ~0), batch 8, 1,004 steps = one epoch
+over 8,027 examples, max_length 1024. Dataset
+`data/phase2-sft/stage2a_2b_cot.tokens.jsonl` (SHA-256 `65231d6f…`, verified
+against the t_e33ad5c0 build). Run dir: `/Users/ananyasingh/poker/runs/phase2-cot-v1/`
+(gitignored; contains `train.log`, `metrics.jsonl`, `checkpoints.jsonl`, `manifest.json`).
+
+### Launch history
+
+* 03:20 and 04:11 EST on 2026-11-28 (previous window): both failed with
+  `402 Free checkpoint storage limit reached` at client creation. Zero steps.
+* 23:30 EST 2026-11-28 (this window, probe #1, pid 55658): client created
+  (quota cleared — no 402), one forward/backward + optimizer step ran, then
+  crashed parsing the output logprobs (`TensorData` not iterable). No
+  checkpoint was saved, no metrics written beyond the crash.
+* Fixes committed on `swarm/t_5e2fd021`: `f4b6fa2` (tinker 0.39 `TensorData`
+  constructor and `optim_step(adam_params=…)`), `afbad0b` (logprob
+  `TensorData` → list). Trainer tests: 32/32 OK.
+* 23:31 EST 2026-11-28 (pid 62802, the run reported here): completed all
+  1,004 steps, `exit_code 0`, `stopped: complete`.
+
+Probe #1's single optimizer step was on the same `:free` model and was
+never checkpointed; its effect on the final adapter is nil (the final run
+started from base). Its billing contribution is covered by the zero-spend check below.
+
+### Training curve (train mean NLL, per-step, from `metrics.jsonl`)
+
+Full per-step series: `results/26-phase2-cot-sft-v1/training_metrics.json`.
+
+| Steps | Mean train NLL |
+|---|---|
+| 0 (first) | 4.243 |
+| 0–9 | 2.921 |
+| 10–49 | 0.902 |
+| 50–199 | 0.062 |
+| 200–499 | 0.040 |
+| 500–799 | 0.071 |
+| 800–1003 | 0.072 |
+| min (single step) | 0.025 |
+| last step (1003) | 0.085 (3-sequence batch) |
+
+Learning rate decayed from 5.0e-5 to ~1.2e-10. Interpretation: NLL collapses
+within the first ~50 steps, which is consistent with the model learning the
+fixed policy.v1 output template quickly. Mid-run per-batch NLL is noisy (it
+depends on batch composition: 0.03–0.08 band from step 50 onward), so the
+later plateau is not a clean loss minimum. **Train loss only: no held-out
+evaluation was run in this task**, so this shows the template and in-distribution
+fit, NOT poker-play quality or generalization.
+
+### Final checkpoint and artifacts
+
+* Tinker external checkpoint URI (final):
+  `tinker://5fda1db2-076b-5017-a045-6e45d54f9845:train:0/external_weights/final`
+  (step 1004; saved 2026-11-29 03:33:07 EST; `checkpoints.jsonl`).
+* Downloaded (signed URLs expire 2026-11-29 09:41 UTC; the files are kept locally):
+  `/Users/ananyasingh/poker/runs/phase2-cot-v1/adapter/` —
+  `adapter_config.json` (934 B), `adapter_model.safetensors` (742,290,290 B).
+* Local GGUF (LoRA adapter, `general.type=adapter`, `adapter.type=lora`,
+  alpha 32.0):
+  `/Users/ananyasingh/poker/runs/phase2-cot-v1/poker-phase2-cot-v1.gguf`
+  (1,271,805,248 B). Verified: 193 LoRA A/B pairs = 24 layers × 8 targets
+  (6 attention + expert down + expert gate/up) + output head.
+* Conversion base: `/Volumes/FastSSD/inkling-pi-test/models/Inkling-2-Mini-IQ4_NL.gguf`
+  (architecture `inkling2_loop`, 704 tensors). The converter's
+  `gguf-conv-env` was missing; rebuilt at `runs/gguf-conv-env` (gguf, numpy,
+  safetensors, torch CPU). No local llama-server was started.
+
+### Wall time
+
+Trainer start 2026-11-28 23:31:05 EST → final external save 2026-11-29
+03:33:07 EST ≈ **4 h 02 min** for 1,004 steps (≈ 14 s/step average).
+
+### Zero-spend verification
+
+* Trainer guards active: explicit `:free` model check (`require_free_tinker_model`),
+  $0.0001 ceiling, 23:30–05:30 window (run completed 03:33, inside it).
+* Tinker billing (`RestClient.get_billing_usage`, 2026-11-28 → 2026-11-30, 31
+  hourly buckets): **total estimated_cost_usd = 0.0**, zero paid or costed
+  entries. Buckets: 27 storage rows (`free: true`), 3 training rows and 1
+  checkpoint row whose `free` field is null — their cost is reported as null/0,
+  not explicitly flagged free.
+* Checkpoint quota: the live cleanup dry-run stayed at 27 checkpoints with 0 delete
+  candidates; **no checkpoint was deleted** by this task.
+
+### What is NOT done / open items
+
+1. Held-out evaluation of the adapter (poker-play quality). Not run here.
+2. Confirm the converted GGUF loads and produces sane output under the local
+   serving stack (llama-server was intentionally not started: task t_f798f93b owns it).
+3. The converter (`convert_inkling_poker_adapter.py`) is hard-coded to a 24-layer
+   `inkling2_loop` layout and the Session 001 naming; it worked for this adapter
+   but should be generalized before reuse.

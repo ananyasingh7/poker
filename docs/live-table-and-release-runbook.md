@@ -235,10 +235,28 @@ Share only the `--public-only` directory outside the operator team.
 ## D. Launching runs longer than about 5 minutes
 
 Agent turns kill their children, including `run_in_background` and
-`nohup setsid ... & disown`. Any long local eval (llama-server plus
-`inkling_phase0_diag.py table-bench`, 15 to 100 minutes per cell) must go through
-`experiments/durable_job.sh`, which hands the job to launchd (parent pid 1), so it
-survives the end of your turn. Fallback is a tmux session if launchctl refuses.
+`nohup setsid ... & disown`. Separately, `swarm.procs.reap` SIGTERMs (then SIGKILLs)
+processes left under a task worktree when a run stalls, or when the task is merged
+or cancelled. The match is the union of two checks in `left_behind`
+(`~/swarm/server/swarm/procs.py`):
+
+- argv: `root + "/"` occurs anywhere in the command, or the command ends with `root`
+- cwd: `lsof -d cwd` path equals `root`, or starts with `root + "/"` (`_under`)
+
+`root` is the resolved task worktree (`~/swarm-data/worktrees/<project>/<task>`).
+A symlink does not hide the cwd: `lsof` reports the real vnode path. Live runs of
+the submitting agent are spared; a launchd job reparented to pid 1 is not.
+`launchctl submit` does not survive that. The job is KeepAlive, its argv contains
+`<worktree>/runs/jobs/NAME/run.sh`, and launchd's default `AbandonProcessGroup`
+is false, so the dying wrapper SIGTERMs its process group. llama-server treats
+that second SIGTERM as "Received second interrupt, terminating immediately."
+
+Any long local eval (llama-server plus `inkling_phase0_diag.py table-bench`, 15 to
+100 minutes per cell) must go through `experiments/durable_job.sh`. It bootstraps a
+one-shot LaunchAgent into `gui/$UID` (`AbandonProcessGroup` true, stdin `/dev/null`,
+KeepAlive off, `RunAtLoad` true). Program path and working directory are
+`~/.poker-durable-jobs/runtime/NAME/` (override with `POKER_JOB_RUNTIME_DIR`).
+Fallback is a tmux session if bootstrap refuses.
 
 ```
 experiments/durable_job.sh start NAME [--cwd DIR] -- CMD ARGS...
@@ -247,10 +265,36 @@ experiments/durable_job.sh logs NAME [-f]
 experiments/durable_job.sh stop NAME
 ```
 
-- State, pid, exit code and `job.log` live in `runs/jobs/NAME/` (override with `POKER_JOBS_DIR`).
+- Default `--cwd` is the primary git checkout (`git worktree list`, first entry),
+  which is outside `swarm-data/worktrees`. An explicit `--cwd` under a task
+  worktree is refused. `POKER_JOB_ALLOW_WORKTREE_CWD=1` overrides that refusal
+  and accepts the reap. The command must not `cd` into the task worktree later;
+  that cwd is still a match.
+- Files that exist only on the task branch are not in the primary checkout. To
+  run that code, pass `--cwd` to a checkout you created outside
+  `swarm-data/worktrees`. Do not `git worktree add` from the job runner; that
+  registers a worktree in the shared git dir.
+- State, pid, exit code, and `job.log` live in `~/.poker-durable-jobs/jobs/NAME/`
+  (override with `POKER_JOBS_DIR`). Both that directory and the runtime directory
+  are refused when they sit under `swarm-data/worktrees`. When the script itself
+  is inside a task worktree, `start` writes a plain-text pointer (not a symlink)
+  at `runs/jobs/NAME/location`. The job does not open that file. Merge or cancel
+  can delete the worktree without deleting the job state.
+- Once `exit_code` is recorded, a detached process bootouts the exact label and
+  the job is not run again. Bootout does not disable the label. A disabled
+  override stays in the gui domain and blocks the next start; `start` enables
+  that exact target before bootstrap.
 - `start` is idempotent: a running NAME is not started twice, and a `llama-server`
   command is skipped if its port (default 9935) is already serving.
+- `stop NAME` bootouts only `gui/$UID/com.poker.job.NAME`. A shorter name must not
+  match a longer label (`selftest-pre` does not stop `selftest-pre-extra`).
 - For a chain of cells, put them in one script and start that script as one job.
   End your turn after `start`; check `status NAME` at the start of your next turn
   and read `logs NAME`. Do not wait on it in-turn.
 - Zero spend still applies: only loopback endpoints, no paid APIs.
+
+Never `pkill`, `killall`, or `kill` `llama-server` or anything matching `com.poker.job`.
+Never `launchctl remove` or `launchctl bootout` a prefix of `com.poker.job`. Stop one
+job with `durable_job.sh stop NAME` only. Do not signal a running `p1-*` job or the
+shared llama-server from an agent turn; those runs are not children of your session
+and a signal throws away the in-flight hands.

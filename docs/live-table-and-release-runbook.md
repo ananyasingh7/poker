@@ -311,7 +311,3 @@ Never `launchctl remove` or `launchctl bootout` a prefix of `com.poker.job`. Sto
 job with `durable_job.sh stop NAME` only. Do not signal a running `p1-*` job or the
 shared llama-server from an agent turn; those runs are not children of your session
 and a signal throws away the in-flight hands.
-
-`durable_job.sh start` also refuses any command word that names (or resolves into) a
-swarm task worktree, because the reaper matches live argv. Copy the program outside
-`swarm-data/worktrees` (e.g. `~/.poker-durable-jobs/<name>/`) and pass that path.

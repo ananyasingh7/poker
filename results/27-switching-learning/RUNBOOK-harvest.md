@@ -27,23 +27,46 @@ Complete = `summary.json` with `completed_hands==120`, `clean`, and `split.json`
 
 ## Harvest (after all four lanes show seed-3000001 `split.json`)
 
+The watcher stops a lane only when `split.json` exists **and** `probes.jsonl` holds all five
+belief probes (hands 20, 35, 55, 80, 110) for that direction/arm/seed, so the belief layer is
+normally complete. Verify, and top up while the server is still up:
+
 ```
 J=experiments/durable_job.sh
-for n in watch fresh nomem frozen sham; do $J stop p1-$n; done   # watcher normally did this already
-$J stop p1-server                                                 # frees the GPU for downstream evals
 P=$HOME/.poker-durable-jobs/p1
-mkdir -p runs && cp -R $P/runs/switching-learning runs/
+for n in fresh nomem frozen sham watch; do $J status p1-$n; done        # expect done/stopped
+python3 - <<'PY'   # probe rows per lane; each needs 5 (oracle is not probed)
+import json, collections
+c = collections.Counter()
+for l in open("$HOME/.poker-durable-jobs/p1/runs/switching-learning/v2/probes.jsonl".replace("$HOME", __import__("os").path.expanduser("~"))):
+    r = json.loads(l); c[(r["direction"], r["arm"], r["seed"])] += 1
+print(dict(c))
+PY
+# If any finished lane has fewer than 5 rows and p1-server is still up, probe only (sessions are
+# complete, so no hands are replayed; no --spawn-server):
+(cd $P && python3 experiments/inkling_learning_study.py --execute --seeds 3000001 \
+    --directions station_to_overfolder --arms no_memory frozen_notes_h40 fresh_obs_notes)
+(cd $P && python3 experiments/inkling_learning_study.py --execute --seeds 3000001 \
+    --directions sham_stationary_h40 --arms fresh_obs_notes)
+$J stop p1-server                                   # only after probes are complete
+rm -rf runs/switching-learning && mkdir -p runs/switching-learning \
+    && cp -R $P/runs/switching-learning/v2 runs/switching-learning/v2   # do not nest a second tree
 python3 experiments/inkling_learning_study.py --analyze-only --seeds 3000001 \
     --arms no_memory frozen_notes_h40 fresh_obs_notes \
     --directions station_to_overfolder sham_stationary_h40 \
     --out results/27-switching-learning
 ```
 Then write `results/27-switching-learning/report.md` and append to `results/runs.csv`.
-Report must state: n=1 seed (bootstrap CIs are degenerate, treat as descriptive); the sham
-lane ran only the fresh arm (no frozen/no_memory sham); list `*.failed-*` directories as infra
-failures (120 s request timeouts with 4 lanes, then a mass kill at 15:34 EST and a relaunch
-at 16:36 EST), not model behaviour; bb/100 by hand window pre/post switch (hand 40);
-note excerpts from `seed-*/` notebook records for the mechanism.
+The report must include: n=1 seed (bootstrap CIs are descriptive only); the sham lane ran only
+the fresh arm (no frozen/no_memory sham); `*.failed-*` directories listed as infra failures
+(120 s request timeouts with 4 lanes, a mass kill at 15:34 EST, a relaunch at 16:36 EST), not
+model behaviour; bb/100 by hand window pre/post the hand-40 switch; the **adaptation lag**
+(hands after the switch until fresh notes' play/beliefs move toward the new regime); the **HUD
+stats the model was shown** (from the decision requests and notebook text) and whether notes
+cite them; the **action-frequency shift** (fold/call/raise rates vs seat 1) pre/post; the
+**fresh_obs_notes minus frozen_notes_h40 post-switch gap** on bb/100 and river+turn regret
+(live vs stale notes; n=1, descriptive CIs); and example note excerpts from the
+`seed-3000001` notebook records showing the mechanism.
 
 ## Infra facts learned (also in docs/live-table-and-release-runbook.md D.1)
 

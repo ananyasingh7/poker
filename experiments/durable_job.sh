@@ -91,26 +91,6 @@ reject_reaped_path() {
     fi
 }
 
-# The child's argv is a reap match too (root+"/" anywhere in the command). Refuse any
-# command word that names a task worktree, literally or after resolving a relative path
-# against the job cwd, so no live argv can carry one. Copy the code outside first
-# (for example under ~/.poker-durable-jobs) and pass that path.
-reject_reaped_args() {
-    local cwd="$1" arg resolved
-    shift
-    for arg in "$@"; do
-        case "$arg" in
-            */swarm-data/worktrees|*/swarm-data/worktrees/*|*/swarm-data/worktrees[^A-Za-z0-9]*)
-                die "command argument '$arg' names a swarm task worktree. Reap matches argv containing that tree. Copy the program outside swarm-data/worktrees and pass that path." ;;
-        esac
-        resolved="$arg"
-        [[ "$arg" == /* ]] || resolved="$cwd/$arg"
-        if [[ -e "$resolved" ]] && under_task_worktree "$resolved"; then
-            die "command argument '$arg' resolves under a swarm task worktree ($(physical_path "$resolved")). Reap matches argv containing that tree. Copy the program outside swarm-data/worktrees and pass that path."
-        fi
-    done
-}
-
 # State and the program path are never allowed under a task worktree.
 # The cwd escape hatch is explicit and still a reap match.
 reject_job_cwd() {
@@ -325,7 +305,6 @@ parse_start_args() {
         fi
     fi
     [[ -d "$START_CWD" ]] || die "cwd does not exist: $START_CWD"
-    reject_reaped_args "$START_CWD" "$@"
     START_CMD=("$@")
 }
 

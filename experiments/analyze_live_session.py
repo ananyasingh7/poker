@@ -23,7 +23,8 @@ Definitions used by the metrics:
   opportunity follows the arena HUD definition (a raise was made before the
   seat's first preflop action).
 * AF: postflop (bets + raises) / postflop calls.  ``None`` when there are no
-  calls (the aggression count is still reported).
+  calls (the aggression count is still reported).  AFq: postflop (bets +
+  raises) / all postflop actions (bets, raises, calls, checks, folds).
 * WTSD: showdowns reached / hands that saw the flop.  W%: hands with positive
   net / hands dealt.
 * Redline / blueline: bb/100 contributed by hands that reached showdown versus
@@ -73,6 +74,12 @@ ILLEGAL_REASON_MARKERS = ("illegal", "below", "unknown action", "no json")
 TIMEOUT_REASON_MARKERS = ("timed out", "timeout")
 DECISION_CATEGORY = {"call_allin": "call"}
 HOLE_CARD_COUNT = 2
+# Decision keys that may survive --public-only.  Only classification inputs are
+# kept (``reason`` and ``strategy_rejected`` feed fallback/repair labels and are
+# never emitted).  The proposed distribution, the sampled choice and the raw
+# model reply are dropped; anything unlisted is dropped too (allowlist, not denylist).
+PUBLIC_DECISION_KEYS = ("seat", "street", "action", "amount", "latency_ms",
+                        "fallback", "reason", "strategy_rejected")
 
 _VERB_TO_ACTION = {"folds": "fold", "checks": "check", "calls": "call",
                    "bets": "bet", "raises": "raise"}
@@ -139,8 +146,10 @@ def _invested(actions: Sequence[Dict[str, Any]],
               uncalled: Sequence[Tuple[str, int]]) -> Dict[str, int]:
     """Chips each seat put in, from blinds/posts, actions and uncalled returns.
 
-    Calls and bets carry the increment; raises carry the street total, so the
-    increment is ``amount - already_committed_this_street``.
+    Calls carry the increment; bets and raises carry the street total (the
+    arena's history and PokerStars' "to" amount), so the increment is
+    ``amount - already_committed_this_street``.  A bet can follow chips already
+    in front of the seat, e.g. a big blind taking its option.
     """
     invested: Dict[str, int] = defaultdict(int)
     street_commit: Dict[Tuple[str, str], int] = defaultdict(int)
@@ -150,9 +159,9 @@ def _invested(actions: Sequence[Dict[str, Any]],
     for act in actions:
         key = (act["street"], act["seat"])
         amount = int(act.get("amount") or 0)
-        if act["action"] in ("call", "bet"):
+        if act["action"] == "call":
             added = amount
-        elif act["action"] == "raise":
+        elif act["action"] in ("bet", "raise"):
             added = amount - street_commit[key]
         else:
             continue
@@ -170,15 +179,33 @@ def _seat_names_from_jsonl(record: Dict[str, Any]) -> List[str]:
     return names
 
 
-def hand_from_jsonl_record(record: Any, public_only: bool) -> Hand:
-    """Normalise one ``session.jsonl`` hand record (see live_table_arena)."""
+def _conservation_warnings(number: int, net: Dict[str, int], won: Dict[str, int],
+                          pot_total: Optional[int]) -> List[str]:
+    """Chips must be conserved: nets sum to zero (no rake) and winnings equal the pot."""
+    warnings: List[str] = []
+    net_sum = sum(net.values())
+    if net_sum != 0:
+        warnings.append(f"hand {number}: nets sum to {net_sum}, expected 0 (no rake)")
+    if pot_total is not None and sum(won.values()) != int(pot_total):
+        warnings.append(f"hand {number}: collected {sum(won.values())} "
+                        f"but pot_total is {pot_total}")
+    return warnings
+
+
+def hand_from_jsonl_record(record: Any, public_only: bool,
+                           table_big_blind: Optional[int] = None) -> Hand:
+    """Normalise one ``session.jsonl`` hand record (see live_table_arena).
+
+    ``table_big_blind`` (from summary.json) is preferred: a short-stacked big
+    blind posts less than the table stake, which would inflate bb/100.
+    """
     if not isinstance(record, dict) or not isinstance(record.get("hand_number"), int):
         raise HandParseError("record has no integer hand_number")
     number = record["hand_number"]
     seats = _seat_names_from_jsonl(record)
     if not seats:
         raise HandParseError(f"hand {number} lists no seats")
-    big_blind = record.get("bb_amount")
+    big_blind = table_big_blind if table_big_blind else record.get("bb_amount")
     if not isinstance(big_blind, int) or big_blind <= 0:
         raise HandParseError(f"hand {number} has no positive big blind")
 
@@ -221,15 +248,18 @@ def hand_from_jsonl_record(record: Any, public_only: bool) -> Hand:
                     f"{recorded_net.get(name, 0)} but history gives "
                     f"{computed_net.get(name, 0)}")
     net = recorded_net or computed_net
+    pot_total = record.get("pot_total")
+    integrity.extend(_conservation_warnings(number, net, won, pot_total))
 
     all_holes = {str(d["name"]): _split_cards(str(d.get("hole", "")))
                  for d in record.get("dealt", []) if "name" in d}
     revealed = {str(s) for s in record.get("showdown_seats", [])}
     decisions = []
     for entry in record.get("decisions", []):
-        kept = {k: v for k, v in entry.items()
-                if not (public_only and k in ("strategy", "raw"))}
-        decisions.append(kept)
+        if public_only:
+            decisions.append({k: v for k, v in entry.items() if k in PUBLIC_DECISION_KEYS})
+        else:
+            decisions.append(dict(entry))
 
     return Hand(
         number=number, seats=seats, big_blind=big_blind, actions=actions,
@@ -258,98 +288,118 @@ def _chips(dollars_text: str) -> int:
     return round(float(dollars_text) * CHIPS_PER_DOLLAR)
 
 
-def parse_pokerstars_hands(text: str, public_only: bool) -> List[Hand]:
-    """Parse PokerStars hand histories (as written by pokerstars_export)."""
+def parse_pokerstars_hands(text: str, public_only: bool,
+                           warnings: Optional[List[str]] = None) -> List[Hand]:
+    """Parse PokerStars hand histories (as written by pokerstars_export).
+
+    A malformed block is skipped with a warning when ``warnings`` is given;
+    without it the error propagates, so library callers see bad input.
+    """
     hands: List[Hand] = []
     blocks = re.split(r"\n\s*\n", text.strip())
-    for block in blocks:
-        lines = [line.rstrip() for line in block.splitlines() if line.strip()]
-        if not lines:
+    for index, block in enumerate(blocks, start=1):
+        try:
+            hand = _parse_pokerstars_block(block, public_only)
+        except HandParseError as exc:
+            if warnings is None:
+                raise
+            warnings.append(f"PokerStars block {index}: {exc}; skipped")
             continue
-        header = _HH_HEADER.match(lines[0])
-        if header is None:
-            raise HandParseError(f"not a PokerStars hand header: {lines[0][:60]!r}")
-        number = int(header.group(1))
-        big_blind = _chips(header.group(3))
-        seats: List[str] = []
-        blinds: List[Tuple[str, int]] = []
-        actions: List[Dict[str, Any]] = []
-        uncalled: List[Tuple[str, int]] = []
-        won: Dict[str, int] = defaultdict(int)
-        board: List[str] = []
-        shown: Dict[str, List[str]] = {}
-        all_holes: Dict[str, List[str]] = {}
-        revealed_or_mucked: Set[str] = set()
-        street = "preflop"
-        in_actions = False
-        for line in lines[1:]:
-            seat_match = _HH_SEAT.match(line)
-            if seat_match:
-                seats.append(seat_match.group(1))
-                continue
-            street_match = _HH_STREET.match(line)
-            if street_match:
-                marker = street_match.group(1)
-                if marker == "HOLE CARDS":
-                    in_actions = True
-                elif marker in _STREET_BY_MARKER:
-                    street = _STREET_BY_MARKER[marker]
-                    board = [card for bracket in re.findall(r"\[([^\]]*)\]", line)
-                             for card in _split_cards(bracket)]
-                else:
-                    in_actions = False
-                continue
-            dealt = _HH_DEALT.match(line)
-            if dealt:
-                all_holes[dealt.group(1)] = _split_cards(dealt.group(2))
-                continue
-            shows = _HH_SHOWS.match(line)
-            if shows:
-                shown[shows.group(1)] = _split_cards(shows.group(2))
-                revealed_or_mucked.add(shows.group(1))
-                continue
-            mucks = _HH_MUCKS.match(line)
-            if mucks:
-                revealed_or_mucked.add(mucks.group(1))
-                continue
-            collected = _HH_COLLECTED.match(line)
-            if collected:
-                won[collected.group(1)] += _chips(collected.group(2))
-                continue
-            uncalled_match = _HH_UNCALLED.match(line)
-            if uncalled_match:
-                uncalled.append((uncalled_match.group(2),
-                                 _chips(uncalled_match.group(1))))
-                continue
-            posts = _HH_POSTS.match(line)
-            if posts:
-                blinds.append((posts.group(1), _chips(posts.group(2))))
-                continue
-            action_match = _HH_ACTION.match(line) if in_actions else None
-            if action_match:
-                seat, verb = action_match.group(1), action_match.group(2)
-                kind = _VERB_TO_ACTION[verb]
-                if kind == "raise":
-                    amount = _chips(action_match.group(4))
-                elif action_match.group(3):
-                    amount = _chips(action_match.group(3))
-                else:
-                    amount = 0
-                actions.append({"street": street, "seat": seat,
-                                "action": kind, "amount": amount})
-
-        if not seats:
-            raise HandParseError(f"hand {number} lists no seats")
-        invested = _invested(actions, blinds, uncalled)
-        names = set(seats) | set(invested) | set(won)
-        net = {name: won.get(name, 0) - invested.get(name, 0) for name in names}
-        showdown = sorted(revealed_or_mucked)
-        holes = _visible_holes({**all_holes, **shown}, set(shown), public_only)
-        hands.append(Hand(
-            number=number, seats=seats, big_blind=big_blind, actions=actions,
-            board=board, showdown=showdown, won=dict(won), net=net,
-            pot=sum(won.values()), holes=holes, source="pokerstars"))
+        if hand is not None:
+            hands.append(hand)
     return hands
+
+
+def _parse_pokerstars_block(block: str, public_only: bool) -> Optional[Hand]:
+    """One blank-line-separated PokerStars hand -> Hand (None for a blank block)."""
+    lines = [line.rstrip() for line in block.splitlines() if line.strip()]
+    if not lines:
+        return None
+    header = _HH_HEADER.match(lines[0])
+    if header is None:
+        raise HandParseError(f"not a PokerStars hand header: {lines[0][:60]!r}")
+    number = int(header.group(1))
+    big_blind = _chips(header.group(3))
+    seats: List[str] = []
+    blinds: List[Tuple[str, int]] = []
+    actions: List[Dict[str, Any]] = []
+    uncalled: List[Tuple[str, int]] = []
+    won: Dict[str, int] = defaultdict(int)
+    board: List[str] = []
+    shown: Dict[str, List[str]] = {}
+    all_holes: Dict[str, List[str]] = {}
+    revealed_or_mucked: Set[str] = set()
+    street = "preflop"
+    in_actions = False
+    for line in lines[1:]:
+        seat_match = _HH_SEAT.match(line)
+        if seat_match:
+            seats.append(seat_match.group(1))
+            continue
+        street_match = _HH_STREET.match(line)
+        if street_match:
+            marker = street_match.group(1)
+            if marker == "HOLE CARDS":
+                in_actions = True
+            elif marker in _STREET_BY_MARKER:
+                street = _STREET_BY_MARKER[marker]
+                board = [card for bracket in re.findall(r"\[([^\]]*)\]", line)
+                         for card in _split_cards(bracket)]
+            else:
+                in_actions = False
+            continue
+        dealt = _HH_DEALT.match(line)
+        if dealt:
+            all_holes[dealt.group(1)] = _split_cards(dealt.group(2))
+            continue
+        shows = _HH_SHOWS.match(line)
+        if shows:
+            shown[shows.group(1)] = _split_cards(shows.group(2))
+            revealed_or_mucked.add(shows.group(1))
+            continue
+        mucks = _HH_MUCKS.match(line)
+        if mucks:
+            revealed_or_mucked.add(mucks.group(1))
+            continue
+        collected = _HH_COLLECTED.match(line)
+        if collected:
+            won[collected.group(1)] += _chips(collected.group(2))
+            continue
+        uncalled_match = _HH_UNCALLED.match(line)
+        if uncalled_match:
+            uncalled.append((uncalled_match.group(2),
+                             _chips(uncalled_match.group(1))))
+            continue
+        posts = _HH_POSTS.match(line)
+        if posts:
+            blinds.append((posts.group(1), _chips(posts.group(2))))
+            continue
+        action_match = _HH_ACTION.match(line) if in_actions else None
+        if action_match:
+            seat, verb = action_match.group(1), action_match.group(2)
+            kind = _VERB_TO_ACTION[verb]
+            if kind == "raise":
+                amount = _chips(action_match.group(4))
+            elif action_match.group(3):
+                amount = _chips(action_match.group(3))
+            else:
+                amount = 0
+            actions.append({"street": street, "seat": seat,
+                            "action": kind, "amount": amount})
+
+    if not seats:
+        raise HandParseError(f"hand {number} lists no seats")
+    invested = _invested(actions, blinds, uncalled)
+    names = set(seats) | set(invested) | set(won)
+    net = {name: won.get(name, 0) - invested.get(name, 0) for name in names}
+    showdown = sorted(revealed_or_mucked)
+    holes = _visible_holes({**all_holes, **shown}, set(shown), public_only)
+    return Hand(
+        number=number, seats=seats, big_blind=big_blind, actions=actions,
+        board=board, showdown=showdown, won=dict(won), net=net,
+        pot=sum(won.values()), holes=holes, source="pokerstars",
+        integrity_warnings=_conservation_warnings(number, net, won, None))
+
 
 
 # ---------------------------------------------------------------------------
@@ -371,6 +421,19 @@ def load_session(session: Path, hh_path: Optional[Path], public_only: bool) -> L
     sources: Dict[str, Optional[str]] = {
         "session_jsonl": None, "summary_json": None, "pokerstars": None}
 
+    summary: Dict[str, Any] = {}
+    if summary_path.exists():
+        sources["summary_json"] = str(summary_path)
+        try:
+            loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+            summary = loaded if isinstance(loaded, dict) else {}
+        except json.JSONDecodeError:
+            warnings.append("summary.json is not valid JSON; roles inferred from logs")
+    else:
+        warnings.append("no summary.json; roles inferred from decision records")
+    summary_bb = summary.get("big_blind")
+    table_big_blind = summary_bb if isinstance(summary_bb, int) and summary_bb > 0 else None
+
     hands: List[Hand] = []
     if jsonl_path.exists():
         sources["session_jsonl"] = str(jsonl_path)
@@ -385,7 +448,7 @@ def load_session(session: Path, hh_path: Optional[Path], public_only: bool) -> L
                     warnings.append(f"session.jsonl line {line_no}: invalid JSON skipped")
                     continue
                 try:
-                    hand = hand_from_jsonl_record(record, public_only)
+                    hand = hand_from_jsonl_record(record, public_only, table_big_blind)
                 except HandParseError as exc:
                     warnings.append(f"session.jsonl line {line_no}: {exc}; skipped")
                     continue
@@ -398,24 +461,13 @@ def load_session(session: Path, hh_path: Optional[Path], public_only: bool) -> L
     else:
         warnings.append(f"no session.jsonl at {jsonl_path}; hand data may be missing")
 
-    summary: Dict[str, Any] = {}
-    if summary_path.exists():
-        sources["summary_json"] = str(summary_path)
-        try:
-            loaded = json.loads(summary_path.read_text(encoding="utf-8"))
-            summary = loaded if isinstance(loaded, dict) else {}
-        except json.JSONDecodeError:
-            warnings.append("summary.json is not valid JSON; roles inferred from logs")
-    else:
-        warnings.append("no summary.json; roles inferred from decision records")
-
     hh_hands: List[Hand] = []
     if hh_path is not None:
         sources["pokerstars"] = str(hh_path)
         if not hh_path.exists():
             raise NoHandsError(f"PokerStars file not found: {hh_path}")
         hh_hands = parse_pokerstars_hands(
-            hh_path.read_text(encoding="utf-8"), public_only)
+            hh_path.read_text(encoding="utf-8"), public_only, warnings)
     if not hands and hh_hands:
         warnings.append("using PokerStars hands because session.jsonl had none")
         hands = hh_hands
@@ -462,6 +514,7 @@ class SeatRoles:
     humans: List[str]
     scripted: List[str]
     inferred: bool  # True when names/decisions were used instead of overrides
+    warnings: List[str] = field(default_factory=list)
 
 
 def _is_scripted_name(name: str) -> bool:
@@ -471,7 +524,11 @@ def _is_scripted_name(name: str) -> bool:
 def resolve_roles(hands: Sequence[Hand], summary: Dict[str, Any],
                   inkling_override: Sequence[str] = (),
                   human_override: Sequence[str] = ()) -> SeatRoles:
-    """Work out which seat is Inkling, which are humans, which are scripted."""
+    """Work out which seat is Inkling, which are humans, which are scripted.
+
+    Override names that match no seat are reported in ``warnings`` rather than
+    dropped silently, and a seat cannot be both Inkling and human.
+    """
     seats: List[str] = []
     for hand in hands:
         for seat in hand.seats:
@@ -479,9 +536,13 @@ def resolve_roles(hands: Sequence[Hand], summary: Dict[str, Any],
                 seats.append(seat)
     decision_seats = {d["seat"] for h in hands for d in h.decisions if "seat" in d}
     inferred = not (inkling_override or human_override or summary)
+    warnings: List[str] = []
 
     if inkling_override:
-        inkling = [s for s in inkling_override if s in seats]
+        unknown = [s for s in inkling_override if s not in seats]
+        if unknown:
+            warnings.append(f"--inkling-seat names no dealt seat: {', '.join(unknown)}")
+        inkling = [s for s in seats if s in inkling_override]
     else:
         candidates = set(decision_seats)
         name = summary.get("inkling_name")
@@ -490,16 +551,23 @@ def resolve_roles(hands: Sequence[Hand], summary: Dict[str, Any],
         inkling = [s for s in seats if s in candidates]
 
     if human_override:
-        humans = [s for s in human_override if s in seats]
+        unknown = [s for s in human_override if s not in seats]
+        if unknown:
+            warnings.append(f"--human-seats names no dealt seat: {', '.join(unknown)}")
+        humans = [s for s in seats if s in human_override and s not in inkling]
+        overlap = [s for s in human_override if s in inkling]
+        if overlap:
+            warnings.append(f"seat(s) listed as both human and Inkling; "
+                            f"treated as Inkling: {', '.join(overlap)}")
     elif isinstance(summary.get("humans"), dict):
-        humans = [s for s in seats if s in summary["humans"]]
+        humans = [s for s in seats if s in summary["humans"] and s not in inkling]
     else:
         humans = [s for s in seats if s not in inkling
                   and not _is_scripted_name(s)]
 
     scripted = [s for s in seats if s not in inkling and s not in humans]
     return SeatRoles(inkling=inkling, humans=humans, scripted=scripted,
-                     inferred=inferred)
+                     inferred=inferred, warnings=warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -540,6 +608,7 @@ def hand_seat_facts(hand: Hand, seat: str) -> Dict[str, Any]:
         "threebet": threebet, "threebet_opp": threebet_opp,
         "agg": sum(1 for a in postflop if a["action"] in ("bet", "raise")),
         "calls": sum(1 for a in postflop if a["action"] == "call"),
+        "passive_other": sum(1 for a in postflop if a["action"] in ("check", "fold")),
         "saw_flop": saw_flop,
         "showdown": seat in hand.showdown,
         "won": hand.net.get(seat, 0) > 0,
@@ -588,10 +657,12 @@ def seat_metrics(hands: Sequence[Hand], seat: str, bootstrap: int,
     sd_facts = [f for f in facts if f["showdown"]]
     nsd_facts = [f for f in facts if not f["showdown"]]
     flop_seen = sum(1 for f in facts if f["saw_flop"])
+    sd_after_flop = sum(1 for f in sd_facts if f["saw_flop"])
     sd_net = sum(f["net_bb"] for f in sd_facts)
     nsd_net = sum(f["net_bb"] for f in nsd_facts)
     agg = sum(f["agg"] for f in facts)
     calls = sum(f["calls"] for f in facts)
+    passive_other = sum(f["passive_other"] for f in facts)
     threebet_n = sum(1 for f in facts if f["threebet"])
     threebet_opps = sum(1 for f in facts if f["threebet_opp"])
     return {
@@ -607,11 +678,13 @@ def seat_metrics(hands: Sequence[Hand], seat: str, bootstrap: int,
         "threebet_count": threebet_n,
         "threebet_opportunities": threebet_opps,
         "af": round(agg / calls, 2) if calls else None,
+        "afq_pct": _pct(agg, agg + calls + passive_other),
         "postflop_aggressions": agg,
         "postflop_calls": calls,
+        "postflop_checks_folds": passive_other,
         "saw_flop_hands": flop_seen,
         "showdowns": len(sd_facts),
-        "wtsd_pct": _pct(len(sd_facts), flop_seen),
+        "wtsd_pct": _pct(sd_after_flop, flop_seen),
         "showdown_bb_per_100": round(100.0 * sd_net / count, 2) if count else None,
         "non_showdown_bb_per_100": round(100.0 * nsd_net / count, 2) if count else None,
         "showdown_hands": len(sd_facts),
@@ -705,11 +778,12 @@ def inkling_diagnostics(hands: Sequence[Hand], inkling_seats: Sequence[str]) -> 
             "decisions": total,
             "latency_samples": len(latencies),
             "latency_missing": total - len(latencies),
-            "latency_ms": {
+            # None (not 0) when no decision carried latency_ms, so reports say n/a.
+            "latency_ms": None if not latencies else {
                 "p50": round(_nearest_rank(latencies, 50), 1),
                 "p95": round(_nearest_rank(latencies, 95), 1),
                 "max": round(latencies[-1], 1),
-                "mean": round(sum(latencies) / len(latencies), 1) if latencies else 0.0,
+                "mean": round(sum(latencies) / len(latencies), 1),
             },
             "fallbacks": len(fallbacks),
             "fallback_rate_pct": _pct(len(fallbacks), total),
@@ -762,24 +836,29 @@ def biggest_pots(hands: Sequence[Hand], top: int) -> List[Dict[str, Any]]:
 
 def seat_biggest_swings(hands: Sequence[Hand], seats: Sequence[str],
                         top: int) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
-    """Per seat: largest winning hands and largest losing hands (in bb)."""
+    """Per seat: largest winning and losing hands, ranked by net chips (in bb).
+
+    Net is used for both sides: gross collected chips would count the seat's
+    own investment as a win.
+    """
     out: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for seat in seats:
         dealt = [h for h in hands if seat in h.seats]
-        won_sorted = sorted((h for h in dealt if h.won.get(seat, 0) > 0),
-                            key=lambda h: (-h.won.get(seat, 0), h.number))
+        won_sorted = sorted((h for h in dealt if h.net.get(seat, 0) > 0),
+                            key=lambda h: (-h.net.get(seat, 0), h.number))
         lost_sorted = sorted((h for h in dealt if h.net.get(seat, 0) < 0),
                              key=lambda h: (h.net.get(seat, 0), h.number))
         out[seat] = {
-            "biggest_wins": [_swing_row(h, seat, h.won.get(seat, 0)) for h in won_sorted[:top]],
-            "biggest_losses": [_swing_row(h, seat, -h.net.get(seat, 0))
+            "biggest_wins": [_swing_row(h, seat, h.net.get(seat, 0)) for h in won_sorted[:top]],
+            "biggest_losses": [_swing_row(h, seat, h.net.get(seat, 0))
                                for h in lost_sorted[:top]],
         }
     return out
 
 
-def _swing_row(hand: Hand, seat: str, chips: int) -> Dict[str, Any]:
-    return {"hand": hand.number, "amount_bb": round(chips / hand.big_blind, 2),
+def _swing_row(hand: Hand, seat: str, net_chips: int) -> Dict[str, Any]:
+    """One swing; ``amount_bb`` is signed net for the seat (wins +, losses -)."""
+    return {"hand": hand.number, "amount_bb": round(net_chips / hand.big_blind, 2),
             "board": " ".join(hand.board),
             "showdown": seat in hand.showdown,
             "hole": list(hand.holes[seat]) if seat in hand.holes else None}
@@ -861,6 +940,10 @@ def build_analysis(loaded: LoadedSession, roles: SeatRoles, *, public_only: bool
     h2h = [head_to_head(hands, ink, hum)
            for ink in roles.inkling for hum in roles.humans]
     big_blind = hands[0].big_blind
+    blind_levels = sorted({h.big_blind for h in hands})
+    if len(blind_levels) > 1:
+        loaded.warnings.append(f"big blind varies across hands ({blind_levels}); "
+                               "bb/100 normalises each hand by its own big blind")
     for seat, diag in inkling_diagnostics(hands, roles.inkling).items():
         if diag.get("latency_missing"):
             loaded.warnings.append(
@@ -926,8 +1009,8 @@ def _render_markdown(analysis: Dict[str, Any]) -> str:
     lines += [
         "", "## Seat results", "",
         "| Seat | Role | Hands | Net (bb) | bb/100 | 95% CI | W% | VPIP | PFR | "
-        "3-bet | AF | WTSD | Showdown bb/100 | Non-showdown bb/100 |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "3-bet | AF | AFq | WTSD | Showdown bb/100 | Non-showdown bb/100 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for seat, row in analysis["seats"].items():
         ci = row["bb_per_100_ci95"]
@@ -937,6 +1020,7 @@ def _render_markdown(analysis: Dict[str, Any]) -> str:
             f"{_fmt(row['bb_per_100'])} | {ci_txt} | {_fmt(row['win_pct'], '%')} | "
             f"{_fmt(row['vpip_pct'], '%')} | {_fmt(row['pfr_pct'], '%')} | "
             f"{_fmt(row['threebet_pct'], '%')} | {_fmt(row['af'])} | "
+            f"{_fmt(row['afq_pct'], '%')} | "
             f"{_fmt(row['wtsd_pct'], '%')} | {_fmt(row['showdown_bb_per_100'])} | "
             f"{_fmt(row['non_showdown_bb_per_100'])} |")
 
@@ -953,10 +1037,12 @@ def _render_markdown(analysis: Dict[str, Any]) -> str:
             lines.append("")
             continue
         lat = diag["latency_ms"]
+        lat_txt = ("n/a (no latency_ms logged)" if lat is None else
+                   f"p50 {lat['p50']} | p95 {lat['p95']} | max {lat['max']} | "
+                   f"mean {lat['mean']}")
         lines += [
             f"- Decisions: {diag['decisions']}",
-            f"- Latency (ms): p50 {lat['p50']} | p95 {lat['p95']} | "
-            f"max {lat['max']} | mean {lat['mean']}",
+            f"- Latency (ms): {lat_txt}",
             f"- Timeouts: {diag['timeouts']} ({_fmt(diag['timeout_rate_pct'], '%')}) | "
             f"Fallbacks: {diag['fallbacks']} ({_fmt(diag['fallback_rate_pct'], '%')}) | "
             f"Illegal fallbacks: {diag['illegal_fallbacks']}",
@@ -1010,8 +1096,8 @@ def _render_markdown(analysis: Dict[str, Any]) -> str:
     for seat, swings in analysis["seat_swings"].items():
         wins = swings["biggest_wins"]
         losses = swings["biggest_losses"]
-        win_txt = f"#{wins[0]['hand']}, +{wins[0]['amount_bb']}" if wins else "-"
-        loss_txt = f"#{losses[0]['hand']}, -{losses[0]['amount_bb']}" if losses else "-"
+        win_txt = f"#{wins[0]['hand']}, {wins[0]['amount_bb']:+}" if wins else "-"
+        loss_txt = f"#{losses[0]['hand']}, {losses[0]['amount_bb']:+}" if losses else "-"
         lines.append(f"| {seat} | {win_txt} | {loss_txt} |")
 
     lines += ["", "## Notable Inkling hands", ""]
@@ -1032,6 +1118,8 @@ def _render_markdown(analysis: Dict[str, Any]) -> str:
         "- bb/100 uses each hand's own big blind; the 95% CI is a seeded bootstrap "
         "over hands.",
         "- Redline (showdown) and blueline (non-showdown) bb/100 add up to the total.",
+        "- Chip conservation is checked per hand: nets sum to zero (no rake) and "
+        "collected chips equal the pot. Violations appear under data warnings.",
         "- Bluff and hero-call labels need a known hole card. In public-only "
         "mode that is only a card shown at showdown.",
         "",
@@ -1085,6 +1173,7 @@ def analyze(session: Path, *, hh: Optional[Path] = None, public_only: bool = Fal
             bootstrap: int = DEFAULT_BOOTSTRAP, seed: int = 0) -> Dict[str, Any]:
     loaded = load_session(session, hh, public_only)
     roles = resolve_roles(loaded.hands, loaded.summary, inkling_seats, human_seats)
+    loaded.warnings.extend(roles.warnings)
     if not roles.inkling:
         loaded.warnings.append("no Inkling seat found; Inkling sections are empty")
     return build_analysis(loaded, roles, public_only=public_only, bootstrap=bootstrap,

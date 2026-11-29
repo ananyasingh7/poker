@@ -365,7 +365,9 @@ class NotableHandTests(unittest.TestCase):
         self.assertEqual([p["hand"] for p in pots], [2, 1])  # 600, then 400 tie by number
         swings = analyzer.seat_biggest_swings(hands, ["Hero"], top=5)["Hero"]
         self.assertEqual(swings["biggest_wins"][0]["hand"], 2)
-        self.assertEqual(swings["biggest_wins"][0]["amount_bb"], 6.0)
+        # Hand 2: Hero puts in 50 + 850 = 900, gets 600 back uncalled, so invests
+        # 300 and collects 600.  Net +300 = 3bb (gross 600 would overstate it).
+        self.assertEqual(swings["biggest_wins"][0]["amount_bb"], 3.0)
         self.assertEqual(swings["biggest_losses"], [])
 
 
@@ -712,6 +714,164 @@ class ReviewFixTests(unittest.TestCase):
         rows = analyzer.notable_inkling_hands([hand], ["Bot"], 10)
         self.assertEqual(rows[0]["fallback_decisions"], 1)
         self.assertNotIn("timeout_decisions", rows[0])
+
+
+
+def jsonl_hand(number, *, history, results, net, bb_posted=BB, decisions=None,
+               pot_total=None):
+    """A session.jsonl hand record with hero posting SB and Bot posting BB."""
+    record = {
+        "hand_number": number, "bb_amount": bb_posted, "sb_name": "hero",
+        "sb_amount": SB, "bb_name": "Bot",
+        "seats": [{"name": "hero", "start_stack": 10000},
+                  {"name": "Bot", "start_stack": 10000}],
+        "dealt": [{"name": "hero", "hole": "Ah Kh"}, {"name": "Bot", "hole": "7c 2d"}],
+        "history": history, "results": results, "final_board": "",
+        "showdown_seats": [],
+        "pot_total": sum(r["wins"] for r in results) if pot_total is None else pot_total,
+        "net": net,
+    }
+    if decisions is not None:
+        record["decisions"] = decisions
+    return record
+
+
+class AuditRegressionTests(unittest.TestCase):
+    """Regression tests for the correctness defects fixed in the t_7f67860b review."""
+
+    def test_bb_option_bet_is_a_street_total_not_an_increment(self):
+        # Hero completes the SB (to 100), Bot takes its option and bets to 200
+        # total, Hero folds, and the 100 excess is returned uncalled.
+        history = [
+            {"type": "action", "street": "preflop", "seat": "hero", "action": "calls",
+             "amount": 50},
+            {"type": "action", "street": "preflop", "seat": "Bot", "action": "bets",
+             "amount": 200},
+            {"type": "action", "street": "preflop", "seat": "hero", "action": "folds"},
+            {"type": "uncalled", "seat": "Bot", "amount": 100},
+        ]
+        record = jsonl_hand(1, history=history, results=[{"seat": "Bot", "wins": 200}],
+                            net={"hero": -100, "Bot": 100})
+        hand = analyzer.hand_from_jsonl_record(record, public_only=False)
+        self.assertEqual(hand.integrity_warnings, [])
+        self.assertEqual(hand.net, {"hero": -100, "Bot": 100})
+        invested = analyzer._invested(
+            [{"street": "preflop", "seat": "Bot", "action": "bet", "amount": 200}],
+            [("hero", SB), ("Bot", BB)], [])
+        self.assertEqual(invested["Bot"], 200)
+
+    def test_short_stacked_big_blind_is_normalised_by_table_stake(self):
+        history = [{"type": "action", "street": "preflop", "seat": "hero",
+                    "action": "folds"}]
+        record = jsonl_hand(1, history=history, bb_posted=6,
+                            results=[{"seat": "Bot", "wins": SB + 6}],
+                            net={"hero": -SB, "Bot": SB})
+        with_table = analyzer.hand_from_jsonl_record(record, False, table_big_blind=BB)
+        self.assertEqual(with_table.big_blind, BB)
+        self.assertEqual(analyzer._net_bb(with_table, "hero"), -0.5)
+        posted_only = analyzer.hand_from_jsonl_record(record, False)
+        self.assertEqual(posted_only.big_blind, 6)  # fallback when no summary
+
+    def test_session_summary_big_blind_reaches_every_hand(self):
+        history = [{"type": "action", "street": "preflop", "seat": "hero",
+                    "action": "folds"}]
+        record = jsonl_hand(1, history=history, bb_posted=6,
+                            results=[{"seat": "Bot", "wins": SB + 6}],
+                            net={"hero": -SB, "Bot": SB})
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "session.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+            Path(tmp, "summary.json").write_text(json.dumps({"big_blind": BB}),
+                                                 encoding="utf-8")
+            loaded = analyzer.load_session(Path(tmp), None, public_only=False)
+        self.assertEqual(loaded.hands[0].big_blind, BB)
+
+    def test_conservation_violations_are_reported_and_clean_hands_are_not(self):
+        history = [{"type": "action", "street": "preflop", "seat": "hero",
+                    "action": "folds"}]
+        bad = jsonl_hand(1, history=history, results=[{"seat": "Bot", "wins": SB + BB}],
+                         net={"hero": 5, "Bot": -10}, pot_total=999)
+        warnings = analyzer.hand_from_jsonl_record(bad, False).integrity_warnings
+        self.assertTrue(any("nets sum to -5, expected 0" in w for w in warnings), warnings)
+        self.assertTrue(any("pot_total is 999" in w for w in warnings), warnings)
+        clean_hands = analyzer.parse_pokerstars_hands(POKERSTARS_SAMPLE, public_only=False)
+        self.assertEqual(clean_hands[0].integrity_warnings, [])
+
+    def test_missing_latency_everywhere_does_not_crash_and_reports_na(self):
+        decisions = [{"seat": "Bot", "street": "preflop", "action": "call", "amount": None,
+                      "fallback": False, "reason": ""}]
+        history = [{"type": "action", "street": "preflop", "seat": "hero",
+                    "action": "folds"}]
+        record = jsonl_hand(1, history=history, results=[{"seat": "Bot", "wins": SB + BB}],
+                            net={"hero": -SB, "Bot": SB}, decisions=decisions)
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "session.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+            analysis = analyzer.analyze(Path(tmp))
+        self.assertIsNone(analysis["inkling_diagnostics"]["Bot"]["latency_ms"])
+        self.assertIn("n/a (no latency_ms logged)",
+                      analyzer._render_markdown(analysis))
+
+    def test_biggest_losses_are_signed_and_ranked_by_net(self):
+        hands = hh_fixture_hands()
+        losses = analyzer.seat_biggest_swings(hands, ["Villain"], top=5)["Villain"]
+        self.assertEqual(losses["biggest_losses"][0]["hand"], 2)
+        self.assertEqual(losses["biggest_losses"][0]["amount_bb"], -3.0)
+        self.assertEqual(losses["biggest_wins"], [])
+
+    def test_afq_and_wtsd_use_postflop_actions_and_flop_denominators(self):
+        hands = hh_fixture_hands()
+        rng = random.Random(0)
+        villain = analyzer.seat_metrics(hands, "Villain", bootstrap=0, rng=rng)
+        hero = analyzer.seat_metrics(hands, "Hero", bootstrap=0, rng=rng)
+        # Villain: one postflop bet, nothing else -> AFq 1/1; AF undefined.
+        self.assertEqual(villain["afq_pct"], 100.0)
+        self.assertIsNone(villain["af"])
+        # Hero: one postflop call -> AFq 0/1, AF 0.
+        self.assertEqual(hero["afq_pct"], 0.0)
+        self.assertEqual(hero["af"], 0.0)
+        self.assertEqual(hero["wtsd_pct"], 100.0)
+        self.assertEqual(villain["wtsd_pct"], 100.0)
+
+    def test_malformed_pokerstars_block_is_skipped_with_warning(self):
+        text = POKERSTARS_SAMPLE + "\n\nthis is not a hand\n\n" + POKERSTARS_SAMPLE
+        warnings: List[str] = []
+        hands = analyzer.parse_pokerstars_hands(text, False, warnings)
+        self.assertEqual(len(hands), 2)
+        self.assertTrue(any("block 2" in w and "skipped" in w for w in warnings), warnings)
+        with self.assertRaises(analyzer.HandParseError):
+            analyzer.parse_pokerstars_hands(text, False)
+
+    def test_unknown_override_names_are_reported_not_dropped(self):
+        hand = make_hand(1, ["hero", "Bot"], [], [], {})
+        roles = analyzer.resolve_roles([hand], {}, inkling_override=["Nobody"],
+                                       human_override=["Bot"])
+        self.assertEqual(roles.inkling, [])
+        self.assertTrue(any("Nobody" in w for w in roles.warnings), roles.warnings)
+        overlap = analyzer.resolve_roles([hand], {}, inkling_override=["Bot"],
+                                         human_override=["Bot", "hero"])
+        self.assertEqual(overlap.humans, ["hero"])  # a seat is never both
+        self.assertTrue(any("both human and Inkling" in w for w in overlap.warnings))
+
+    def test_private_decision_fields_never_reach_public_outputs(self):
+        decisions = [{
+            "seat": "Bot", "street": "preflop", "action": "call", "amount": None,
+            "latency_ms": 12.0, "fallback": False, "reason": "",
+            "strategy": [{"action": "SECRET-STRATEGY", "prob": 1.0}],
+            "strategy_rejected": 1, "sampled": True,
+            "raw": "SECRET-RAW-REPLY", "thought": "SECRET-THOUGHT",
+        }]
+        history = [{"type": "action", "street": "preflop", "seat": "hero",
+                    "action": "folds"}]
+        record = jsonl_hand(1, history=history, results=[{"seat": "Bot", "wins": SB + BB}],
+                            net={"hero": -SB, "Bot": SB}, decisions=decisions)
+        kept = analyzer.hand_from_jsonl_record(record, public_only=True).decisions[0]
+        self.assertTrue(set(kept) <= set(analyzer.PUBLIC_DECISION_KEYS), kept)
+        self.assertEqual(kept["strategy_rejected"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "session.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+            analysis = analyzer.analyze(Path(tmp), public_only=True)
+        combined = json.dumps(analysis) + analyzer._render_markdown(analysis)
+        for secret in ("SECRET-STRATEGY", "SECRET-RAW-REPLY", "SECRET-THOUGHT"):
+            self.assertNotIn(secret, combined)
 
 
 if __name__ == "__main__":

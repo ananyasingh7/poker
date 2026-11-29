@@ -95,6 +95,8 @@ cmd_start() {
     { echo '#!/bin/bash'; printf 'cd %q || exit 126\n' "$cwd"; printf 'exec'; printf ' %q' "$@"; echo; } > "$dir/cmd.sh"
     cat > "$dir/run.sh" <<RUN
 #!/bin/bash
+# launchd restarts exited submit jobs; never rerun once an exit code is recorded.
+[ -f "$dir/exit_code" ] && { launchctl remove "$label" 2>/dev/null; exit 0; }
 echo \$\$ > "$dir/pid"
 date '+%F %T' > "$dir/started_at"
 echo "\$(date '+%F %T') START $name" >> "$dir/job.log"
@@ -103,6 +105,7 @@ rc=\$?
 echo "\$(date '+%F %T') END $name exit=\$rc" >> "$dir/job.log"
 echo \$rc > "$dir/exit_code.tmp" && mv "$dir/exit_code.tmp" "$dir/exit_code"
 date '+%F %T' > "$dir/finished_at"
+launchctl remove "$label" 2>/dev/null
 RUN
     chmod +x "$dir/cmd.sh" "$dir/run.sh"
     date +%s > "$dir/submitted"

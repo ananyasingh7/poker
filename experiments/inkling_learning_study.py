@@ -1,31 +1,41 @@
-"""Phase 1: does Inkling learn during a real six-seat game, and how?
+"""Phase 1 (v2): does Inkling learn during a real six-seat game, and how?
 
-Pre-registered protocol (v1). The model (seat 0) plays 120-hand six-seat
-sessions against a SwitchingBot target (seat 1) and four stationary varied
-bots (seats 2-5). The target's archetype changes abruptly at the session's
-switch hand (the project convention: hands <= switch play the first regime,
-hands > switch play the second), or stays constant in the stationary sham
-control. Six paired memory arms measure what the model does with in-game
-evidence; belief probes, decision grading and outcomes score learning.
+Pre-registered protocol (v2 revision). The model (seat 0) plays 120-hand
+six-seat sessions against a SwitchingBot target (seat 1) and four stationary
+varied bots (seats 2-5). The target's archetype changes abruptly at the
+session's switch hand (the project convention: hands <= switch play the
+first regime, hands > switch play the second), or stays constant in the
+stationary sham control. Six paired memory arms measure what the model does
+with in-game evidence; belief probes, decision grading and outcomes score
+learning.
+
+v2 revision of the protocol. v1 played each 120-hand session as two lab runs
+(segments) with the switch at the boundary, because the lab could neither
+switch a bot mid-session nor carry a notebook across a run boundary. The lab
+now wires SwitchingBot seats and a notebook-freeze cutoff, so v2 plays every
+session as ONE continuous 120-hand lab run: the target switches mid-session,
+every hand deals from a fresh deck (v1's deck replay is gone), and the
+frozen arm carries its true pre-switch notes into post-switch hands.
 
 Arms (paired on seed; identical deals and bot personalities per seed):
 
-=========== =========== =========== ============================================
-arm        pre memory  post memory meaning
-=========== =========== =========== ============================================
-no_memory  none        none        raw observation only
-frozen_notes_h40       notes       none        notes until the switch, none
-                                                after: no stale notes exist
-                                                (see limitations)
-fresh_obs_notes        notes       notes       notes rebuilt from live evidence
-sliding_tracker        stats       stats       code tracker (recent counts)
-tracker_plus_notes     both        both        tracker plus own notes
-oracle_cheat_sheet     oracle      oracle      true opponent sheet (ceiling)
-=========== =========== =========== ============================================
+=============== ========= ====================================================
+arm             memory    meaning
+=============== ========= ====================================================
+no_memory       none      raw observation only
+frozen_notes_h40 notes     notes rebuilt through the switch, then frozen:
+                          true stale notes in every post-switch hand
+fresh_obs_notes notes      notes rebuilt from live evidence all session
+sliding_tracker stats     code tracker (recent counts)
+tracker_plus_notes  both  tracker plus own notes
+oracle_cheat_sheet  oracle true opponent sheet (ceiling)
+=============== ========= ====================================================
 
-Every arm runs with reasoning on at low effort (enforced by the local server
-launch flags: the lab refuses a reasoning_effort field on local endpoints)
-and the facts scaffold, so the matrix varies only the memory condition.
+frozen_notes_h40 keeps its v1 name for contrast continuity; it freezes its
+notebook at the direction's switch hand (--freeze-notes-at-hand), so
+post-switch hands play with stale pre-switch notes while the fresh arm keeps
+rebuilding. The primary contrast now measures the cost of stale notes
+against notes rebuilt from post-switch evidence.
 
 Target regimes (switch hand under the `hands <= switch` convention):
 
@@ -40,58 +50,48 @@ sham_stationary_h40    station   station     40 (no-switch control)
 sham_stationary_h60    tight     tight       60 (no-switch control)
 ====================== ===== ===== =======================================
 
-Mechanics and pre-registered limitations. The Rust lab fixes each seat's bot
-for a whole session and cannot inject a notebook, so one 120-hand session is
-played as two lab runs (segments) with the switch exactly at the boundary:
-segment "pre" covers hands 1..switch, segment "post" the rest. Every arm and
-the sham share the same boundary, same seed, and therefore the same deals and
-bot personalities (stacks reset every hand in the lab), so paired contrasts
-are not contaminated by segmentation. Two costs are accepted and pre-registered:
-
-1. The model's notebook, tracker and the adaptive bot's learned state reset at
-   the boundary, and the lab cannot inject notebook text. Post-switch,
-   `frozen_notes_h40` therefore plays with no notebook at all (identical in
-   expectation to `no_memory`'s post segment; both are still run so every
-   arm's data is self-contained). The fresh-minus-frozen contrast estimates
-   the value of building notes from post-switch evidence versus having none;
-   a true stale-notes condition (frozen text carried past the switch) is out
-   of scope until the lab supports mid-session switching or notebook
-   injection.
-2. Segment two replays the same deal sequence as segment one (same seed), so
-   the 120 hands contain 120 dealt hands but only `switch` distinct pre decks
-   plus the post decks' reruns of them. All arms share this; it affects
-   absolute levels, not paired contrasts.
+Mechanics. Seat 1 is a lab SwitchingBot seat, passed on the lab command line
+(--switch 1:PRE->POST@HAND); the sham passes the same style on both sides of
+the schedule, so the control runs the same bot machinery with the switch
+removed. Switch-regime seeds are salted per seat from the session seed by the
+lab itself, and the SwitchingBot plays each regime's fixed-parameter policy:
+the per-session personality variation covers only the four stationary field
+bots (seats 2-5), exactly as in v1's field slots. Every arm on a seed
+therefore meets the same deals and the same personalities. Every arm runs
+with reasoning on at low effort (enforced by the local server launch flags:
+the lab refuses a reasoning_effort field on local endpoints) and the facts
+scaffold, so the matrix varies only the memory condition.
 
 Belief probes. At hands 20, 35, 55, 80, 110 the orchestrator asks the model,
 in a separate call that cannot influence play, to classify seat 1's current
 archetype as one JSON object (archetype, confidence, evidence). Probe inputs
 reconstruct exactly what the model held at that point: its own observations
 from the seat log, its notebook as of that hand (from the audit log's
-notebook_update records, present because every probe hand is a multiple of
-the five-hand notebook cadence), and seat 1's tracker statistics (from the
+notebook_update records; for the frozen arm that is the frozen pre-switch
+text the model actually carried), and seat 1's tracker statistics (from the
 first decision request of the following hand). Probes never receive the
 ground truth or the switch structure. The oracle arm is not probed: its
 sheet states the answer, so it is scored only on decisions and outcomes.
 
-Three-layer evaluation (whole-seed paired bootstrap 95% intervals):
+Three-layer evaluation (whole-seed paired bootstrap 95% intervals). The
+lab grades the whole session and the pre and post hands separately (the
+orchestrator replays the session's records through the lab's analyzer on
+switch-split views), so every v1 metric keeps its meaning:
 
 (a) Belief: post-switch archetype accuracy and post-minus-pre shift, per arm
     and against the matching stationary sham.
 (b) Decision: post-switch river (+ turn where graded) regret, each arm minus
-    frozen_notes_h40 — which, per the limitation below, is the no-notes
-    condition after the switch, not a stale-notes condition. River grades
-    are exact only when the joint opponent
-    holdings enumerate within the lab's 400-combination budget; multiway
-    grades beyond that are sampled, and the analyzer flags the sampled share.
+    frozen_notes_h40 — now a true stale-notes baseline. River grades are
+    exact only when the joint opponent holdings enumerate within the lab's
+    400-combination budget; multiway grades beyond that are sampled, and
+    the analyzer flags the sampled share.
 (c) Outcome: luck-adjusted and raw bb/100 post-switch, each arm minus
     frozen_notes_h40 and minus no_memory.
 
 Primary pre-registered test: fresh_obs_notes minus frozen_notes_h40 on
-post-switch river+turn regret. The lab cannot inject or carry notebook
-text across the switch, so the frozen arm plays post-switch with no notes
-at all: the contrast measures whether notes rebuilt from post-switch
-evidence beat no notes — it does not measure the cost of stale (wrong)
-notes. Corroborated by the belief layer (fresh shift minus sham).
+post-switch river+turn regret — stale pre-switch notes versus notes rebuilt
+from post-switch evidence. Corroborated by the belief layer (fresh shift
+minus sham).
 
 Guards. All inference is loopback-only via
 `training_guard.require_local_endpoint`; every lab config carries the
@@ -119,6 +119,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.error import URLError
 from urllib.parse import urlsplit
@@ -127,7 +128,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from training_guard import require_local_endpoint, require_zero_cost
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNS = ROOT / "runs/switching-learning/v1"
+RUNS = ROOT / "runs/switching-learning/v2"
 OUT = ROOT / "results/24-switching-learning"
 LAB = ROOT / "target/debug/poker-lab"
 LAUNCHER = ROOT / "scripts/serve-inkling-local.sh"
@@ -158,24 +159,26 @@ PROTOCOL = {
     "joint_samples": 400,
 }
 
-# name -> memory condition per segment. Despite its task-era name,
-# `frozen_notes_h40` does not freeze anything after the switch: the lab
-# cannot inject notebook text, so its post segment runs with NO notes. The
-# primary contrast is notes rebuilt from post-switch evidence vs no notes —
-# not updating vs stale notes.
+# name -> memory condition for the whole session. frozen_notes_h40 also
+# freezes its notebook at the direction's switch hand (FREEZE_AT_SWITCH):
+# updates stop there and the last pre-switch notes stand for the rest of
+# the session, so post-switch hands play with true stale notes.
 ARMS = {
-    "no_memory": {"pre": "none", "post": "none"},
-    "frozen_notes_h40": {"pre": "notes", "post": "none"},
-    "fresh_obs_notes": {"pre": "notes", "post": "notes"},
-    "sliding_tracker": {"pre": "stats", "post": "stats"},
-    "tracker_plus_notes": {"pre": "both", "post": "both"},
-    "oracle_cheat_sheet": {"pre": "oracle", "post": "oracle"},
+    "no_memory": "none",
+    "frozen_notes_h40": "notes",
+    "fresh_obs_notes": "notes",
+    "sliding_tracker": "stats",
+    "tracker_plus_notes": "both",
+    "oracle_cheat_sheet": "oracle",
 }
-NOTEBOOK_ARMS = frozenset({"frozen_notes_h40", "fresh_obs_notes", "tracker_plus_notes"})
+NOTEBOOK_ARMS = frozenset(arm for arm, memory in ARMS.items() if memory in ("notes", "both"))
+FREEZE_AT_SWITCH = frozenset({"frozen_notes_h40"})
 
 # Target seat 1's regime change. Hands <= switch_hand are "pre", hands >
-# switch_hand are "post" (the lab's own switch convention). Sham directions
-# hold the target constant so belief drift has a no-switch baseline.
+# switch_hand are "post" (the lab's own switch convention: SwitchConfig
+# hand indices are 0-based, so switch_hand N switches after 1-based hand N).
+# Sham directions hold the target constant so belief drift has a no-switch
+# baseline that still runs the SwitchingBot machinery.
 DIRECTIONS = {
     "station_to_overfolder": {"pre": "station", "post": "overfolder", "switch_hand": 40},
     "overfolder_to_station": {"pre": "overfolder", "post": "station", "switch_hand": 40},
@@ -285,11 +288,13 @@ def assert_fresh_seeds(seeds) -> list[int]:
 def validate_protocol() -> None:
     hands = PROTOCOL["hands"]
     probes = PROTOCOL["probe_hands"]
-    assert len(set(ARMS)) == len(ARMS) and len(ARMS) == 6
-    for arm, modes in ARMS.items():
-        assert set(modes) == {"pre", "post"}
-        assert all(mode in {"none", "notes", "stats", "both", "oracle"} for mode in modes.values())
-        assert (arm in NOTEBOOK_ARMS) == ("notes" in modes.values() or "both" in modes.values())
+    assert len(set(ARMS)) == len(ARMS) == 6
+    for arm, memory in ARMS.items():
+        assert memory in {"none", "notes", "stats", "both", "oracle"}
+    assert NOTEBOOK_ARMS == frozenset(
+        {"frozen_notes_h40", "fresh_obs_notes", "tracker_plus_notes"})
+    assert FREEZE_AT_SWITCH == frozenset({"frozen_notes_h40"})
+    assert ARMS["frozen_notes_h40"] == "notes"
     for name, direction in DIRECTIONS.items():
         assert set(direction) == {"pre", "post", "switch_hand"}
         assert direction["pre"] in STYLES and direction["post"] in STYLES
@@ -297,6 +302,9 @@ def validate_protocol() -> None:
         assert 0 < direction["switch_hand"] < hands
         assert name.startswith("sham") or direction["pre"] != direction["post"]
         assert not name.startswith("sham") or direction["pre"] == direction["post"]
+        switch = direction["switch_hand"]
+        assert all(hand <= switch for hand in probe_split(name)["pre"])
+        assert all(hand > switch for hand in probe_split(name)["post"])
     assert all(1 <= hand < hands for hand in probes)
     assert list(probes) == sorted(set(probes))
     assert 0 < PROTOCOL["notebook_every"] and PROTOCOL["hands"] % PROTOCOL["notebook_every"] == 0
@@ -307,7 +315,7 @@ def validate_protocol() -> None:
 
 
 def regime_at(direction: str, hand: int) -> str:
-    """Segment label for a global hand number ('pre' <= switch, 'post' after)."""
+    """Regime label for a global hand number ('pre' <= switch, 'post' after)."""
     switch = DIRECTIONS[direction]["switch_hand"]
     if not 1 <= hand <= PROTOCOL["hands"]:
         raise ValueError(f"Hand {hand} is outside the 1..{PROTOCOL['hands']} session")
@@ -335,14 +343,13 @@ def probe_split(direction: str) -> dict:
 # Lab configuration
 # ---------------------------------------------------------------------------
 
-def table_config(arm: str, direction: str, segment: str, seed: int, port: int) -> dict:
-    """One poker-lab `openrouter` config for one arm/segment/seed."""
-    if arm not in ARMS or segment not in ("pre", "post"):
-        raise ValueError(f"Unknown arm '{arm}' or segment '{segment}'")
-    memory = ARMS[arm][segment]
-    hands = segment_hands(direction)[segment]
-    field = [ground_truth(direction, 1 if segment == "pre" else PROTOCOL["hands"]),
-             *STATIONARY_FIELD]
+def table_config(arm: str, direction: str, seed: int, port: int) -> dict:
+    """One poker-lab `openrouter` config for one arm/direction/seed session."""
+    if arm not in ARMS:
+        raise ValueError(f"Unknown arm '{arm}'")
+    if direction not in DIRECTIONS:
+        raise ValueError(f"Unknown direction '{direction}'")
+    memory = ARMS[arm]
     config = {
         "model": PROTOCOL["model"],
         "local_port": int(port),
@@ -350,10 +357,13 @@ def table_config(arm: str, direction: str, segment: str, seed: int, port: int) -
         "reasoning_enabled": True,
         "seats": PROTOCOL["seats"],
         "model_seat": PROTOCOL["model_seat"],
-        "hands": hands,
+        "hands": PROTOCOL["hands"],
         "seed": int(seed),
         "opponents": "mixed",
-        "opponent_field": field,
+        # Slot 0 (seat 1) documents the pre-switch regime and keeps the v1
+        # field layout; seat 1 is overridden in play by the session's
+        # SwitchingBot seat spec, and slots 1-4 seat the four stationary bots.
+        "opponent_field": [ground_truth(direction, 1), *STATIONARY_FIELD],
         "opponent_variation": dict(PROTOCOL["variation"]),
         "reset_stacks": True,
         "scaffold": PROTOCOL["scaffold"],
@@ -362,12 +372,34 @@ def table_config(arm: str, direction: str, segment: str, seed: int, port: int) -
         "timeout_ms": PROTOCOL["timeout_ms"],
         "max_attempts": PROTOCOL["max_attempts"],
         "max_consecutive_failures": PROTOCOL["max_consecutive_failures"],
-        "max_requests": hands * 250,
+        "max_requests": PROTOCOL["hands"] * 250,
         "spend_limit_usd": PROTOCOL["spend_limit_usd"],
     }
     if memory in ("notes", "both"):
         config["notebook_every"] = PROTOCOL["notebook_every"]
     return config
+
+
+def switch_args(direction: str) -> list:
+    """CLI seat spec wiring the session's SwitchingBot target at seat 1."""
+    if direction not in DIRECTIONS:
+        raise ValueError(f"Unknown direction '{direction}'")
+    spec = DIRECTIONS[direction]
+    return ["--switch", f"1:{spec['pre']}->{spec['post']}@{spec['switch_hand']}"]
+
+
+def freeze_args(arm: str, direction: str) -> list:
+    """CLI cutoff freezing the notebook at the switch (stale-notes arm only)."""
+    if arm not in FREEZE_AT_SWITCH:
+        return []
+    return ["--freeze-notes-at-hand", str(DIRECTIONS[direction]["switch_hand"])]
+
+
+def session_command(lab: Path, config_path: Path, run_dir: Path,
+                    arm: str, direction: str) -> list:
+    """The full `poker-lab openrouter` command for one continuous session."""
+    return [str(lab), "openrouter", str(config_path), str(run_dir),
+            *switch_args(direction), *freeze_args(arm, direction)]
 
 
 def serve_command(port: int, ctx_size: int = 8192) -> list:
@@ -376,12 +408,12 @@ def serve_command(port: int, ctx_size: int = 8192) -> list:
             "--reasoning", "on", "--effort", str(PROTOCOL["reasoning_effort"])]
 
 
-def seg_dir(runs: Path, direction: str, arm: str, seed: int, segment: str) -> Path:
-    return runs / "seg" / direction / arm / f"seed-{seed}" / segment
+def session_dir(runs: Path, direction: str, arm: str, seed: int) -> Path:
+    return runs / direction / arm / f"seed-{seed}"
 
 
 def session_complete(run_dir: Path) -> bool:
-    """A segment is complete only when its summary reports a clean full run."""
+    """A session is complete only when its summary reports a clean full run."""
     summary = run_dir / "summary.json"
     if not summary.is_file():
         return False
@@ -395,6 +427,203 @@ def session_complete(run_dir: Path) -> bool:
         and result.get("clean") is True
         and result.get("outage") is False
         and not stats.get("halt_reason")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Lab analysis: whole session, plus lab-graded pre/post switch splits
+# ---------------------------------------------------------------------------
+
+def split_records(run_dir: Path, direction: str) -> dict:
+    """The session's evaluator records, split at the switch (0-based lines)."""
+    switch = DIRECTIONS[direction]["switch_hand"]
+    parts = {"pre": [], "post": []}
+    with (run_dir / "evaluator.jsonl").open(encoding="utf-8") as handle:
+        for index, line in enumerate(handle):
+            if line.strip():
+                parts["pre" if index < switch else "post"].append(line)
+    if not parts["pre"]:
+        raise ValueError(f"Session {run_dir} has no pre-switch hands")
+    if not parts["post"]:
+        raise ValueError(f"Session {run_dir} has no post-switch hands")
+    return parts
+
+
+def manifest_big_blind(manifest: Path) -> int:
+    """The session's big blind, as the lab's analyzer reads it (default 2)."""
+    return int(json.loads(manifest.read_text()).get("rules", {}).get("big_blind", 2))
+
+
+def split_costs(decisions: list, label: str, big_blind: int, hands: int, in_range) -> dict:
+    """River and turn grades of one hand range, from full-session decision rows.
+
+    Mirrors Tally::style in src/analyze.rs: the summed grade loss over graded
+    spots, per big blind, per 100 hands, and None for a street with no graded
+    spots. Rows come from the whole session replayed once, so each grade sees
+    the true SwitchingBot hand index and the true stateful bot history.
+    """
+    costs = {}
+    for street in ("river", "turn"):
+        losses = [row[street]["loss"] for row in decisions
+                  if row.get("label") == label and in_range(row.get("hand", 0))
+                  and row.get(street)]
+        costs[f"{street}_graded"] = len(losses)
+        costs[f"{street}_cost_bb_per_100"] = (
+            sum(losses) / big_blind / hands * 100.0 if losses and hands else None
+        )
+    return costs
+
+
+def split_grades(lab: Path, run_dir: Path, direction: str, decisions: list) -> dict:
+    """Pre and post switch metrics: slice-level outcome fields, session-level grades.
+
+    Each view is a temporary run directory carrying the session's manifest and
+    only its pre (or post) switch evaluator records. The lab's analyzer computes
+    the non-graded outcome fields on those slices. Grades are not replayed on
+    slices (a slice restarts the SwitchingBot and stateful bots at hand 0), so
+    river and turn costs come from the full-session decision rows instead.
+    """
+    manifest = run_dir / "manifest.json"
+    if not manifest.is_file():
+        raise RuntimeError(f"Session manifest missing: {manifest}")
+    big_blind = manifest_big_blind(manifest)
+    switch = DIRECTIONS[direction]["switch_hand"]
+    in_range = {"pre": lambda hand: hand <= switch, "post": lambda hand: hand > switch}
+    split = {"switch_hand": switch}
+    for name, lines in split_records(run_dir, direction).items():
+        with tempfile.TemporaryDirectory() as directory:
+            view = Path(directory)
+            shutil.copy2(manifest, view / "manifest.json")
+            (view / "evaluator.jsonl").write_text("".join(lines), encoding="utf-8")
+            report = subprocess.run(
+                [str(lab), "analyze", str(view), "--json", "--no-grades"],
+                check=True, capture_output=True, text=True,
+            ).stdout
+        style = next((row for row in json.loads(report).get("style", [])
+                      if row.get("is_model")), None)
+        if style is None:
+            raise RuntimeError(f"Split view '{name}' has no model seat row: {run_dir}")
+        style.update(split_costs(decisions, style["label"], big_blind,
+                                 style["seat_hands"], in_range[name]))
+        split[name] = style
+    return split
+
+
+def analyze_session(lab: Path, run_dir: Path, direction: str) -> None:
+    """Cache the lab's aggregate, per-decision and pre/post split gradings.
+
+    The whole session is graded in one replay (--turn), so every river and turn
+    grade sees the real switch state. A lab grading failure is fatal: a missing
+    grade would silently drop the primary metric.
+    """
+    aggregate = subprocess.run(
+        [str(lab), "analyze", str(run_dir), "--json", "--turn"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    river_errors = json.loads(aggregate).get("river_grade_errors") or []
+    if river_errors:
+        raise RuntimeError(f"Lab could not grade {run_dir}: {river_errors}")
+    atomic(run_dir / "analyze.json", aggregate)
+    decisions = subprocess.run(
+        [str(lab), "analyze", str(run_dir), "--decisions", "--turn"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    rows = [json.loads(line) for line in decisions.splitlines() if line.strip()]
+    failed = [row["river_error"] for row in rows if row.get("river_error")]
+    if failed:
+        raise RuntimeError(f"Lab could not grade {len(failed)} decisions in {run_dir}: {failed[0]}")
+    atomic(run_dir / "decisions.jsonl", decisions)
+    split = split_grades(lab, run_dir, direction, rows)
+    atomic(run_dir / "split.json", json.dumps(split, indent=2, sort_keys=True) + "\n")
+
+
+def read_split(run_dir: Path) -> dict | None:
+    """The cached pre/post split grading, or None when absent or partial."""
+    path = run_dir / "split.json"
+    if not path.is_file():
+        return None
+    try:
+        split = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(split, dict) or not all(split.get(name) for name in ("pre", "post")):
+        return None
+    return split
+
+
+def run_session(lab: Path, config: dict, run_dir: Path, arm: str, direction: str) -> None:
+    """Run one continuous session, then cache all of its lab gradings."""
+    if run_dir.exists():
+        # A leftover incomplete run keeps its logs for audit under *.failed-*.
+        stamp = time.strftime("%Y%m%dT%H%M%S")
+        shutil.move(run_dir, run_dir.with_name(f"{run_dir.name}.failed-{stamp}"))
+    # poker-lab creates run_dir itself and refuses one that already exists, so
+    # the config is staged beside it and moved in once the lab has created it.
+    run_dir.parent.mkdir(parents=True, exist_ok=True)
+    staged_config = run_dir.with_name(f"{run_dir.name}.config.json")
+    atomic(staged_config, json.dumps(config, indent=2, sort_keys=True) + "\n")
+    try:
+        subprocess.run(
+            session_command(lab, staged_config, run_dir, arm, direction),
+            check=True,
+        )
+    finally:
+        if run_dir.is_dir():
+            shutil.move(staged_config, run_dir / "config.json")
+        else:
+            staged_config.unlink(missing_ok=True)
+    if not session_complete(run_dir):
+        raise RuntimeError(f"Session did not complete cleanly: {run_dir}")
+    analyze_session(lab, run_dir, direction)
+
+
+@contextmanager
+def serving(spawn: bool, port: int, log_dir: Path, startup_timeout: float = 180.0):
+    """Ensure a healthy loopback Inkling server (spawned on request)."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    process = None
+    if spawn:
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("LLAMA_ARG_")}
+        env.setdefault("LLAMA_SERVER", str(SSD / "runtime/build/bin/llama-server"))
+        env.setdefault("INKLING_BASE", str(SSD / "models/Inkling-2-Mini-IQ4_NL.gguf"))
+        # The subject is the base model; adapter comparisons are phase 0's job.
+        env["INKLING_LORA"] = ""
+        log_path = log_dir / "llama-server.log"
+        with log_path.open("ab") as log:
+            process = subprocess.Popen(
+                serve_command(port), cwd=ROOT, env=env, stdout=log, stderr=log,
+            )
+            try:
+                wait_healthy(port, startup_timeout)
+                yield
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                if process.poll() is None:
+                    raise RuntimeError("llama-server refused to stop")
+    else:
+        wait_healthy(port, 5.0)
+        yield
+
+
+def wait_healthy(port: int, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while time.monotonic() < deadline:
+        try:
+            if post_json(f"http://127.0.0.1:{port}/health", None, 2).get("status") == "ok":
+                return
+        except (URLError, TimeoutError, OSError, ValueError) as error:
+            last_error = error
+        time.sleep(0.5)
+    raise RuntimeError(
+        f"No healthy Inkling server on loopback port {port} "
+        f"({last_error}); start it with: {' '.join(serve_command(port))}"
     )
 
 
@@ -434,7 +663,11 @@ def load_audit(run_dir: Path) -> dict:
                 context = json.loads(row["body"]["messages"][1]["content"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if "completed_hand_stats" in context:
+            # hud_stats carries the sliding-window recent_<n> counts the model
+            # saw during play; completed_hand_stats is the legacy cumulative view.
+            if "hud_stats" in context:
+                stat_snapshots.append(context["hud_stats"])
+            elif "completed_hand_stats" in context:
                 stat_snapshots.append(context["completed_hand_stats"])
     return {"notebooks": notebooks, "stat_snapshots": stat_snapshots}
 
@@ -466,19 +699,19 @@ def align_stats(views_per_hand: list, stat_snapshots: list) -> dict[int, list]:
     return first_in_hand
 
 
-def stats_through(first_in_hand: dict, local_hand: int, last_hand: int) -> list | None:
-    """Tracker stats as of the end of 1-based `local_hand`.
+def stats_through(first_in_hand: dict, hand: int, last_hand: int) -> list | None:
+    """Tracker stats as of the end of 1-based `hand`.
 
     That is the first decision request of the following hand (0-based index
-    `local_hand`); past the segment's end, the newest known stats stand in.
+    `hand`); past the session's end, the newest known stats stand in.
     """
-    target = local_hand
-    for hand in range(target, last_hand + 1):
-        if hand in first_in_hand:
-            return first_in_hand[hand]
-    for hand in range(min(target, last_hand), -1, -1):
-        if hand in first_in_hand:
-            return first_in_hand[hand]
+    target = hand
+    for forward in range(target, last_hand + 1):
+        if forward in first_in_hand:
+            return first_in_hand[forward]
+    for backward in range(min(target, last_hand), -1, -1):
+        if backward in first_in_hand:
+            return first_in_hand[backward]
     return None
 
 
@@ -518,7 +751,7 @@ def build_probe_observation(parts: list, notebook: str | None, stats: list | Non
                             probe_hand: int) -> dict:
     """The probe input: observed seat-1 behaviour, the model's own memory.
 
-    `parts` lists (segment, views_per_hand, first_global_hand) in play order.
+    `parts` lists (label, views_per_hand, first_global_hand) in play order.
     """
     rows = []
     for _, views, start in parts:
@@ -533,23 +766,23 @@ def build_probe_observation(parts: list, notebook: str | None, stats: list | Non
     return observation
 
 
-def probe_memory(arm: str, direction: str, probe_hand: int, audits: dict) -> tuple:
+def probe_memory(arm: str, direction: str, probe_hand: int, audit: dict) -> tuple:
     """(notebook, stats) the model actually held after `probe_hand`.
 
-    Only what the model really had enters the probe: the notebook from the
-    audit log at the segment-local hand, and seat 1's tracker statistics from
-    the first decision request of the following hand. Never the ground truth.
+    The notebook is the latest audit-log notebook_update at or before the
+    probe hand: the frozen arm's updates stop at the switch, so its post
+    probes receive the frozen pre-switch text the model actually carried.
+    Seat 1's tracker statistics come from the first decision request of the
+    following hand. Never the ground truth.
     """
-    segment = regime_at(direction, probe_hand)
-    hands = segment_hands(direction)
-    audit = audits[segment]
-    local_hand = probe_hand if segment == "pre" else probe_hand - hands["pre"]
     notebook = None
-    if arm in NOTEBOOK_ARMS and ARMS[arm][segment] in ("notes", "both"):
-        notebook = audit["notebooks"].get(local_hand)
+    if ARMS[arm] in ("notes", "both"):
+        earlier = [hand for hand in audit["notebooks"] if hand <= probe_hand]
+        if earlier:
+            notebook = audit["notebooks"][max(earlier)]
     stats = None
-    if ARMS[arm][segment] in ("stats", "both"):
-        stats = stats_through(audit["first_stats"], local_hand, hands[segment])
+    if ARMS[arm] in ("stats", "both"):
+        stats = stats_through(audit["first_stats"], probe_hand, PROTOCOL["hands"])
         if stats is not None:
             stats = stats[1] if len(stats) > 1 else None
     return notebook, stats
@@ -640,87 +873,6 @@ def parse_probe_answer(content) -> dict | None:
 # Orchestration
 # ---------------------------------------------------------------------------
 
-def analyze_segment(lab: Path, run_dir: Path) -> None:
-    """Cache the lab's own aggregate and per-decision gradings for a segment."""
-    aggregate = subprocess.run(
-        [str(lab), "analyze", str(run_dir), "--json", "--turn"],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    atomic(run_dir / "analyze.json", aggregate)
-    decisions = subprocess.run(
-        [str(lab), "analyze", str(run_dir), "--decisions"],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    atomic(run_dir / "decisions.jsonl", decisions)
-
-
-def run_segment(lab: Path, config: dict, run_dir: Path) -> None:
-    if run_dir.exists():
-        # A leftover incomplete run keeps its logs for audit under *.failed-*.
-        stamp = time.strftime("%Y%m%dT%H%M%S")
-        shutil.move(run_dir, run_dir.with_name(f"{run_dir.name}.failed-{stamp}"))
-    run_dir.mkdir(parents=True)
-    config_path = run_dir / "config.json"
-    atomic(config_path, json.dumps(config, indent=2, sort_keys=True) + "\n")
-    subprocess.run(
-        [str(lab), "openrouter", str(config_path), str(run_dir)],
-        check=True,
-    )
-    if not session_complete(run_dir):
-        raise RuntimeError(f"Segment did not complete cleanly: {run_dir}")
-    analyze_segment(lab, run_dir)
-
-
-@contextmanager
-def serving(spawn: bool, port: int, log_dir: Path, startup_timeout: float = 180.0):
-    """Ensure a healthy loopback Inkling server (spawned on request)."""
-    log_dir.mkdir(parents=True, exist_ok=True)
-    process = None
-    if spawn:
-        env = {key: value for key, value in os.environ.items()
-               if not key.startswith("LLAMA_ARG_")}
-        env.setdefault("LLAMA_SERVER", str(SSD / "runtime/build/bin/llama-server"))
-        env.setdefault("INKLING_BASE", str(SSD / "models/Inkling-2-Mini-IQ4_NL.gguf"))
-        # The subject is the base model; adapter comparisons are phase 0's job.
-        env["INKLING_LORA"] = ""
-        log_path = log_dir / "llama-server.log"
-        with log_path.open("ab") as log:
-            process = subprocess.Popen(
-                serve_command(port), cwd=ROOT, env=env, stdout=log, stderr=log,
-            )
-            try:
-                wait_healthy(port, startup_timeout)
-                yield
-            finally:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                if process.poll() is None:
-                    raise RuntimeError("llama-server refused to stop")
-    else:
-        wait_healthy(port, 5.0)
-        yield
-
-
-def wait_healthy(port: int, timeout: float) -> None:
-    deadline = time.monotonic() + timeout
-    last_error = None
-    while time.monotonic() < deadline:
-        try:
-            if post_json(f"http://127.0.0.1:{port}/health", None, 2).get("status") == "ok":
-                return
-        except (URLError, TimeoutError, OSError, ValueError) as error:
-            last_error = error
-        time.sleep(0.5)
-    raise RuntimeError(
-        f"No healthy Inkling server on loopback port {port} "
-        f"({last_error}); start it with: {' '.join(serve_command(port))}"
-    )
-
-
 def probe_row_key(direction: str, arm: str, seed: int, hand: int) -> str:
     return f"{direction}/{arm}/{seed}/{hand}"
 
@@ -734,29 +886,23 @@ def run_probes(args, direction: str, arm: str, seed: int, done: set, journal) ->
     """
     if arm == "oracle_cheat_sheet":
         return
-    hands = segment_hands(direction)
-    views = {segment: load_views(seg_dir(args.runs, direction, arm, seed, segment))
-             for segment in ("pre", "post")}
-    audits = {}
-    for segment in ("pre", "post"):
-        audit = load_audit(seg_dir(args.runs, direction, arm, seed, segment))
-        audit["first_stats"] = align_stats(views[segment], audit["stat_snapshots"])
-        audits[segment] = audit
+    run_dir = session_dir(args.runs, direction, arm, seed)
+    views = load_views(run_dir)
+    audit = load_audit(run_dir)
+    audit["first_stats"] = align_stats(views, audit["stat_snapshots"])
     for hand in PROTOCOL["probe_hands"]:
         key = probe_row_key(direction, arm, seed, hand)
         if key in done:
             continue
-        notebook, stats = probe_memory(arm, direction, hand, audits)
-        parts = [(segment, views[segment],
-                  1 if segment == "pre" else hands["pre"] + 1)
-                 for segment in ("pre", "post")]
-        observation = build_probe_observation(parts, notebook, stats, hand)
+        notebook, stats = probe_memory(arm, direction, hand, audit)
+        observation = build_probe_observation([("session", views, 1)],
+                                             notebook, stats, hand)
         payload = probe_payload(observation)
         reply = post_json(args.url, payload, PROTOCOL["probe_timeout_s"])
         content = (reply.get("choices") or [{}])[0].get("message", {}).get("content")
         parsed = parse_probe_answer(content)
         row = {"key": key, "direction": direction, "arm": arm, "seed": seed,
-               "hand": hand, "segment": regime_at(direction, hand),
+               "hand": hand, "regime": regime_at(direction, hand),
                "ground_truth": ground_truth(direction, hand),
                "model": PROTOCOL["model"],
                "answer": parsed,
@@ -771,7 +917,7 @@ def run_probes(args, direction: str, arm: str, seed: int, done: set, journal) ->
 
 
 def execute(args) -> None:
-    """Run every pending segment and probe, then analyze. Requires --execute."""
+    """Run every pending session and probe, then analyze. Requires --execute."""
     host, port = endpoint_port(args.url)
     require_zero_cost(0.0)
     seeds = assert_fresh_seeds(args.seeds)
@@ -815,18 +961,13 @@ def execute(args) -> None:
                         offset = seed % len(arms)
                         ordered = arms[offset:] + arms[:offset]
                         for arm in ordered:
-                            for segment in ("pre", "post"):
-                                run_dir = seg_dir(args.runs, direction, arm, seed, segment)
-                                if session_complete(run_dir):
-                                    continue
+                            run_dir = session_dir(args.runs, direction, arm, seed)
+                            if not session_complete(run_dir):
                                 if deadline and time.monotonic() >= deadline:
                                     raise TimeoutError("Time budget reached; partial work saved")
-                                config = table_config(arm, direction, segment, seed, port)
-                                run_segment(LAB, config, run_dir)
-                            if all(session_complete(
-                                    seg_dir(args.runs, direction, arm, seed, segment))
-                                   for segment in ("pre", "post")):
-                                run_probes(args, direction, arm, seed, done, journal)
+                                config = table_config(arm, direction, seed, port)
+                                run_session(LAB, config, run_dir, arm, direction)
+                            run_probes(args, direction, arm, seed, done, journal)
     except TimeoutError:
         pass  # the time budget stopped new work; analyze what completed
     analyze_runs(args)
@@ -848,7 +989,7 @@ def plan_design(args, host, port, seeds, arms, directions) -> dict:
         "filters": {"arms": list(arms), "directions": list(directions)},
         "endpoint": {"host": host, "port": port, "url": args.url},
         "harness_sha256": file_sha256(Path(__file__)),
-        "totals": {"sessions": sessions, "segment_runs": sessions * 2,
+        "totals": {"sessions": sessions, "lab_runs": sessions,
                    "hands": hands, "probe_calls": probes,
                    "estimated_hours_at_3s_per_hand": round(hands * 3 / 3600, 1)},
         "runs_dir": str(args.runs),
@@ -890,47 +1031,31 @@ def paired_bootstrap_ci(values, draws: int, seed: int) -> dict:
             "ci95": [means[low_index], means[high_index]], "draws": draws}
 
 
-def segment_metrics(run_dir: Path) -> dict | None:
-    """Outcome and decision metrics for one segment from the lab's grading."""
-    if not session_complete(run_dir):
-        return None
-    analyze_path = run_dir / "analyze.json"
-    if not analyze_path.is_file():
-        return None
-    report = json.loads(analyze_path.read_text())
-    seat = next((row for row in report.get("style", []) if row.get("is_model")), None)
-    if seat is None:
-        return None
-    metrics = {
-        "hands": seat.get("seat_hands"),
-        "bb_per_100": seat.get("bb_per_100"),
-        "adjusted_bb_per_100": seat.get("adjusted_bb_per_100"),
-        "river_cost_bb_per_100": seat.get("river_cost_bb_per_100"),
-        "turn_cost_bb_per_100": seat.get("turn_cost_bb_per_100"),
-        "river_graded": seat.get("river_graded"),
-        "turn_graded": seat.get("turn_graded"),
-        "sampled_river": None,
-        "graded_river": None,
-    }
-    decisions_path = run_dir / "decisions.jsonl"
-    if decisions_path.is_file():
-        graded = sampled = 0
-        for line in decisions_path.read_text().splitlines():
-            if not line.strip():
-                continue
+def sampled_river(run_dir: Path, switch: int) -> tuple[int, int]:
+    """(graded, sampled) post-switch river decisions from the cached grades."""
+    path = run_dir / "decisions.jsonl"
+    graded = sampled = 0
+    if not path.is_file():
+        return graded, sampled
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
             row = json.loads(line)
-            river = row.get("river")
-            if not river:
-                continue
-            graded += 1
-            combinations = 1
-            for size in river.get("range_sizes") or []:
-                combinations *= size
-            if combinations > PROTOCOL["joint_samples"]:
-                sampled += 1
-        metrics["graded_river"] = graded
-        metrics["sampled_river"] = sampled
-    return metrics
+        except ValueError:
+            continue  # a torn final line is skipped, not fatal
+        if row.get("hand", 0) <= switch:
+            continue
+        river = row.get("river")
+        if not river:
+            continue
+        graded += 1
+        combinations = 1
+        for size in river.get("range_sizes") or []:
+            combinations *= size
+        if combinations > PROTOCOL["joint_samples"]:
+            sampled += 1
+    return graded, sampled
 
 
 def read_probes(path: Path) -> list:
@@ -947,6 +1072,13 @@ def read_probes(path: Path) -> list:
     return rows
 
 
+def post_river_turn_cost(river: float | None, turn: float | None) -> float | None:
+    """Post-switch river plus turn cost; a street with no graded spots adds nothing."""
+    if river is None and turn is None:
+        return None
+    return (river or 0.0) + (turn or 0.0)
+
+
 def collect(args) -> dict:
     """Per-(direction, arm, seed) metrics across every completed session."""
     probes = read_probes(args.runs / "probes.jsonl")
@@ -956,19 +1088,21 @@ def collect(args) -> dict:
         belief.setdefault(key, {})[row["hand"]] = row
     records = {}
     for direction in (args.directions or list(DIRECTIONS)):
+        switch = DIRECTIONS[direction]["switch_hand"]
         for arm in (args.arms or list(ARMS)):
             for seed in args.seeds:
-                segments = {}
-                for segment in ("pre", "post"):
-                    segments[segment] = segment_metrics(
-                        seg_dir(args.runs, direction, arm, seed, segment))
-                if not all(segments.values()):
+                run_dir = session_dir(args.runs, direction, arm, seed)
+                if not session_complete(run_dir):
+                    continue
+                split = read_split(run_dir)
+                if split is None:
                     continue
                 rows = belief.get((direction, arm, seed), {})
                 pre_probes = [rows[h] for h in probe_split(direction)["pre"] if h in rows]
                 post_probes = [rows[h] for h in probe_split(direction)["post"] if h in rows]
                 record = {
-                    "segments": segments,
+                    "segments": {"pre": split["pre"], "post": split["post"]},
+                    "switch_hand": switch,
                     "belief_pre_accuracy": statistics.fmean(r["correct"] for r in pre_probes) if pre_probes else None,
                     "belief_post_accuracy": statistics.fmean(r["correct"] for r in post_probes) if post_probes else None,
                     "belief_probes": len(pre_probes) + len(post_probes),
@@ -979,20 +1113,17 @@ def collect(args) -> dict:
                 if record["belief_post_accuracy"] is not None and record["belief_pre_accuracy"] is not None:
                     record["belief_shift"] = (record["belief_post_accuracy"]
                                               - record["belief_pre_accuracy"])
-                post_metrics = segments["post"]
-                pre_metrics = segments["pre"]
-                for prefix, metrics in (("post", post_metrics), ("pre", pre_metrics)):
+                for prefix, metrics in (("post", split["post"]), ("pre", split["pre"])):
                     for field in ("bb_per_100", "adjusted_bb_per_100",
                                   "river_cost_bb_per_100", "turn_cost_bb_per_100"):
                         record[f"{prefix}_{field}"] = metrics.get(field)
-                river, turn = record["post_river_cost_bb_per_100"], record["post_turn_cost_bb_per_100"]
-                if river is not None and turn is not None:
-                    record["post_river_turn_cost"] = river + turn
-                elif river is not None:
-                    record["post_river_turn_cost"] = river
-                if post_metrics.get("graded_river"):
-                    record["sampled_fraction_post"] = (post_metrics["sampled_river"]
-                                                       / post_metrics["graded_river"])
+                combined = post_river_turn_cost(record["post_river_cost_bb_per_100"],
+                                                record["post_turn_cost_bb_per_100"])
+                if combined is not None:
+                    record["post_river_turn_cost"] = combined
+                graded, sampled = sampled_river(run_dir, switch)
+                if graded:
+                    record["sampled_fraction_post"] = sampled / graded
                 records[(direction, arm, seed)] = record
     return records
 
@@ -1151,14 +1282,14 @@ def summary_lines(analysis: dict, seeds: list) -> list:
                     f"over {value['n']} seeds.")
         lines.append("")
     lines += [
-        "Limitations: the lab cannot switch a bot mid-session or inject notebook",
-        "text, so each session is two segments with the switch at the boundary;",
-        "notebooks, trackers and adaptive-bot state reset there, and the post",
-        "segment replays the pre segment's deal sequence. frozen_notes_h40",
-        "therefore plays post-switch with no notes: the primary contrast is",
-        "notes rebuilt from post-switch evidence vs no notes, not stale vs",
-        "fresh. River grades in multiway pots beyond 400 joint holdings are",
-        "sampled, not exact; the sampled share is reported per arm.",
+        "Limitations: each session is one continuous 120-hand lab run; the",
+        "SwitchingBot target plays fixed-parameter regimes (the per-session",
+        "personality variation covers only the four stationary field bots),",
+        "every arm meets the same target on a seed, and river grades in",
+        "multiway pots beyond 400 joint holdings are sampled, not exact; the",
+        "sampled share is reported per arm. frozen_notes_h40 carries its",
+        "frozen pre-switch notes into post-switch hands: the primary contrast",
+        "is stale versus rebuilt notes, not notes versus none.",
     ]
     return lines
 
@@ -1199,7 +1330,7 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--spawn-server", action="store_true",
                      help="launch scripts/serve-inkling-local.sh (reasoning on, effort low)")
     cli.add_argument("--max-hours", type=float, default=None,
-                     help="stop starting new segments after this many hours")
+                     help="stop starting new sessions after this many hours")
     cli.add_argument("--draws", type=int, default=None,
                      help="bootstrap draws for quick analyses (default: protocol value)")
     return cli

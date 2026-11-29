@@ -578,7 +578,7 @@ def run_session(lab: Path, config: dict, run_dir: Path, arm: str, direction: str
 
 
 @contextmanager
-def serving(spawn: bool, port: int, log_dir: Path, startup_timeout: float = 180.0):
+def serving(spawn: bool, port: int, log_dir: Path, startup_timeout: float = 900.0):
     """Ensure a healthy loopback Inkling server (spawned on request)."""
     log_dir.mkdir(parents=True, exist_ok=True)
     process = None

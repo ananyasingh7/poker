@@ -10,15 +10,28 @@ from pathlib import Path
 SCRIPT = Path(__file__).with_name("durable_job.sh")
 
 
-def run(*args, jobs_dir):
-    root = Path(jobs_dir)
-    env = dict(
-        os.environ,
-        POKER_JOBS_DIR=str(root / "jobs"),
-        POKER_JOB_RUNTIME_DIR=str(root / "runtime"),
-        PATH="/usr/bin:/bin:/usr/sbin:/sbin",
-    )
+def run(*args, jobs_dir=None, extra_env=None, home=None):
+    env = dict(os.environ, PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+    if jobs_dir is not None:
+        root = Path(jobs_dir)
+        env["POKER_JOBS_DIR"] = str(root / "jobs")
+        env["POKER_JOB_RUNTIME_DIR"] = str(root / "runtime")
+    else:
+        env.pop("POKER_JOBS_DIR", None)
+        env.pop("POKER_JOB_RUNTIME_DIR", None)
+    if home is not None:
+        env["HOME"] = str(home)
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(["/bin/bash", str(SCRIPT), *args], capture_output=True, text=True, env=env)
+
+
+def parse_defaults(stdout):
+    rows = {}
+    for line in stdout.splitlines():
+        key, _, value = line.partition("=")
+        rows[key] = value
+    return rows
 
 
 class ArgParsing(unittest.TestCase):
@@ -142,6 +155,8 @@ class LaunchAgentIsolation(unittest.TestCase):
         wrapper = (runtime / "run.sh").read_text()
         self.assertNotIn("bash -l", wrapper)
         self.assertNotIn("-lc", wrapper)
+        self.assertNotIn("set -e", wrapper)
+        self.assertNotIn("set +e", wrapper)
         self.assertIn("setsid", wrapper)
         self.assertIn("com.poker.job.selftest-plist", wrapper)
         # Rendering must not bootstrap a job.
@@ -157,6 +172,71 @@ class LaunchAgentIsolation(unittest.TestCase):
         self.assertNotIn("pkill -f", text)
         self.assertNotIn("bash -lc", text)
         self.assertNotIn("launchctl submit", text)
+        self.assertNotIn("launchctl disable", text)
+
+    def test_default_cwd_and_state_are_outside_task_worktree(self):
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        rendered = run("_defaults", home=home)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        rows = parse_defaults(rendered.stdout)
+        for key in ("cwd", "jobs", "runtime"):
+            self.assertNotIn("/swarm-data/worktrees", rows[key], rows)
+        self.assertEqual(rows["jobs"], str(home / ".poker-durable-jobs" / "jobs"))
+        self.assertEqual(rows["runtime"], str(home / ".poker-durable-jobs" / "runtime"))
+        self.assertTrue(Path(rows["cwd"]).is_dir(), rows["cwd"])
+        repo = SCRIPT.resolve().parents[1]
+        self.assertNotEqual(Path(rows["cwd"]).resolve(), repo)
+
+    def test_default_plist_does_not_embed_task_worktree(self):
+        name = "selftest-defaultcwd"
+        rendered = run("_plist", name, "--", "true", jobs_dir=self.tmp.name)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        repo = str(SCRIPT.resolve().parents[1])
+        self.assertNotIn("/swarm-data/worktrees/", rendered.stdout)
+        self.assertNotIn(repo, rendered.stdout)
+        runtime = Path(self.tmp.name) / "runtime" / name
+        jobs = Path(self.tmp.name) / "jobs" / name
+        cmd = (runtime / "cmd.sh").read_text()
+        self.assertNotIn("/swarm-data/worktrees/", cmd)
+        self.assertNotIn(repo, cmd)
+        cwd = (jobs / "cwd").read_text().strip()
+        self.assertNotIn("/swarm-data/worktrees", cwd)
+        self.assertNotEqual(cwd, repo)
+        self.assertTrue(Path(cwd).is_dir())
+
+    def test_worktree_cwd_is_refused(self):
+        repo = str(SCRIPT.resolve().parents[1])
+        rendered = run(
+            "_plist", "selftest-badcwd", "--cwd", repo, "--", "true",
+            jobs_dir=self.tmp.name,
+        )
+        self.assertEqual(rendered.returncode, 2)
+        self.assertIn("worktree", rendered.stderr)
+        self.assertIn("Reap", rendered.stderr)
+
+    def test_worktree_cwd_allowed_only_with_explicit_override(self):
+        repo = str(SCRIPT.resolve().parents[1])
+        rendered = run(
+            "_plist", "selftest-allowcwd", "--cwd", repo, "--", "true",
+            jobs_dir=self.tmp.name,
+            extra_env={"POKER_JOB_ALLOW_WORKTREE_CWD": "1"},
+        )
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        cmd = (Path(self.tmp.name) / "runtime" / "selftest-allowcwd" / "cmd.sh").read_text()
+        self.assertIn(repo, cmd)
+
+    def test_state_dir_under_worktree_is_refused(self):
+        rendered = run(
+            "_plist", "selftest-badstate", "--", "true",
+            extra_env={
+                "POKER_JOBS_DIR": str(SCRIPT.resolve().parents[1] / "runs" / "jobs"),
+                "POKER_JOB_RUNTIME_DIR": str(Path(self.tmp.name) / "runtime"),
+            },
+        )
+        self.assertEqual(rendered.returncode, 2)
+        self.assertIn("POKER_JOBS_DIR", rendered.stderr)
+        self.assertIn("swarm-data/worktrees", rendered.stderr)
 
 
 if __name__ == "__main__":

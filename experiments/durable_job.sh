@@ -1,14 +1,15 @@
 #!/bin/bash
 # ABOUTME: Durable local job runner. One-shot LaunchAgent in gui/$UID, outside the agent process tree.
-# ABOUTME: Subcommands: start NAME -- CMD..., status NAME, logs NAME, stop NAME. State lives in runs/jobs/NAME/.
+# ABOUTME: Subcommands: start NAME -- CMD..., status NAME, logs NAME, stop NAME. State is outside the task worktree.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-JOBS_DIR="${POKER_JOBS_DIR:-$REPO_ROOT/runs/jobs}"
-# Program path must not sit inside a task worktree: the swarm stall reaper SIGTERMs any
-# process whose argv contains the worktree path. State files may still live in the worktree.
-RUNTIME_ROOT="${POKER_JOB_RUNTIME_DIR:-$HOME/.poker-durable-jobs}"
+# State must not live under a swarm task worktree: merge/cancel deletes that tree, and the
+# reaper matches processes whose cwd is that tree (see under_task_worktree).
+JOBS_DIR="${POKER_JOBS_DIR:-$HOME/.poker-durable-jobs/jobs}"
+# Program path must not sit inside a task worktree either: reap also matches argv.
+RUNTIME_ROOT="${POKER_JOB_RUNTIME_DIR:-$HOME/.poker-durable-jobs/runtime}"
 LABEL_PREFIX="com.poker.job."
 LLAMA_DEFAULT_PORT=9935
 
@@ -20,6 +21,8 @@ usage: durable_job.sh start NAME [--cwd DIR] -- CMD...
        durable_job.sh stop NAME
 NAME must match [A-Za-z0-9._-]+ (max 64 chars).
 Stop and bootout touch only gui/$UID/com.poker.job.NAME (the exact label).
+Default --cwd is the primary git worktree, never a swarm task worktree.
+Default state is ~/.poker-durable-jobs/jobs/NAME (not runs/jobs in the worktree).
 USAGE
 }
 
@@ -33,6 +36,69 @@ label_of() { printf '%s%s' "$LABEL_PREFIX" "$1"; }
 
 # Exact launchd service target. A shorter name must not match a longer label.
 service_target() { printf 'gui/%s/%s' "$(uid_of)" "$(label_of "$1")"; }
+
+# Physical path, matching what lsof reports for cwd (symlinks resolved).
+physical_path() {
+    local path="$1" rest="" base
+    base="$path"
+    while [[ ! -d "$base" && "$base" != "/" ]]; do
+        rest="/$(basename "$base")$rest"
+        base="$(dirname "$base")"
+    done
+    if [[ -d "$base" ]]; then
+        printf '%s%s\n' "$(cd "$base" && pwd -P)" "$rest"
+    else
+        printf '%s\n' "$path"
+    fi
+}
+
+# Swarm reap (procs.left_behind) signals a pid when either:
+#   argv contains root+"/" or endswith root, or
+#   lsof cwd is root or startswith root+"/".
+# root is the task worktree, under ~/swarm-data/worktrees/<project>/<task>.
+under_task_worktree() {
+    local path
+    path="$(physical_path "$1")"
+    case "$path" in
+        */swarm-data/worktrees|*/swarm-data/worktrees/*) return 0 ;;
+    esac
+    return 1
+}
+
+primary_worktree() {
+    git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null \
+        | awk '/^worktree /{print substr($0,10); exit}'
+}
+
+# Where the job process may cd. Never the task worktree: that cwd is a reap match.
+default_cwd() {
+    if ! under_task_worktree "$REPO_ROOT"; then
+        printf '%s\n' "$REPO_ROOT"
+        return 0
+    fi
+    local main
+    main="$(primary_worktree)"
+    if [[ -z "$main" || ! -d "$main" ]] || under_task_worktree "$main"; then
+        die "this repo is a swarm task worktree and has no primary checkout outside swarm-data/worktrees"
+    fi
+    printf '%s\n' "$(physical_path "$main")"
+}
+
+reject_reaped_path() {
+    local what="$1" path="$2"
+    if under_task_worktree "$path"; then
+        die "$what ($path) is under a swarm task worktree. Reap matches lsof cwd (path == root or path starts with root/) and argv (root/ in the command). Put it outside swarm-data/worktrees."
+    fi
+}
+
+# State and the program path are never allowed under a task worktree.
+# The cwd escape hatch is explicit and still a reap match.
+reject_job_cwd() {
+    if [[ "${POKER_JOB_ALLOW_WORKTREE_CWD:-}" == "1" ]]; then
+        return 0
+    fi
+    reject_reaped_path "job cwd" "$1"
+}
 
 xml_escape() {
     local s=$1
@@ -92,7 +158,8 @@ bootout_exact() {
         launchctl remove "$(label_of "$name")" 2>/dev/null || true
         launchctl bootout "$target" 2>/dev/null || true
     fi
-    launchctl disable "$target" 2>/dev/null || true
+    # Do not disable the label. disable persists in the gui domain override
+    # database after the job is gone.
 }
 
 write_job_files() {
@@ -105,8 +172,8 @@ write_job_files() {
     printf '%s\n' "$cwd" > "$dir/cwd"
     printf '%s\n' "$runtime" > "$dir/runtime_dir"
     printf '%s\n' "$label" > "$dir/label"
-    # cmd.sh holds the quoted command. Its path is outside the worktree, so argv does not
-    # contain the worktree even though the script cds there.
+    # cmd.sh holds the quoted command. The file and the cd target both sit outside the
+    # task worktree, so neither argv nor lsof cwd matches that tree.
     {
         echo '#!/bin/bash'
         printf 'cd %q || exit 126\n' "$cwd"
@@ -164,10 +231,8 @@ finish() {
 }
 on_signal() { finish 143; exit 143; }
 trap on_signal TERM INT HUP
-set +e
 /bin/bash "\$runtime/cmd.sh" >> "\$dir/job.log" 2>&1
 rc=\$?
-set -e
 finish "\$rc"
 exit "\$rc"
 RUN
@@ -220,24 +285,44 @@ RUN
 parse_start_args() {
     START_NAME="${1:-}"; shift || true
     valid_name "$START_NAME" || die "invalid or missing NAME"
-    START_CWD="$REPO_ROOT"
+    local cwd_set=0
+    START_CWD=""
     while [[ $# -gt 0 && "$1" != "--" ]]; do
         case "$1" in
-            --cwd) [[ $# -ge 2 ]] || die "--cwd needs a directory"; START_CWD="$2"; shift 2 ;;
+            --cwd) [[ $# -ge 2 ]] || die "--cwd needs a directory"; START_CWD="$2"; cwd_set=1; shift 2 ;;
             *) die "unexpected argument before --: $1" ;;
         esac
     done
     [[ "${1:-}" == "--" ]] || die "missing -- before command"
     shift
     [[ $# -gt 0 ]] || die "empty command"
+    if [[ "$cwd_set" -eq 0 ]]; then
+        START_CWD="$(default_cwd)"
+    else
+        [[ -d "$START_CWD" ]] || die "cwd does not exist: $START_CWD"
+        if under_task_worktree "$START_CWD" && [[ "${POKER_JOB_ALLOW_WORKTREE_CWD:-}" != "1" ]]; then
+            die "refusing --cwd under a swarm task worktree ($START_CWD). Reap matches that cwd. Primary checkout is $(primary_worktree). Set POKER_JOB_ALLOW_WORKTREE_CWD=1 only if you accept the kill."
+        fi
+    fi
     [[ -d "$START_CWD" ]] || die "cwd does not exist: $START_CWD"
     START_CMD=("$@")
+}
+
+# Pointer only. The job never opens this file; canonical state stays outside the worktree.
+mirror_location() {
+    local name="$1" dir="$2" mirror="$REPO_ROOT/runs/jobs/$name"
+    under_task_worktree "$REPO_ROOT" || return 0
+    mkdir -p "$mirror" 2>/dev/null || return 0
+    printf '%s\n' "$dir" > "$mirror/location" 2>/dev/null || true
 }
 
 cmd_start() {
     parse_start_args "$@"
     local name="$START_NAME" cwd="$START_CWD"
     local dir="$JOBS_DIR/$name" runtime="$RUNTIME_ROOT/$name"
+    reject_reaped_path "POKER_JOBS_DIR" "$JOBS_DIR"
+    reject_reaped_path "POKER_JOB_RUNTIME_DIR" "$RUNTIME_ROOT"
+    reject_job_cwd "$cwd"
     if [[ -d "$dir" ]]; then
         read -r state rc pid <<<"$(job_state "$dir")"
         if [[ "$state" == "running" ]]; then
@@ -253,6 +338,7 @@ cmd_start() {
     tmux kill-session -t "poker-job-$name" 2>/dev/null || true
     rm -rf "$dir" "$runtime"
     write_job_files "$name" "$cwd" "$dir" "$runtime" "${START_CMD[@]}"
+    mirror_location "$name" "$dir"
     date +%s > "$dir/submitted"
     : > "$dir/job.log"
 
@@ -275,6 +361,9 @@ cmd_plist() {
     parse_start_args "$@"
     local name="$START_NAME" cwd="$START_CWD"
     local dir="$JOBS_DIR/$name" runtime="$RUNTIME_ROOT/$name"
+    reject_reaped_path "POKER_JOBS_DIR" "$JOBS_DIR"
+    reject_reaped_path "POKER_JOB_RUNTIME_DIR" "$RUNTIME_ROOT"
+    reject_job_cwd "$cwd"
     rm -rf "$dir" "$runtime"
     write_job_files "$name" "$cwd" "$dir" "$runtime" "${START_CMD[@]}"
     cat "$runtime/job.plist"
@@ -333,6 +422,7 @@ main() {
         _state) job_state "$1" ;;
         _plist) cmd_plist "$@" ;;
         _service-target) valid_name "${1:-}" || die "invalid or missing NAME"; service_target "$1" ;;
+        _defaults) printf 'cwd=%s\njobs=%s\nruntime=%s\n' "$(default_cwd)" "$JOBS_DIR" "$RUNTIME_ROOT" ;;
         -h|--help|help|"") usage; [[ -n "$sub" ]] || return 2 ;;
         *) usage >&2; die "unknown subcommand: $sub" ;;
     esac

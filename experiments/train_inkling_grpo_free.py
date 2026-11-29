@@ -606,13 +606,20 @@ class _ParticipantBot:
         return {"action": act["type"], "amount": act.get("amount")}
 
     def close(self) -> None:
-        if self.proc.poll() is None:
-            try:
-                self._rpc(None, {"kind": "shutdown"})
-                self.proc.wait(timeout=3)
-            except Exception:
-                self.proc.kill()
-                self.proc.wait()
+        try:
+            if self.proc.poll() is None:
+                try:
+                    self._rpc(None, {"kind": "shutdown"})
+                    self.proc.wait(timeout=3)
+                except Exception:
+                    self.proc.kill()
+                    self.proc.wait()
+        finally:
+            for handle in (self.proc.stdin, self.proc.stdout, self._stderr_log):
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
 
 def switching_regime(seed: int) -> tuple[str, str]:
@@ -912,6 +919,7 @@ class TinkerBackend:
         service: Any = None,
         sdk: Any = None,
         renderer_factory: Callable[[str, Any], Any] | None = None,
+        tokenizer_factory: Callable[[str], Any] | None = None,
         lora_rank: int = DEFAULT_LORA_RANK,
         learning_rate: float = DEFAULT_LEARNING_RATE,
         max_tokens: int = DEFAULT_MAX_TOKENS,
@@ -928,6 +936,7 @@ class TinkerBackend:
             service = self.sdk.ServiceClient()
         self.service = service
         self._renderer_factory = renderer_factory
+        self._tokenizer_factory = tokenizer_factory
         self.lora_rank = lora_rank
         self.learning_rate = learning_rate
         self.max_tokens = max_tokens
@@ -938,6 +947,7 @@ class TinkerBackend:
         self.renderer: Any = None
         self.header: list[int] = []
         self.stops: list[int] = []
+        self._snapshot_samplers: dict[str, Any] = {}
 
     def _tensor_data(self, values: list[int] | list[float], dtype: str) -> Any:
         if self.sdk is not None and hasattr(self.sdk, "TensorData"):
@@ -989,16 +999,27 @@ class TinkerBackend:
         guard()
         # Anchor KL regularization to the starting Stage 2A/2B CoT SFT checkpoint
         # when provided, or to the canonical free base model when starting fresh.
-        if anchor_path:
-            self.reference = _resolved(
-                self.service.create_sampling_client(model_path=anchor_path)
-            )
+        if anchor_path and anchor_path == load_path:
+            # SDK 0.39.2: ``save_weights_external`` paths are HF-format exports and
+            # are not guaranteed loadable by ``create_sampling_client(model_path=)``.
+            # The just-loaded training client already holds exactly the anchor
+            # weights, so snapshot those into a sampler instead.
+            self.reference = _resolved(self.client.save_weights_and_get_sampling_client())
+        elif anchor_path:
+            self.reference = self._sampler_from_path(anchor_path, guard)
         else:
             self.reference = _resolved(
                 self.service.create_sampling_client(base_model=self.model)
             )
 
-        self.tokenizer = self.client.get_tokenizer()
+        # SDK 0.39.2: TrainingClient.get_tokenizer() raises for thinkingmachines/*
+        # models; the TML adapter must come from tinker_cookbook.tokenizer_utils.
+        if self._tokenizer_factory is not None:
+            self.tokenizer = self._tokenizer_factory(self.model)
+        else:  # pragma: no cover - live tinker_cookbook import
+            from tinker_cookbook import tokenizer_utils
+
+            self.tokenizer = tokenizer_utils.get_tokenizer(self.model)
         if self._renderer_factory is not None:
             self.renderer = self._renderer_factory("tml_v0", self.tokenizer)
         else:  # pragma: no cover - live tinker_cookbook import
@@ -1070,6 +1091,32 @@ class TinkerBackend:
 
         return sample
 
+    def _sampler_from_path(self, path: str, guard: Callable[[], None]) -> Any:
+        """Sampler for a saved path; external-weights are loaded via a training client."""
+        cached = self._snapshot_samplers.get(path)
+        if cached is not None:
+            return cached
+        if "/external_weights/" in path and hasattr(
+            self.service, "create_training_client_from_state"
+        ):
+            guard()
+            tmp = _resolved(
+                self.service.create_training_client_from_state(path, base_model=self.model)
+            )
+            info = tmp.get_info()
+            if (
+                _model_name_from_info(info) != self.model
+                or info.lora_rank != self.lora_rank
+            ):
+                raise RuntimeError(f"Checkpoint {path!r} is not a free rank-{self.lora_rank} Inkling")
+            guard()
+            sampler = _resolved(tmp.save_weights_and_get_sampling_client())
+        else:
+            guard()
+            sampler = _resolved(self.service.create_sampling_client(model_path=path))
+        self._snapshot_samplers[path] = sampler
+        return sampler
+
     def policy(self, guard: Callable[[], None]) -> Callable[[str, int, bool], Decision]:
         guard()
         sampler = _resolved(self.client.save_weights_and_get_sampling_client())
@@ -1081,9 +1128,7 @@ class TinkerBackend:
         guard()
         if snapshot_path is None:
             return self._make_sampler_fn(self.reference, guard)
-        sampler = _resolved(
-            self.service.create_sampling_client(model_path=snapshot_path)
-        )
+        sampler = self._sampler_from_path(snapshot_path, guard)
         return self._make_sampler_fn(sampler, guard)
 
     def backward(self, payloads: Sequence[dict[str, Any]]) -> None:
@@ -1118,16 +1163,24 @@ class TinkerBackend:
         _resolved(self.client.optim_step(params))
 
     def save(self, step: int) -> str:
-        return str(_resolved(self.client.save_weights_external(f"grpo-{step:06d}")).path)
+        path = str(_resolved(self.client.save_weights_external(f"grpo-{step:06d}")).path)
+        # Cache a sampler of the exact saved weights so self-play snapshots never
+        # depend on sampling directly from an external-format checkpoint path.
+        self._snapshot_samplers[path] = _resolved(
+            self.client.save_weights_and_get_sampling_client()
+        )
+        return path
 
     def delete(self, path: str) -> None:
+        self._snapshot_samplers.pop(path, None)
         _resolved(
             self.service.create_rest_client().delete_checkpoint_from_tinker_path(path)
         )
 
     def close(self) -> None:
         if hasattr(self.service, "close"):
-            self.service.close()
+            # SDK 0.39.2: ``close(status, detail=None)`` requires a terminal status.
+            _resolved(self.service.close("success"))
 
 
 # ---------------------------------------------------------------------------

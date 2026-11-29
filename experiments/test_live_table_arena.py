@@ -2692,3 +2692,252 @@ class MultiHumanExportsAndEndToEndTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# Preflop BB option: raise / min-raise / all-in in a limped pot
+# ---------------------------------------------------------------------------
+
+class BigBlindOptionTests(unittest.TestCase):
+    """Regression: BB option (to_call == 0, current_bet > 0) rejected raises."""
+
+    SB, BB = 50, 100
+
+    def _table(self, n, stacks=None):
+        stacks = stacks or [10000] * n
+        seats = [Seat(name=f"P{i}", stack=stacks[i]) for i in range(n)]
+        table = Table(seats, small_blind=self.SB, big_blind=self.BB, button=0,
+                      stack_mode="cash")
+        table.start_hand()
+        return table
+
+    def _limp_to_bb(self, table):
+        """Everyone before the BB limps (SB completes); stop at BB option."""
+        while True:
+            turn = table.next_to_act()
+            la = table.legal_actions(turn)
+            if la["check"] and table.current_bet == self.BB \
+                    and table.seats[turn].bet_this_street == self.BB:
+                return turn
+            table.apply_action(turn, "call")
+
+    def _record(self, table):
+        """Mirror Arena._finish_hand's record for export tests."""
+        table.finish_stat_events()
+        rec = {
+            "hand_number": table.hand_number, "button_seat": table.button,
+            "seats": [{"name": s.name, "start_stack": s.start_stack}
+                      for s in table.seats],
+            "dealt": [{"name": s.name, "hole": cards_str(s.hole)}
+                      for s in table.seats],
+            "history": table.history,
+            "actions": [h for h in table.history if h.get("type") == "action"],
+            "results": table.showdown_results,
+            "showdown_seats": sorted(
+                table.seats[i].name for i in table.revealed_seats),
+            "pot_awards": [dict(p) for p in table.pot_awards],
+            "pot_total": table.pot_total(),
+            "final_board": cards_str(table.board),
+            "boards": [],
+        }
+        for h in table.history:
+            if h.get("type") == "blinds":
+                rec.update(sb_name=h["sb"], bb_name=h["bb"],
+                           sb_amount=h["sb_amount"], bb_amount=h["bb_amount"])
+        return rec
+
+    def _check_option_state(self, n):
+        table = self._table(n)
+        bb = self._limp_to_bb(table)
+        la = table.legal_actions(bb)
+        self.assertTrue(la["check"])
+        self.assertIsNone(la["bet"])
+        self.assertEqual(la["raise"], (2 * self.BB, 10000))
+        return table, bb
+
+    def test_option_legal_actions_all_table_sizes(self):
+        for n in (2, 3, 6):
+            with self.subTest(n=n):
+                self._check_option_state(n)
+
+    def test_bb_option_raise_all_table_sizes(self):
+        for n in (2, 3, 6):
+            with self.subTest(n=n):
+                table, bb = self._check_option_state(n)
+                table.apply_action(bb, "raise", 400)
+                self.assertEqual(table.current_bet, 400)
+                self.assertEqual(table.seats[bb].bet_this_street, 400)
+                self.assertEqual(table.min_raise_to, 700)
+                last = [h for h in table.history if h["type"] == "action"][-1]
+                self.assertEqual(last["action"], "raises to")
+                self.assertEqual(last["amount"], 400)
+                self.assertNotIn(bb, table.needs_action)
+                # Every limper now owes a response to the raise.
+                others = {i for i, s in enumerate(table.seats)
+                          if i != bb and s.active}
+                self.assertEqual(table.needs_action, others)
+                for i in others:
+                    self.assertEqual(table.legal_actions(i)["call"], 400 - (
+                        table.seats[i].bet_this_street))
+
+    def test_bb_option_min_raise_and_below_min_rejected(self):
+        for n in (2, 3, 6):
+            with self.subTest(n=n):
+                table, bb = self._check_option_state(n)
+                with self.assertRaises(LegalActionError):
+                    table.apply_action(bb, "raise", 150)
+                with self.assertRaises(LegalActionError):
+                    table.apply_action(bb, "raise", 100)
+                table.apply_action(bb, "raise", 200)
+                self.assertEqual(table.current_bet, 200)
+                self.assertEqual(table.min_raise_to, 300)
+
+    def test_bb_option_bet_verb_is_treated_as_raise(self):
+        table, bb = self._check_option_state(3)
+        table.apply_action(bb, "bet", 300)
+        last = [h for h in table.history if h["type"] == "action"][-1]
+        self.assertEqual(last["action"], "raises to")
+
+    def test_bb_option_allin_all_table_sizes(self):
+        for n in (2, 3, 6):
+            with self.subTest(n=n):
+                table, bb = self._check_option_state(n)
+                table.apply_action(bb, "allin")
+                self.assertTrue(table.seats[bb].all_in)
+                self.assertEqual(table.current_bet, 10000)
+                last = [h for h in table.history if h["type"] == "action"][-1]
+                self.assertEqual(last["action"], "raises all-in to")
+                self.assertEqual(last["amount"], 10000)
+
+    def test_bb_option_allin_via_raise_amount(self):
+        table, bb = self._check_option_state(3)
+        table.apply_action(bb, "raise", 10000)
+        self.assertTrue(table.seats[bb].all_in)
+
+    def test_bb_option_short_stack_allin_is_short_raise(self):
+        # BB has 150 total: shove of 150 is below min-raise-to 200.
+        table = self._table(3, stacks=[10000, 10000, 150])
+        bb = self._limp_to_bb(table)
+        la = table.legal_actions(bb)
+        self.assertEqual(la["raise"], (150, 150))
+        with self.assertRaises(LegalActionError):
+            table.apply_action(bb, "raise", 120)
+        table.apply_action(bb, "allin")
+        self.assertEqual(table.current_bet, 150)
+        self.assertEqual(table.min_raise_to, 200)  # not reopened
+        self.assertTrue(table.seats[bb].all_in)
+
+    def test_bb_option_check_still_works(self):
+        table, bb = self._check_option_state(6)
+        table.apply_action(bb, "check")
+        self.assertEqual(table.street, "flop")
+        self.assertEqual(table.current_bet, 0)
+
+    def test_bb_option_stat_events(self):
+        table, bb = self._check_option_state(3)
+        table.apply_action(bb, "raise", 400)
+        for i in range(3):
+            if i != bb:
+                table.apply_action(i, "fold")
+        table.finish_stat_events()
+        ev = table.stat_events[bb]
+        self.assertIn("vpip", ev)
+        self.assertIn("pfr", ev)
+        self.assertNotIn("threebet", ev)  # first raise of the hand
+        self.assertNotIn("threebet_opp", ev)
+        self.assertTrue(table.hand_over)
+
+    def test_limped_pot_reraise_is_threebet(self):
+        table, bb = self._check_option_state(3)
+        table.apply_action(bb, "raise", 400)
+        nxt = table.next_to_act()
+        table.apply_action(nxt, "raise", 1000)
+        table.finish_stat_events()
+        self.assertIn("threebet", table.stat_events[nxt])
+
+    def test_postflop_opening_bet_unaffected(self):
+        table, bb = self._check_option_state(3)
+        table.apply_action(bb, "check")
+        self.assertEqual(table.current_bet, 0)
+        actor = table.next_to_act()
+        la = table.legal_actions(actor)
+        self.assertEqual(la["bet"], (self.BB, 9900))
+        self.assertIsNone(la["raise"])
+        table.apply_action(actor, "bet", 200)
+        last = [h for h in table.history if h["type"] == "action"][-1]
+        self.assertEqual(last["action"], "bets")
+        # "raise" with nothing to raise is still an opening bet, not an error.
+        table2, bb2 = self._check_option_state(3)
+        table2.apply_action(bb2, "check")
+        table2.apply_action(table2.next_to_act(), "raise", 300)
+        last = [h for h in table2.history if h["type"] == "action"][-1]
+        self.assertEqual(last["action"], "bets")
+
+    def test_raise_below_current_bet_when_to_call_zero_rejected(self):
+        table, bb = self._check_option_state(2)
+        with self.assertRaises(LegalActionError):
+            table.apply_action(bb, "raise", 50)
+
+    def test_call_with_nothing_owed_is_rejected_not_recursed(self):
+        table, bb = self._check_option_state(2)
+        with self.assertRaises(LegalActionError):
+            table.apply_action(bb, "call")
+
+    def test_short_blind_other_cases(self):
+        # BB posts its whole 100 stack: all-in blind never gets an option.
+        table = self._table(3, stacks=[10000, 10000, 100])
+        self.assertTrue(table.seats[2].all_in)
+        self.assertEqual(table.current_bet, 100)
+        # BB is all-in: it never gets an option.
+        self.assertNotIn(2, table.needs_action)
+
+    def test_bb_raise_exports_pokerstars_and_evaluator(self):
+        import pokerstars_export
+        for n in (2, 3, 6):
+            for shove in (False, True):
+                with self.subTest(n=n, shove=shove):
+                    table, bb = self._check_option_state(n)
+                    if shove:
+                        table.apply_action(bb, "allin")
+                    else:
+                        table.apply_action(bb, "raise", 400)
+                    while table.next_to_act() is not None:
+                        table.apply_action(table.next_to_act(), "fold")
+                    self.assertTrue(table.hand_over)
+                    rec = self._record(table)
+                    text = hand_to_pokerstars(rec, self.BB, self.SB)
+                    bbname = f"P{bb}"
+                    amt = "100.00" if shove else "4.00"
+                    self.assertIn(f"{bbname}: raises ", text)
+                    self.assertIn(f"to ${amt}", text)
+                    if shove:
+                        self.assertIn("and is all-in", text)
+                    # poker-lab evaluator schema -> PokerStars export.
+                    ev = hand_to_evaluator_record(rec, self.SB, self.BB)
+                    raise_events = [e for e in ev["events"]
+                                    if e["event"] == "act"
+                                    and e["action"]["type"] == "raise_to"]
+                    self.assertEqual(len(raise_events), 1)
+                    self.assertEqual(raise_events[0]["seat"], bb)
+                    ps = pokerstars_export.Exporter(
+                        hero="P0", hero_seat=0,
+                        seat_names=[f"P{i}" for i in range(n)]).export([ev])
+                    self.assertIn(f"{bbname}: raises ", ps)
+                    # Blinds precede the HOLE CARDS marker, which the shared
+                    # helper treats as a street reset; drop it so preflop
+                    # raise-to arithmetic includes the posted blinds.
+                    ps_flat = ps.replace("*** HOLE CARDS ***\n", "")
+                    deltas = PokerStarsEndToEndTests._chip_deltas(ps_flat)
+                    self.assertEqual(sum(deltas.values()), Decimal(0))
+                    for seat in table.seats:
+                        self.assertEqual(deltas[seat.name],
+                                         seat.stack - 10000)
+
+    def test_chips_conserved_after_bb_shove_called(self):
+        table, bb = self._check_option_state(3)
+        table.apply_action(bb, "allin")
+        while table.next_to_act() is not None:
+            actor = table.next_to_act()
+            table.apply_action(actor, "call")
+        self.assertTrue(table.hand_over)
+        self.assertEqual(sum(s.stack for s in table.seats), 30000)

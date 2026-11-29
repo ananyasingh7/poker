@@ -966,7 +966,8 @@ class ChipUnitAndAccountingRegressionTests(unittest.TestCase):
         villain = analyzer.hand_seat_facts(opener, "Villain")
         self.assertTrue(villain["threebet"] and villain["threebet_opp"])
         self.assertFalse(villain["fourbet"])
-        self.assertTrue(villain["fourbet_opp"])  # faced the 4-bet after its 3-bet
+        # Villain 3-bet, then folded to Hero's 4-bet: no 4-bet chance was left.
+        self.assertFalse(villain["fourbet_opp"])
 
         cold = make_hand(
             2, ["Hero", "Villain", "Bob"], [],
@@ -1017,6 +1018,64 @@ class ChipUnitAndAccountingRegressionTests(unittest.TestCase):
         self.assertEqual([h.number for h in loaded.hands], [1])
         self.assertTrue(any("line 2" in w and "skipped" in w for w in loaded.warnings))
         self.assertTrue(any("line 3" in w and "skipped" in w for w in loaded.warnings))
+
+
+class MalformedInputRegressionTests(unittest.TestCase):
+    """Bad lines and fields skip or ignore locally; they never abort the run."""
+
+    def test_fifth_raise_spot_is_not_a_fourbet_opportunity(self):
+        # Hero opens, Villain 3-bets, Hero 4-bets; Bob first acts facing three raises.
+        hand = make_hand(
+            1, ["Hero", "Villain", "Bob"], [],
+            [("preflop", "Hero", "raise", 250), ("preflop", "Villain", "raise", 750),
+             ("preflop", "Hero", "raise", 2000), ("preflop", "Bob", "fold", 0),
+             ("preflop", "Villain", "fold", 0)],
+            {})
+        bob = analyzer.hand_seat_facts(hand, "Bob")
+        self.assertFalse(bob["fourbet"])
+        self.assertFalse(bob["fourbet_opp"])
+        metrics = analyzer.seat_metrics([hand], "Bob", 0, random.Random(0))
+        self.assertIsNone(metrics["fourbet_pct"])
+        self.assertEqual(metrics["fourbet_opportunities"], 0)
+
+    def test_raise_without_to_amount_skips_only_that_block(self):
+        bad = POKERSTARS_SAMPLE.replace("Hero: raises $198.00 to $200.00 and is all-in",
+                                        "Hero: raises $198.00 and is all-in")
+        self.assertNotEqual(bad, POKERSTARS_SAMPLE)
+        text = "\n\n".join([POKERSTARS_SAMPLE, bad, POKERSTARS_SAMPLE])
+        warnings: List[str] = []
+        hands = analyzer.parse_pokerstars_hands(text, False, warnings)
+        self.assertEqual(len(hands), 2)
+        self.assertTrue(any("block 2" in w and "skipped" in w for w in warnings), warnings)
+        with self.assertRaises(analyzer.HandParseError):
+            analyzer.parse_pokerstars_hands(text, False)
+
+    def test_bad_decision_fields_are_ignored_and_never_raise(self):
+        bad_decision = {"seat": "Bot", "street": "preflop", "action": "call", "amount": None,
+                        "latency_ms": "slow", "strategy_rejected": "x",
+                        "fallback": False, "reason": ""}
+        good_decision = dict(bad_decision, latency_ms=10.0, strategy_rejected=0)
+        history = [{"type": "action", "street": "preflop", "seat": "hero",
+                    "action": "folds"}]
+        first = jsonl_hand(1, history=history, results=[{"seat": "Bot", "wins": SB + BB}],
+                           net={"hero": -SB, "Bot": SB}, decisions=[bad_decision])
+        second = jsonl_hand(2, history=history, results=[{"seat": "Bot", "wins": SB + BB}],
+                            net={"hero": -SB, "Bot": SB}, decisions=[good_decision])
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "session.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in (first, second)) + "\n", encoding="utf-8")
+            analysis = analyzer.analyze(Path(tmp))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = analyzer.main([tmp, "--out-dir", str(Path(tmp) / "out")])
+        self.assertEqual(analysis["hands"], 2)
+        diag = analysis["inkling_diagnostics"]["Bot"]
+        self.assertEqual(diag["decisions"], 2)
+        self.assertEqual(diag["latency_missing"], 1)
+        self.assertTrue(any("non-numeric latency_ms" in w for w in analysis["warnings"]))
+        self.assertTrue(any("non-numeric strategy_rejected" in w
+                            for w in analysis["warnings"]))
+        self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

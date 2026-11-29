@@ -201,6 +201,33 @@ def _conservation_warnings(number: int, net: Dict[str, int], won: Dict[str, int]
     return warnings
 
 
+def _is_real_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _clean_decision(entry: Dict[str, Any], number: int,
+                    integrity: List[str]) -> Dict[str, Any]:
+    """Ignore malformed telemetry fields, recording a warning for each.
+
+    Values are described by type only, never echoed, so nothing from the model
+    reply can surface in the report.
+    """
+    cleaned = dict(entry)
+    latency = cleaned.get("latency_ms")
+    if latency is not None and not _is_real_number(latency):
+        del cleaned["latency_ms"]
+        integrity.append(f"hand {number}: non-numeric latency_ms "
+                         f"({type(latency).__name__}) ignored")
+    if "strategy_rejected" in cleaned:
+        try:
+            cleaned["strategy_rejected"] = int(cleaned["strategy_rejected"] or 0)
+        except (TypeError, ValueError):
+            cleaned["strategy_rejected"] = 0
+            integrity.append(f"hand {number}: non-numeric strategy_rejected "
+                             f"({type(entry['strategy_rejected']).__name__}) set to 0")
+    return cleaned
+
+
 def hand_from_jsonl_record(record: Any, public_only: bool,
                            table_big_blind: Optional[int] = None) -> Hand:
     """Normalise one ``session.jsonl`` hand record (see live_table_arena).
@@ -265,10 +292,9 @@ def hand_from_jsonl_record(record: Any, public_only: bool,
     revealed = {str(s) for s in record.get("showdown_seats", [])}
     decisions = []
     for entry in record.get("decisions", []):
-        if public_only:
-            decisions.append({k: v for k, v in entry.items() if k in PUBLIC_DECISION_KEYS})
-        else:
-            decisions.append(dict(entry))
+        kept = ({k: v for k, v in entry.items() if k in PUBLIC_DECISION_KEYS}
+                if public_only else dict(entry))
+        decisions.append(_clean_decision(kept, number, integrity))
 
     return Hand(
         number=number, seats=seats, big_blind=big_blind, actions=actions,
@@ -399,6 +425,9 @@ def _parse_pokerstars_block(block: str, public_only: bool) -> Optional[Hand]:
             seat, verb = action_match.group(1), action_match.group(2)
             kind = _VERB_TO_ACTION[verb]
             if kind == "raise":
+                if action_match.group(4) is None:
+                    raise HandParseError(f"hand {number}: raise has no 'to' amount: "
+                                         f"{line[:60]!r}")
                 amount = _chips(action_match.group(4))
             elif action_match.group(3):
                 amount = _chips(action_match.group(3))
@@ -635,13 +664,14 @@ def hand_seat_facts(hand: Hand, seat: str) -> Dict[str, Any]:
                     and threebet_opp)
     # 4-bet: the seat's raise made with exactly two raises already on the board
     # (its own opening raise counts, so opener 4-bets and cold 4-bets both match).
-    # Each raise has one raise count before it, so at most one raise per hand can
-    # be a 4-bet.  Opportunity: the seat acts with two or more raises on the board.
+    # Opportunity: the seat acts while exactly two raises stand, i.e. it can still
+    # 4-bet.  A decision facing three or more raises (a 5-bet spot) is not one.
+    # Raise counts only grow, so at most one raise and one opportunity per hand.
     raises_so_far = 0
     fourbet = fourbet_opp = False
     for act in preflop:
         if act["seat"] == seat:
-            if raises_so_far >= 2:
+            if raises_so_far == 2:
                 fourbet_opp = True
             if act["action"] == "raise" and raises_so_far == 2:
                 fourbet = True
@@ -1248,7 +1278,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                            inkling_seats=args.inkling_seat, human_seats=human_list,
                            top=args.top, notable_max=args.notable_max,
                            bootstrap=args.bootstrap, seed=args.seed)
-    except (NoHandsError, HandParseError, OSError) as exc:
+    except (NoHandsError, HandParseError, OSError, TypeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     json_path, md_path = write_outputs(out_dir, analysis)

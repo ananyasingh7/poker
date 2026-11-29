@@ -296,19 +296,15 @@ experiments/durable_job.sh stop NAME
 ### D.1 Known limitation: launchd cannot read /Volumes/FastSSD
 
 macOS privacy (TCC) denies launchd-spawned jobs access to the external volume
-(`Operation not permitted`; `llama-server` hangs at dyld open with 0 CPU). The
-boot disk is too small for a second copy of the 17.6 GB gguf, so for any job that
-loads the SSD-resident model, start detached from an agent shell (which has the
-access) with GNU `screen` (tmux is not installed):
-
-```
-screen -dmS NAME sh -c 'CMD > runs/NAME.log 2>&1'   # list: screen -ls, stop: screen -S NAME -X quit
-```
-
-Serve once with continuous batching and run several study lanes against it:
-`INKLING_PARALLEL=4 scripts/serve-inkling-local.sh --port 9934 --ctx-size 32768 --reasoning on --effort low`
-(ctx-size is shared across slots), then one `experiments/run_phase1_chain.sh DIRECTION ARM` lane per
-screen session without `--spawn-server`. Check `screen -ls` at the start of each turn.
+(`Operation not permitted`; `llama-server` hangs at dyld open with 0 CPU). Use the
+shared internal copy `~/poker-local-models/` (see its README.txt; rpath-patched
+llama-server plus the gguf) for any durable job:
+`experiments/serve_phase1_par4.sh` serves it with 4 continuous-batching slots
+(`INKLING_PARALLEL=4`, ctx-size 32768 shared across slots), and
+`experiments/run_phase1_chain.sh DIRECTION ARM [SEEDS]` runs one study lane against it.
+GNU `screen` from an agent shell has TCC access but dies at session teardown. Request
+timeouts must be generous (900 s) when lanes share one server.
+Run study jobs from a copy outside any task worktree (see the Phase 1 report).
 
 Never `pkill`, `killall`, or `kill` `llama-server` or anything matching `com.poker.job`.
 Never `launchctl remove` or `launchctl bootout` a prefix of `com.poker.job`. Stop one

@@ -162,6 +162,37 @@ bootout_exact() {
     # database after the job is gone.
 }
 
+# Fill RESOLVED_CMD from the user command with worktree paths removed from argv.
+# A regular file under a task worktree (absolute, or relative to the caller's cwd) is
+# copied to $runtime/files/<n>/<basename> and the arg points at the copy. A KEY=path
+# value is handled the same. Any other arg that still names the worktree is refused,
+# because the reaper matches argv. Scripts that import siblings by __file__ must be
+# launched from the primary checkout instead.
+resolve_worktree_args() {
+    local runtime="$1"; shift
+    RESOLVED_CMD=()
+    local a prefix val abs n=0 dest
+    for a in "$@"; do
+        prefix=""; val="$a"
+        if [[ "$a" == *=* && "$a" != /* ]]; then prefix="${a%%=*}="; val="${a#*=}"; fi
+        abs=""
+        if [[ "$val" == /* ]]; then abs="$val"
+        elif [[ -e "$val" ]]; then abs="$PWD/$val"; fi
+        if [[ -n "$abs" ]] && under_task_worktree "$abs"; then
+            [[ -f "$abs" ]] || die "argument $a names a non-file under a swarm task worktree; reap matches argv. Use a path outside swarm-data/worktrees."
+            n=$((n + 1))
+            dest="$runtime/files/$n"
+            mkdir -p "$dest"
+            cp -p "$abs" "$dest/$(basename "$abs")"
+            RESOLVED_CMD+=("$prefix$dest/$(basename "$abs")")
+        elif [[ "$a" == *swarm-data/worktrees* ]]; then
+            die "argument contains a swarm task worktree path ($a); reap matches argv. Use a path outside swarm-data/worktrees."
+        else
+            RESOLVED_CMD+=("$a")
+        fi
+    done
+}
+
 write_job_files() {
     local name="$1" cwd="$2" dir="$3" runtime="$4"
     shift 4
@@ -169,6 +200,8 @@ write_job_files() {
     label="$(label_of "$name")"
     target="$(service_target "$name")"
     mkdir -p "$dir" "$runtime"
+    resolve_worktree_args "$runtime" "$@"
+    set -- "${RESOLVED_CMD[@]}"
     printf '%s\n' "$cwd" > "$dir/cwd"
     printf '%s\n' "$runtime" > "$dir/runtime_dir"
     printf '%s\n' "$label" > "$dir/label"

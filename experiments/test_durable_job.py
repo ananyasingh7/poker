@@ -238,6 +238,62 @@ class LaunchAgentIsolation(unittest.TestCase):
         self.assertIn("POKER_JOBS_DIR", rendered.stderr)
         self.assertIn("swarm-data/worktrees", rendered.stderr)
 
+    def test_worktree_script_is_copied_out_of_argv(self):
+        wt = Path(self.tmp.name) / "swarm-data" / "worktrees" / "poker" / "t_fake"
+        wt.mkdir(parents=True)
+        (wt / "job.sh").write_text("#!/bin/bash\nsleep 2\n")
+        outside = Path(self.tmp.name) / "elsewhere"
+        outside.mkdir()
+        rendered = run(
+            "_plist", "selftest-copyargs", "--cwd", str(outside), "--", "/bin/bash", str(wt / "job.sh"),
+            f"--out={wt}/job.sh",
+            jobs_dir=self.tmp.name,
+        )
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        cmd = (Path(self.tmp.name) / "runtime" / "selftest-copyargs" / "cmd.sh").read_text()
+        self.assertNotIn("swarm-data/worktrees", cmd)
+        self.assertIn("selftest-copyargs/files", cmd)
+
+    def test_worktree_nonfile_arg_is_refused(self):
+        wt = Path(self.tmp.name) / "swarm-data" / "worktrees" / "poker" / "t_fake"
+        wt.mkdir(parents=True)
+        rendered = run("_plist", "selftest-dirarg", "--", "ls", str(wt), jobs_dir=self.tmp.name)
+        self.assertEqual(rendered.returncode, 2)
+        self.assertIn("argv", rendered.stderr)
+
+    def test_live_job_argv_and_cwd_have_no_worktree_root(self):
+        wt = Path(self.tmp.name) / "swarm-data" / "worktrees" / "poker" / "t_fake"
+        wt.mkdir(parents=True)
+        pidfile = Path(self.tmp.name) / "job.pid"
+        (wt / "job.sh").write_text(f"#!/bin/bash\necho $$ > {pidfile}\nsleep 30\n")
+        outside = Path(self.tmp.name) / "elsewhere"
+        outside.mkdir()
+        name = f"selftest-live-{os.getpid()}"
+        env = dict(os.environ, POKER_JOBS_DIR=str(Path(self.tmp.name) / "jobs"),
+                   POKER_JOB_RUNTIME_DIR=str(Path(self.tmp.name) / "runtime"))
+        # Invoke with a relative script path from inside the worktree-like dir.
+        started = subprocess.run(
+            ["/bin/bash", str(SCRIPT), "start", name, "--cwd", str(outside), "--", "/bin/bash", "job.sh"],
+            capture_output=True, text=True, env=env, cwd=wt,
+        )
+        self.addCleanup(lambda: subprocess.run(["/bin/bash", str(SCRIPT), "stop", name], env=env,
+                                               capture_output=True))
+        self.assertEqual(started.returncode, 0, started.stderr)
+        for _ in range(100):
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("job never started: " + (Path(self.tmp.name) / "jobs" / name / "job.log").read_text())
+        pid = pidfile.read_text().strip()
+        argv = subprocess.run(["ps", "-p", pid, "-o", "command="], capture_output=True, text=True).stdout
+        self.assertIn("job.sh", argv)
+        self.assertNotIn("swarm-data/worktrees", argv)
+        lsof = subprocess.run(["lsof", "-a", "-d", "cwd", "-p", pid, "-Fn"],
+                              capture_output=True, text=True).stdout
+        self.assertIn("elsewhere", lsof)
+        self.assertNotIn("swarm-data/worktrees", lsof)
+
 
 if __name__ == "__main__":
     unittest.main()

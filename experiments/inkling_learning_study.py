@@ -937,7 +937,7 @@ def execute(args) -> None:
     if manifest_path.exists():
         previous = json.loads(manifest_path.read_text())
         # Arm/direction filters may narrow a resume; the frozen design may not.
-        if previous["design"] != design["design"]:
+        if previous["design"] != json.loads(json.dumps(design["design"])):
             raise ValueError("Design differs from manifest; use a new --runs directory")
     else:
         atomic(manifest_path, json.dumps(design, indent=2, sort_keys=True) + "\n")

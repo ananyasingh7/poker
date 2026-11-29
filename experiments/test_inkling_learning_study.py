@@ -1094,8 +1094,19 @@ class PlanAndExecuteTests(unittest.TestCase):
                 self.assertEqual(manifest["design"]["seeds"], [3000001])
                 self.assertEqual(len(manifest["design"]["directions"]), 6)
                 self.assertEqual(manifest["filters"]["arms"], ["oracle_cheat_sheet"])
-                with self.assertRaisesRegex(ValueError, "Design differs"):
-                    study.main(base + ["--seeds", "3000002"])
+                # A different seed subset is a legal resume (sessions are keyed per seed).
+                with patch.object(study, "run_session",
+                                  side_effect=AssertionError("reached run_session")):
+                    with self.assertRaisesRegex(AssertionError, "reached run_session"):
+                        study.main(base + ["--seeds", "3000002"])
+                # A changed scientific protocol value is still refused.
+                with patch.dict(study.PROTOCOL, {"notebook_every": 10}):
+                    with self.assertRaisesRegex(ValueError, "Design differs"):
+                        study.main(base)
+                # Request timeouts are serving settings and may differ on resume.
+                with patch.dict(study.PROTOCOL, {"timeout_ms": 1}):
+                    study.main(base + ["--directions", "sham_stationary_h40",
+                                       "--arms", "oracle_cheat_sheet"])
 
 
 def _touch(runs: Path) -> Path:

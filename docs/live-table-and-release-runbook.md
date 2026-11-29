@@ -231,3 +231,26 @@ Share only the `--public-only` directory outside the operator team.
 3. Run the table; keep `--out` and `--export-pokerstars` on.
 4. Run the analyzer in both modes; check the warnings it prints.
 5. Keep the operator analysis private. Publish only the public-only one.
+
+## D. Launching runs longer than about 5 minutes
+
+Agent turns kill their children, including `run_in_background` and
+`nohup setsid ... & disown`. Any long local eval (llama-server plus
+`inkling_phase0_diag.py table-bench`, 15 to 100 minutes per cell) must go through
+`experiments/durable_job.sh`, which hands the job to launchd (parent pid 1), so it
+survives the end of your turn. Fallback is a tmux session if launchctl refuses.
+
+```
+experiments/durable_job.sh start NAME [--cwd DIR] -- CMD ARGS...
+experiments/durable_job.sh status NAME   # running | done exit=0 | failed exit=N | stopped; exit 0/1, 3 = unknown
+experiments/durable_job.sh logs NAME [-f]
+experiments/durable_job.sh stop NAME
+```
+
+- State, pid, exit code and `job.log` live in `runs/jobs/NAME/` (override with `POKER_JOBS_DIR`).
+- `start` is idempotent: a running NAME is not started twice, and a `llama-server`
+  command is skipped if its port (default 9935) is already serving.
+- For a chain of cells, put them in one script and start that script as one job.
+  End your turn after `start`; check `status NAME` at the start of your next turn
+  and read `logs NAME`. Do not wait on it in-turn.
+- Zero spend still applies: only loopback endpoints, no paid APIs.

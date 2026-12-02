@@ -298,8 +298,13 @@ class EndpointGuardTests(unittest.TestCase):
     def test_probe_client_does_not_follow_http_redirects(self):
         class Redirect(BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path == "/redirect-target":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
                 self.send_response(302)
-                self.send_header("Location", "http://openrouter.ai/api/v1/chat/completions")
+                self.send_header("Location", "/redirect-target")
                 self.end_headers()
 
             def log_message(self, *args):

@@ -155,6 +155,7 @@ PROTOCOL = {
     "probe_max_tokens": 2048,
     "probe_reask_max_tokens": 256,
     "probe_encoding": "hand_rows_v1",
+    "probe_reask_prefill": "{",
     "timeout_ms": 900_000,
     "probe_timeout_s": 900,
     "max_attempts": 2,
@@ -856,9 +857,14 @@ def probe_messages(observation: dict) -> list:
 
 
 def probe_payload(observation: dict, *, thinking: bool = True) -> dict:
+    messages = probe_messages(observation)
+    if not thinking:
+        # Start in the answer channel. A template effort of zero alone
+        # still allowed the model to use the entire retry on reasoning.
+        messages.append({"role": "assistant", "content": PROTOCOL["probe_reask_prefill"]})
     return {
         "model": PROTOCOL["model"],
-        "messages": probe_messages(observation),
+        "messages": messages,
         "max_tokens": PROTOCOL["probe_max_tokens" if thinking else "probe_reask_max_tokens"],
         "temperature": 0,
         "stream": False,

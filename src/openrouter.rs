@@ -1195,6 +1195,7 @@ impl OpenRouterAgent {
         purpose: &str,
         parse: impl Fn(&Value) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
+        let mut prefill = self.config.local_json_prefill;
         if self.config.local_port.is_some() {
             let fields = body.as_object_mut().unwrap();
             fields.remove("provider");
@@ -1205,11 +1206,14 @@ impl OpenRouterAgent {
                     // Inkling's template uses the effort value and ignores
                     // enable_thinking by itself when the server default is low.
                     kwargs["reasoning_effort"] = json!("none");
+                    // Prefill the answer channel for quick retries and notebook work.
+                    // An effort of zero still lets the model open a reasoning channel.
+                    prefill |= matches!(purpose, "action_reask" | "notebook" | "notebook_compress");
                 }
                 fields.insert("chat_template_kwargs".into(), kwargs);
             }
         }
-        if self.config.local_json_prefill {
+        if prefill {
             body["messages"]
                 .as_array_mut()
                 .unwrap()

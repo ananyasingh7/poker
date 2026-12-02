@@ -1181,7 +1181,8 @@ class PlanAndExecuteTests(unittest.TestCase):
                 study.run_probes(args, direction, arm, 3000001, set(), stream)
             result = json.loads(journal.read_text())
         first, retry = (call.args[1] for call in send.call_args_list)
-        self.assertEqual(first["messages"], retry["messages"])
+        self.assertEqual(first["messages"], retry["messages"][:-1])
+        self.assertEqual(retry["messages"][-1], {"role": "assistant", "content": "{"})
         self.assertTrue(first["chat_template_kwargs"]["enable_thinking"])
         self.assertEqual(retry["chat_template_kwargs"],
                          {"enable_thinking": False, "reasoning_effort": "none"})
@@ -1350,16 +1351,19 @@ class RecoveryReplayTests(unittest.TestCase):
             if system.startswith("The notebook draft is"):
                 calls["compress"] += 1
                 self.assertFalse(thinking)
-                self.assertEqual(len(request["messages"]), 2)
+                self.assertEqual(len(request["messages"]), 3)
+                self.assertEqual(request["messages"][-1], {"role": "assistant", "content": "{"})
                 return '{"operation":"replace","notebook":"Seat 1 sometimes calls."}'
             if "prior_notebook" in request["messages"][1]["content"]:
                 self.assertFalse(thinking)
+                self.assertEqual(request["messages"][-1], {"role": "assistant", "content": "{"})
                 return json.dumps({"operation": "replace", "notebook": "x" * 1601})
             if thinking:
                 calls["cut"] += 1
                 self.assertEqual(request["max_tokens"], 4096)
                 return "length", ""
             self.assertEqual(request["max_tokens"], 256)
+            self.assertEqual(request["messages"][-1], {"role": "assistant", "content": "{"})
             return _legal_action_reply(request_text)
 
         with ThreadingHTTPServer(("127.0.0.1", 0), _ChatHandler) as server:

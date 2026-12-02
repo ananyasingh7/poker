@@ -978,6 +978,45 @@ class PlanAndExecuteTests(unittest.TestCase):
             (run / "summary.json").write_text("{broken")
             self.assertFalse(study.session_complete(run))
 
+    def test_degraded_pilot_resumes_at_grading_and_is_exploratory_only(self):
+        seed = 3000001
+        direction, arm = "station_to_overfolder", "fresh_obs_notes"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runs, out = root / "runs", root / "out"
+            build_synthetic_runs(runs, [seed], directions=[direction], arms=[arm])
+            run = study.session_dir(runs, direction, arm, seed)
+            pilot = {**clean_summary(120), "clean": False, "pilot_only": True,
+                     "execution": "in_process", "lifecycle_errors": [{"error": "notebook:Truncated"}],
+                     "stats": {"fallbacks": 9, "memory_errors": 1, "infra_failures": 0,
+                               "outage_decisions": 0, "halt_reason": None}}
+            write_atomic(run / "summary.json", pilot)
+            split = json.loads((run / "split.json").read_text())
+            (run / "split.json").unlink()
+            argv = ["--seeds", str(seed), "--directions", direction, "--arms", arm,
+                    "--runs", str(runs), "--out", str(out)]
+            with patch.object(study, "LAB", _touch(runs)), \
+                 patch.object(study, "serving", lambda *a, **k: _nullcontext()), \
+                 patch.object(study, "run_session", side_effect=AssertionError("replayed hands")), \
+                 patch.object(study, "analyze_session", side_effect=lambda *a:
+                              write_atomic(run / "split.json", split)) as grade, \
+                 redirect_stdout(io.StringIO()):
+                study.main(["--execute", *argv])
+                grade.assert_called_once_with(study.LAB, run, direction)
+                self.assertEqual(json.loads((out / "analysis.json").read_text())["coverage"][direction][arm], 0)
+                study.main(["--analyze-only", "--accept-pilot", *argv])
+            analysis = json.loads((out / "analysis.json").read_text())
+            self.assertEqual(analysis["coverage"][direction][arm], 1)
+            self.assertEqual(analysis["included_degraded_pilots"], [f"{direction}/{arm}/{seed}"])
+            self.assertEqual(json.loads((run / "summary.json").read_text()), pilot)
+            for mutation in ({"completed_hands": 119}, {"completed_hands": 20, "requested_hands": 20},
+                             {"outage": True}, {"cleanup_error": "shutdown"},
+                             {"stats": {**pilot["stats"], "halt_reason": "spend"}},
+                             {"stats": {**pilot["stats"], "infra_failures": 1}},
+                             {"execution": "subprocess"}, {"lifecycle_errors": [{"error": "worker"}]}):
+                write_atomic(run / "summary.json", {**pilot, **mutation})
+                self.assertFalse(study.session_complete(run, accept_pilot=True), mutation)
+
     def test_resume_skips_complete_sessions_and_recorded_probes(self):
         seeds = (3000001,)
         with tempfile.TemporaryDirectory() as directory:
@@ -1025,6 +1064,7 @@ class PlanAndExecuteTests(unittest.TestCase):
             calls = []
 
             def fake_post_json(url, payload, timeout):
+                self.assertEqual(url, "http://127.0.0.1:9934/v1/chat/completions")
                 calls.append(json.loads(payload["messages"][1]["content"]))
                 return {"choices": [{"message": {"content": json.dumps(
                     {"archetype": "station", "confidence": 0.9,

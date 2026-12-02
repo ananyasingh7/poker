@@ -412,22 +412,38 @@ def session_dir(runs: Path, direction: str, arm: str, seed: int) -> Path:
     return runs / direction / arm / f"seed-{seed}"
 
 
-def session_complete(run_dir: Path) -> bool:
-    """A session is complete only when its summary reports a clean full run."""
-    summary = run_dir / "summary.json"
-    if not summary.is_file():
-        return False
+def completed_summary(run_dir: Path, *, accept_pilot: bool = False) -> dict | None:
+    """Admit a full clean run, or explicitly allow a completed degraded pilot."""
     try:
-        result = json.loads(summary.read_text())
+        result = json.loads((run_dir / "summary.json").read_text())
     except (OSError, ValueError):
-        return False
-    stats = result.get("stats") or {}
-    return bool(
-        result.get("completed_hands") == result.get("requested_hands")
-        and result.get("clean") is True
-        and result.get("outage") is False
-        and not stats.get("halt_reason")
-    )
+        return None
+    if not isinstance(result, dict):
+        return None
+    stats = result.get("stats")
+    if (result.get("completed_hands") != PROTOCOL["hands"]
+            or result.get("requested_hands") != PROTOCOL["hands"]
+            or result.get("outage") is not False or not isinstance(stats, dict)
+            or stats.get("halt_reason") or result.get("cleanup_error")):
+        return None
+    if result.get("clean") is True:
+        return result
+    # The lab labels even clean in-process runs pilot_only. For a degraded
+    # pilot, admit only model fallbacks and recorded notebook truncations.
+    errors = result.get("lifecycle_errors")
+    fallbacks = stats.get("fallbacks")
+    if (accept_pilot and result.get("clean") is False and result.get("pilot_only") is True
+            and result.get("execution") == "in_process"
+            and stats.get("infra_failures") == 0 and stats.get("outage_decisions") == 0
+            and isinstance(errors, list) and len(errors) == stats.get("memory_errors")
+            and all(isinstance(e, dict) and e.get("error") == "notebook:Truncated" for e in errors)
+            and type(fallbacks) is int and fallbacks >= 0 and (errors or fallbacks)):
+        return result
+    return None
+
+
+def session_complete(run_dir: Path, *, accept_pilot: bool = False) -> bool:
+    return completed_summary(run_dir, accept_pilot=accept_pilot) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +588,7 @@ def run_session(lab: Path, config: dict, run_dir: Path, arm: str, direction: str
             shutil.move(staged_config, run_dir / "config.json")
         else:
             staged_config.unlink(missing_ok=True)
-    if not session_complete(run_dir):
+    if not session_complete(run_dir, accept_pilot=True):
         raise RuntimeError(f"Session did not complete cleanly: {run_dir}")
     analyze_session(lab, run_dir, direction)
 
@@ -890,6 +906,9 @@ def run_probes(args, direction: str, arm: str, seed: int, done: set, journal) ->
     views = load_views(run_dir)
     audit = load_audit(run_dir)
     audit["first_stats"] = align_stats(views, audit["stat_snapshots"])
+    url = args.url.rstrip("/")
+    if not urlsplit(url).path:
+        url += "/v1/chat/completions"
     for hand in PROTOCOL["probe_hands"]:
         key = probe_row_key(direction, arm, seed, hand)
         if key in done:
@@ -898,7 +917,7 @@ def run_probes(args, direction: str, arm: str, seed: int, done: set, journal) ->
         observation = build_probe_observation([("session", views, 1)],
                                              notebook, stats, hand)
         payload = probe_payload(observation)
-        reply = post_json(args.url, payload, PROTOCOL["probe_timeout_s"])
+        reply = post_json(url, payload, PROTOCOL["probe_timeout_s"])
         content = (reply.get("choices") or [{}])[0].get("message", {}).get("content")
         parsed = parse_probe_answer(content)
         row = {"key": key, "direction": direction, "arm": arm, "seed": seed,
@@ -972,11 +991,13 @@ def execute(args) -> None:
                         ordered = arms[offset:] + arms[:offset]
                         for arm in ordered:
                             run_dir = session_dir(args.runs, direction, arm, seed)
-                            if not session_complete(run_dir):
+                            if not session_complete(run_dir, accept_pilot=True):
                                 if deadline and time.monotonic() >= deadline:
                                     raise TimeoutError("Time budget reached; partial work saved")
                                 config = table_config(arm, direction, seed, port)
                                 run_session(LAB, config, run_dir, arm, direction)
+                            elif read_split(run_dir) is None:
+                                analyze_session(LAB, run_dir, direction)
                             run_probes(args, direction, arm, seed, done, journal)
     except TimeoutError:
         pass  # the time budget stopped new work; analyze what completed
@@ -1102,7 +1123,8 @@ def collect(args) -> dict:
         for arm in (args.arms or list(ARMS)):
             for seed in args.seeds:
                 run_dir = session_dir(args.runs, direction, arm, seed)
-                if not session_complete(run_dir):
+                summary = completed_summary(run_dir, accept_pilot=getattr(args, "accept_pilot", False))
+                if summary is None:
                     continue
                 split = read_split(run_dir)
                 if split is None:
@@ -1111,6 +1133,7 @@ def collect(args) -> dict:
                 pre_probes = [rows[h] for h in probe_split(direction)["pre"] if h in rows]
                 post_probes = [rows[h] for h in probe_split(direction)["post"] if h in rows]
                 record = {
+                    "lab_clean": summary["clean"],
                     "segments": {"pre": split["pre"], "post": split["post"]},
                     "switch_hand": switch,
                     "belief_pre_accuracy": statistics.fmean(r["correct"] for r in pre_probes) if pre_probes else None,
@@ -1205,6 +1228,10 @@ def analyze_runs(args) -> dict:
     directions = args.directions or list(DIRECTIONS)
     analysis = {"protocol": PROTOCOL, "generated": utc(), "draws": draws,
                 "primary_test": PRIMARY, "layers": {}, "coverage": {}}
+    analysis["included_degraded_pilots"] = [
+        f"{direction}/{arm}/{seed}" for (direction, arm, seed), record in records.items()
+        if not record["lab_clean"]
+    ]
     for direction in directions:
         sham = SHAM_OF[direction]
         belief, decision, outcome = {}, {}, {}
@@ -1262,6 +1289,9 @@ def summary_lines(analysis: dict, seeds: list) -> list:
         "favour the arm when positive; cost (regret) differences favour the arm when",
         "negative, because costs are chips given up.", "",
     ]
+    if analysis.get("included_degraded_pilots"):
+        lines.extend(["Exploratory analysis includes degraded pilots:",
+                      *analysis["included_degraded_pilots"], ""])
     for direction, layers in analysis["layers"].items():
         lines.append(f"## {direction}")
         for arm, belief in layers["belief"].items():
@@ -1337,6 +1367,9 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--execute", action="store_true",
                      help="authorize local inference; without it the script only prints the plan")
     cli.add_argument("--analyze-only", action="store_true")
+    cli.add_argument("--accept-pilot", action="store_true",
+                     help="include full in-process sessions with model fallbacks or notebook "
+                          "truncations in exploratory analysis (default: clean sessions only)")
     cli.add_argument("--spawn-server", action="store_true",
                      help="launch scripts/serve-inkling-local.sh (reasoning on, effort low)")
     cli.add_argument("--max-hours", type=float, default=None,

@@ -3,4 +3,4 @@
 M=${POKER_LOCAL_MODELS:-$HOME/poker-local-models}
 cd "$(dirname "$0")/.."
 LLAMA_SERVER=$M/bin/llama-server INKLING_BASE=$M/Inkling-2-Mini-IQ4_NL.gguf INKLING_PARALLEL=4 \
-    exec scripts/serve-inkling-local.sh --port 9934 --ctx-size 32768 --reasoning on --effort low
+    exec scripts/serve-inkling-local.sh --port 9934 --ctx-size 65536 --reasoning on --effort low

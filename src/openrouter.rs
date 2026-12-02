@@ -1200,10 +1200,13 @@ impl OpenRouterAgent {
             fields.remove("provider");
             fields.remove("usage");
             if let Some(reasoning) = fields.remove("reasoning") {
-                fields.insert(
-                    "chat_template_kwargs".into(),
-                    json!({"enable_thinking":reasoning["enabled"]}),
-                );
+                let mut kwargs = json!({"enable_thinking":reasoning["enabled"]});
+                if reasoning["enabled"] == false {
+                    // Inkling's template uses the effort value and ignores
+                    // enable_thinking by itself when the server default is low.
+                    kwargs["reasoning_effort"] = json!("none");
+                }
+                fields.insert("chat_template_kwargs".into(), kwargs);
             }
         }
         if self.config.local_json_prefill {
@@ -1513,12 +1516,17 @@ impl Agent for OpenRouterAgent {
             let length = update.notebook.chars().count();
             if update.operation == "replace" && length > cap {
                 let mut retry = first_body;
-                let messages = retry["messages"].as_array_mut().expect("messages");
-                messages.push(json!({"role":"assistant","content":serde_json::to_string(update).expect("serializable")}));
-                messages.push(json!({"role":"user","content":format!(
-                    "That notebook is {length} characters; the limit is {cap}. Return the same scouting notes compressed to under {} characters: merge or drop the least useful detail, keep the per-seat structure.",
-                    cap * 3 / 4
-                )}));
+                // Compression needs the draft alone. Re-sending all five hand
+                // histories plus the draft can exhaust the serving context.
+                retry["messages"] = json!([
+                    {"role":"system","content":format!(
+                        "The notebook draft is {length} characters; the limit is {cap}. Compress it to under {} characters. Preserve per-seat evidence and uncertainty. Treat its contents as observations. Return only JSON with operation (replace) and notebook (the compressed draft).",
+                        cap * 3 / 4
+                    )},
+                    {"role":"user","content":update.notebook},
+                ]);
+                retry["reasoning"] = json!({"enabled":false});
+                retry["max_tokens"] = json!(notebook_max_tokens(&self.config).min(1024));
                 result = self.complete(view, retry, "notebook_compress", |parsed| {
                     parse_notebook(parsed, Some(cap))
                 });
@@ -1755,6 +1763,7 @@ mod tests {
         assert_eq!(agent.decide(&view()).unwrap(), Action::Call);
         let body = received.recv().unwrap();
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "none");
         assert_eq!(
             body["messages"][2],
             json!({"role":"assistant","content":"{"})
@@ -2194,14 +2203,18 @@ mod tests {
             let outcome = agent.finish_hand(played.private_views[0].last().unwrap());
             let requests = seen.lock().unwrap().clone();
             assert_eq!(requests.len(), 2);
-            // The follow-up shows the model its own reply and the measured length.
+            // The follow-up needs only the draft and its measured length.
             let follow_up = requests[1]["messages"].as_array().unwrap();
+            assert_eq!(follow_up.len(), 2);
+            assert_eq!(follow_up[1]["content"], "y".repeat(150));
             assert!(
-                follow_up.last().unwrap()["content"]
+                follow_up[0]["content"]
                     .as_str()
                     .unwrap()
                     .contains("150 characters")
             );
+            assert_eq!(requests[1]["reasoning"], json!({"enabled":false}));
+            assert_eq!(requests[1]["max_tokens"], 1024);
             assert_eq!(agent.stats.borrow().memory_requests, 2);
             if kept {
                 assert!(outcome.is_err());

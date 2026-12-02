@@ -300,8 +300,10 @@ macOS privacy (TCC) denies launchd-spawned jobs access to the external volume
 shared internal copy `~/poker-local-models/` (see its README.txt; rpath-patched
 llama-server plus the gguf) for any durable job:
 `experiments/serve_phase1_par4.sh` serves it with 4 continuous-batching slots
-(`INKLING_PARALLEL=4`, ctx-size 32768 shared across slots), and
+(16,384 tokens per slot, 65,536 tokens total), and
 `experiments/run_phase1_chain.sh DIRECTION ARM [SEEDS]` runs one study lane against it.
+The revised harness defaults to `runs/switching-learning/v3` so its serving and prompt
+settings have their own manifest.
 GNU `screen` from an agent shell has TCC access but dies at session teardown. Request
 timeouts must be generous (900 s) when lanes share one server.
 Run study jobs from a copy outside any task worktree (see the Phase 1 report).

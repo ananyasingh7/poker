@@ -1,6 +1,6 @@
 #!/bin/sh
 # ABOUTME: Runs one lane of the Phase 1 SwitchingBot pilot against an already-running local Inkling server; resume-safe.
-# Usage: run_phase1_chain.sh DIRECTION ARM [SEEDS]   (server: INKLING_PARALLEL=4 scripts/serve-inkling-local.sh ...)
+# Usage: run_phase1_chain.sh DIRECTION ARM [SEEDS] (server: experiments/serve_phase1_par4.sh)
 set -u
 cd "$(dirname "$0")/.."
 direction=$1; arm=$2; seeds=${3:-3000001..3000003}

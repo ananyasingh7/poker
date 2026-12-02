@@ -1230,6 +1230,7 @@ pub fn load_run(dir: &Path) -> Result<State, String> {
             completion_tokens: count("completion_tokens"),
             reported_cost_usd: stats["reported_cost_usd"].as_f64().unwrap_or(0.0),
             repaired_actions: count("repaired_actions"),
+            reasked_actions: count("reasked_actions"),
             normalized_actions: count("normalized_actions"),
             infra_failures: count("infra_failures"),
             ..Stats::default()

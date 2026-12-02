@@ -123,17 +123,18 @@ import tempfile
 import time
 from urllib.error import URLError
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from training_guard import require_local_endpoint, require_zero_cost
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNS = ROOT / "runs/switching-learning/v2"
+RUNS = ROOT / "runs/switching-learning/v3"
 OUT = ROOT / "results/24-switching-learning"
 LAB = ROOT / "target/debug/poker-lab"
 LAUNCHER = ROOT / "scripts/serve-inkling-local.sh"
 SSD = Path("/Volumes/FastSSD/inkling-pi-test")
 LOCAL_URL = "http://127.0.0.1:9934"
+LOCAL_GGUF = "Inkling-2-Mini-IQ4_NL.gguf"
 
 STYLES = ("tight", "loose", "aggressive", "station", "overfolder", "solid", "adaptive")
 STATIONARY_FIELD = ("loose", "solid", "adaptive", "tight")
@@ -145,8 +146,15 @@ PROTOCOL = {
     "hands": 120,
     "probe_hands": (20, 35, 55, 80, 110),
     "notebook_every": 5,
-    "max_tokens": 2048,
-    "probe_max_tokens": 512,
+    "max_tokens": 4096,
+    "reask_truncated": True,
+    "notebook_style": "compact_profiles",
+    "notebook_chars": 1600,
+    "notes_thinking_off": True,
+    "context_per_slot": 16_384,
+    "probe_max_tokens": 2048,
+    "probe_reask_max_tokens": 256,
+    "probe_encoding": "hand_rows_v1",
     "timeout_ms": 900_000,
     "probe_timeout_s": 900,
     "max_attempts": 2,
@@ -369,6 +377,7 @@ def table_config(arm: str, direction: str, seed: int, port: int) -> dict:
         "scaffold": PROTOCOL["scaffold"],
         "memory": memory,
         "max_tokens": PROTOCOL["max_tokens"],
+        "reask_truncated": PROTOCOL["reask_truncated"],
         "timeout_ms": PROTOCOL["timeout_ms"],
         "max_attempts": PROTOCOL["max_attempts"],
         "max_consecutive_failures": PROTOCOL["max_consecutive_failures"],
@@ -376,7 +385,8 @@ def table_config(arm: str, direction: str, seed: int, port: int) -> dict:
         "spend_limit_usd": PROTOCOL["spend_limit_usd"],
     }
     if memory in ("notes", "both"):
-        config["notebook_every"] = PROTOCOL["notebook_every"]
+        for key in ("notebook_every", "notebook_style", "notebook_chars", "notes_thinking_off"):
+            config[key] = PROTOCOL[key]
     return config
 
 
@@ -402,8 +412,9 @@ def session_command(lab: Path, config_path: Path, run_dir: Path,
             *switch_args(direction), *freeze_args(arm, direction)]
 
 
-def serve_command(port: int, ctx_size: int = 8192) -> list:
+def serve_command(port: int, slots: int = 1) -> list:
     """Launch the local Inkling server with reasoning on at low effort."""
+    ctx_size = slots * PROTOCOL["context_per_slot"]
     return [str(LAUNCHER), "--port", str(port), "--ctx-size", str(ctx_size),
             "--reasoning", "on", "--effort", str(PROTOCOL["reasoning_effort"])]
 
@@ -569,6 +580,9 @@ def read_split(run_dir: Path) -> dict | None:
 
 def run_session(lab: Path, config: dict, run_dir: Path, arm: str, direction: str) -> None:
     """Run one continuous session, then cache all of its lab gradings."""
+    port = config.get("local_port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Phase 1 requires an explicit local_port in every lab config")
     if run_dir.exists():
         # A leftover incomplete run keeps its logs for audit under *.failed-*.
         stamp = time.strftime("%Y%m%dT%H%M%S")
@@ -602,13 +616,14 @@ def serving(spawn: bool, port: int, log_dir: Path, startup_timeout: float = 900.
         env = {key: value for key, value in os.environ.items()
                if not key.startswith("LLAMA_ARG_")}
         env.setdefault("LLAMA_SERVER", str(SSD / "runtime/build/bin/llama-server"))
-        env.setdefault("INKLING_BASE", str(SSD / "models/Inkling-2-Mini-IQ4_NL.gguf"))
+        env.setdefault("INKLING_BASE", str(SSD / "models" / LOCAL_GGUF))
         # The subject is the base model; adapter comparisons are phase 0's job.
         env["INKLING_LORA"] = ""
         log_path = log_dir / "llama-server.log"
         with log_path.open("ab") as log:
             process = subprocess.Popen(
-                serve_command(port), cwd=ROOT, env=env, stdout=log, stderr=log,
+                serve_command(port, int(env.get("INKLING_PARALLEL", "1"))),
+                cwd=ROOT, env=env, stdout=log, stderr=log,
             )
             try:
                 wait_healthy(port, startup_timeout)
@@ -632,7 +647,18 @@ def wait_healthy(port: int, timeout: float) -> None:
     last_error = None
     while time.monotonic() < deadline:
         try:
-            if post_json(f"http://127.0.0.1:{port}/health", None, 2).get("status") == "ok":
+            base = f"http://127.0.0.1:{port}"
+            if post_json(f"{base}/health", None, 2).get("status") == "ok":
+                props = post_json(f"{base}/props", None, 2)
+                context = props.get("default_generation_settings", {}).get("n_ctx")
+                required = PROTOCOL["context_per_slot"]
+                if type(context) is not int or context < required:
+                    raise RuntimeError(
+                        f"Local server on {port} needs {required} tokens per slot; found {context}"
+                    )
+                model_path = props.get("model_path")
+                if not isinstance(model_path, str) or Path(model_path).name != LOCAL_GGUF:
+                    raise RuntimeError(f"Local server on {port} must serve {LOCAL_GGUF}")
                 return
         except (URLError, TimeoutError, OSError, ValueError) as error:
             last_error = error
@@ -805,27 +831,55 @@ def probe_memory(arm: str, direction: str, probe_hand: int, audit: dict) -> tupl
 
 
 def probe_messages(observation: dict) -> list:
+    system = PROBE_SYSTEM
+    if "observed_hands" in observation:
+        # Positional rows retain every registered hand and action without
+        # repeating object keys. The notebook and tracker are passed verbatim.
+        system += (
+            " Each observed_hands row is [hand number, actions, folded seen, shown cards]."
+            " Each action is [street, action, optional raise-to amount in chips]."
+        )
+        rows = []
+        for row in observation["observed_hands"]:
+            actions = []
+            for action in row["actions"]:
+                encoded = [action["street"], action["action"]]
+                if "amount" in action:
+                    encoded.append(action["amount"])
+                actions.append(encoded)
+            rows.append([row["hand"], actions, row["folded_seen"], row["showed"]])
+        observation = {**observation, "observed_hands": rows}
     return [
-        {"role": "system", "content": PROBE_SYSTEM},
-        {"role": "user", "content": json.dumps(observation, sort_keys=True)},
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(observation, separators=(",", ":"), sort_keys=True)},
     ]
 
 
-def probe_payload(observation: dict) -> dict:
+def probe_payload(observation: dict, *, thinking: bool = True) -> dict:
     return {
         "model": PROTOCOL["model"],
         "messages": probe_messages(observation),
-        "max_tokens": PROTOCOL["probe_max_tokens"],
+        "max_tokens": PROTOCOL["probe_max_tokens" if thinking else "probe_reask_max_tokens"],
         "temperature": 0,
         "stream": False,
-        "chat_template_kwargs": {"enable_thinking": True,
-                                 "reasoning_effort": PROTOCOL["reasoning_effort"]},
+        "response_format": {"type": "json_object"},
+        "chat_template_kwargs": {"enable_thinking": thinking,
+                                 "reasoning_effort": PROTOCOL["reasoning_effort"] if thinking else "none"},
     }
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def post_json(url: str, payload: dict | None, timeout: float) -> dict:
-    """Talk to the loopback endpoint with proxies disabled (GET when no body)."""
-    opener = build_opener(ProxyHandler({}))
+    """Talk to the IPv4 loopback used by the Rust lab, with no proxies or redirects."""
+    url = url.strip()
+    _, port = endpoint_port(url)
+    path = urlsplit(url)
+    url = path._replace(netloc=f"127.0.0.1:{port}").geturl()
+    opener = build_opener(ProxyHandler({}), NoRedirect())
     data = None if payload is None else json.dumps(payload).encode()
     request = Request(url, data, headers={"Content-Type": "application/json"})
     with opener.open(request, timeout=timeout) as response:
@@ -916,10 +970,21 @@ def run_probes(args, direction: str, arm: str, seed: int, done: set, journal) ->
         notebook, stats = probe_memory(arm, direction, hand, audit)
         observation = build_probe_observation([("session", views, 1)],
                                              notebook, stats, hand)
-        payload = probe_payload(observation)
-        reply = post_json(url, payload, PROTOCOL["probe_timeout_s"])
-        content = (reply.get("choices") or [{}])[0].get("message", {}).get("content")
-        parsed = parse_probe_answer(content)
+        attempts = []
+        parsed = None
+        for thinking in (True, False):
+            reply = post_json(url, probe_payload(observation, thinking=thinking),
+                              PROTOCOL["probe_timeout_s"])
+            choice = (reply.get("choices") or [{}])[0]
+            finish = choice.get("finish_reason")
+            answer = (parse_probe_answer(choice.get("message", {}).get("content"))
+                      if finish == "stop" else None)
+            attempts.append({"thinking": thinking, "finish_reason": finish,
+                             "usage": reply.get("usage") or {}})
+            if answer and all(answer[key] is not None
+                              for key in ("archetype", "confidence", "evidence")):
+                parsed = answer
+                break
         row = {"key": key, "direction": direction, "arm": arm, "seed": seed,
                "hand": hand, "regime": regime_at(direction, hand),
                "ground_truth": ground_truth(direction, hand),
@@ -928,6 +993,7 @@ def run_probes(args, direction: str, arm: str, seed: int, done: set, journal) ->
                "correct": bool(parsed and parsed["archetype"]
                                == ground_truth(direction, hand)),
                "usage": reply.get("usage") or {},
+               "attempts": attempts,
                "observed": utc()}
         journal.write(json.dumps(row) + "\n")
         journal.flush()
@@ -1110,6 +1176,37 @@ def post_river_turn_cost(river: float | None, turn: float | None) -> float | Non
     return (river or 0.0) + (turn or 0.0)
 
 
+def session_reliability(run_dir: Path, summary: dict) -> dict:
+    """Count original action decisions separately from any retry requests."""
+    counts = dict.fromkeys(("action_decisions", "truncated_actions",
+                            "truncated_notebook_requests"), 0)
+    stats = summary["stats"]
+    counts.update({key: stats.get(key, 0) for key in (
+        "fallbacks", "reasked_actions", "memory_requests", "memory_errors",
+    )})
+    path = run_dir / "model-private.jsonl"
+    if path.is_file():
+        with path.open() as audit:
+            for line in audit:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get("kind") != "response":
+                    continue
+                truncated = (row.get("result") or {}).get("Err") == "truncated"
+                purpose = row.get("purpose", "")
+                # Infrastructure retries can also have responses, but only
+                # the first response starts an original action decision.
+                if purpose == "action" and row.get("attempt") == 1:
+                    counts["action_decisions"] += 1
+                if purpose == "action" and truncated:
+                    counts["truncated_actions"] += 1
+                elif purpose.startswith("notebook") and truncated:
+                    counts["truncated_notebook_requests"] += 1
+    return counts
+
+
 def collect(args) -> dict:
     """Per-(direction, arm, seed) metrics across every completed session."""
     probes = read_probes(args.runs / "probes.jsonl")
@@ -1142,6 +1239,7 @@ def collect(args) -> dict:
                     "belief_failures": sum(not r.get("answer") or not r["answer"].get("valid_json")
                                            for r in pre_probes + post_probes),
                     "sampled_fraction_post": None,
+                    "reliability": session_reliability(run_dir, summary),
                 }
                 if record["belief_post_accuracy"] is not None and record["belief_pre_accuracy"] is not None:
                     record["belief_shift"] = (record["belief_post_accuracy"]
@@ -1226,18 +1324,29 @@ def analyze_runs(args) -> dict:
     draws = PROTOCOL["bootstrap_draws"] if args.draws is None else args.draws
     arms = args.arms or list(ARMS)
     directions = args.directions or list(DIRECTIONS)
-    analysis = {"protocol": PROTOCOL, "generated": utc(), "draws": draws,
-                "primary_test": PRIMARY, "layers": {}, "coverage": {}}
+    manifest = args.runs / "manifest.json"
+    recorded_protocol = (json.loads(manifest.read_text())["design"]["protocol"]
+                         if manifest.is_file() else PROTOCOL)
+    analysis = {"protocol": recorded_protocol, "generated": utc(), "draws": draws,
+                "primary_test": PRIMARY, "layers": {}, "coverage": {}, "reliability": {}}
     analysis["included_degraded_pilots"] = [
         f"{direction}/{arm}/{seed}" for (direction, arm, seed), record in records.items()
         if not record["lab_clean"]
     ]
     for direction in directions:
         sham = SHAM_OF[direction]
-        belief, decision, outcome = {}, {}, {}
+        belief, decision, outcome, reliability = {}, {}, {}, {}
         for arm in arms:
-            if not complete_seeds(records, direction, arm):
+            seeds = complete_seeds(records, direction, arm)
+            if not seeds:
                 continue
+            counts = [records[(direction, arm, seed)]["reliability"] for seed in seeds]
+            total = {key: sum(count[key] for count in counts) for key in counts[0]}
+            decisions = total["action_decisions"]
+            total["fallback_rate"] = total["fallbacks"] / decisions if decisions else None
+            total["action_truncation_rate"] = (total["truncated_actions"] / decisions
+                                                if decisions else None)
+            reliability[arm] = total
             belief[arm] = {
                 "post_accuracy": ci_over_seeds(records, direction, arm,
                                                "belief_post_accuracy", draws),
@@ -1267,6 +1376,7 @@ def analyze_runs(args) -> dict:
                         records, direction, arm, "no_memory", field, draws)
         analysis["layers"][direction] = {"belief": belief, "decision": decision,
                                          "outcome": outcome}
+        analysis["reliability"][direction] = reliability
         analysis["coverage"][direction] = {
             arm: len(complete_seeds(records, direction, arm)) for arm in arms}
     primary_key = "fresh_obs_notes_minus_frozen_notes_h40__post_river_turn_cost"

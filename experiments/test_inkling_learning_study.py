@@ -19,6 +19,7 @@ import threading
 import types
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -164,6 +165,8 @@ class ArmConfigTests(unittest.TestCase):
                     self.assertEqual(config["memory"], study.ARMS[arm])
                     self.assertEqual(config["scaffold"], "features")
                     self.assertTrue(config["reasoning_enabled"])
+                    self.assertEqual(config["max_tokens"], 4096)
+                    self.assertTrue(config["reask_truncated"])
                     # The lab refuses reasoning_effort on local endpoints;
                     # low effort is enforced by the server launch flags.
                     self.assertNotIn("reasoning_effort", config)
@@ -181,6 +184,9 @@ class ArmConfigTests(unittest.TestCase):
                     self.assertEqual(config["max_requests"], 120 * 250)
                     if config["memory"] in ("notes", "both"):
                         self.assertEqual(config["notebook_every"], 5)
+                        self.assertEqual(config["notebook_style"], "compact_profiles")
+                        self.assertEqual(config["notebook_chars"], 1600)
+                        self.assertTrue(config["notes_thinking_off"])
                     else:
                         self.assertNotIn("notebook_every", config)
 
@@ -235,6 +241,14 @@ class ArmConfigTests(unittest.TestCase):
         self.assertEqual(command[:2], [str(study.LAUNCHER), "--port"])
         self.assertEqual(command[command.index("--reasoning") + 1], "on")
         self.assertEqual(command[command.index("--effort") + 1], "low")
+        parallel = study.serve_command(9934, slots=4)
+        self.assertEqual(parallel[parallel.index("--ctx-size") + 1], "65536")
+
+    def test_short_slots_fail_preflight_before_inference(self):
+        with patch.object(study, "post_json", side_effect=[
+            {"status": "ok"}, {"default_generation_settings": {"n_ctx": 8192}},
+        ]), self.assertRaisesRegex(RuntimeError, "needs 16384 tokens per slot"):
+            study.wait_healthy(9934, 2)
 
 
 class SeedGuardTests(unittest.TestCase):
@@ -280,6 +294,28 @@ class EndpointGuardTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             require_local_endpoint("http://0.0.0.0:9934")
         self.assertEqual(require_local_endpoint("http://127.0.0.1:9934"), "127.0.0.1")
+
+    def test_probe_client_does_not_follow_http_redirects(self):
+        class Redirect(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://openrouter.ai/api/v1/chat/completions")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Redirect) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with self.assertRaises(HTTPError) as caught:
+                    study.post_json(f"http://localhost:{server.server_port}/health", None, 2)
+                self.assertEqual(caught.exception.code, 302)
+                caught.exception.close()
+            finally:
+                server.shutdown()
+                thread.join()
 
 
 class ProbeParsingTests(unittest.TestCase):
@@ -501,6 +537,24 @@ class ProbeContextTests(unittest.TestCase):
                          {"enable_thinking": True, "reasoning_effort": "low"})
         self.assertEqual(payload["messages"][0]["role"], "system")
         self.assertEqual(json.loads(payload["messages"][1]["content"]), {"seat": 1})
+
+    def test_compact_probe_retains_all_fields_and_order(self):
+        hand = {"hand": 120, "folded_seen": True, "showed": ["Ac", "Ks"],
+                "actions": [{"street": "preflop", "action": "raise_to", "amount": 125},
+                            {"street": "turn", "action": "check"}]}
+        observation = {"seat": 1, "probe_after_hand": 120, "hands_observed": 120,
+                       "observed_hands": [{**hand, "hand": i} for i in range(1, 121)],
+                       "your_notes": "seat 1: often opens", "tracker_stats_seat1": {"dealt": 120}}
+        payload = study.probe_payload(observation)
+        contents = payload["messages"][1]["content"]
+        compact = json.loads(contents)
+        self.assertLess(len(contents), len(json.dumps(observation)) * 0.6)
+        self.assertEqual([row[0] for row in compact["observed_hands"]], list(range(1, 121)))
+        self.assertEqual(compact["observed_hands"][-1],
+                         [120, [["preflop", "raise_to", 125], ["turn", "check"]],
+                          True, ["Ac", "Ks"]])
+        for key in ("your_notes", "tracker_stats_seat1"):
+            self.assertEqual(compact[key], observation[key])
 
 
 class BootstrapTests(unittest.TestCase):
@@ -734,6 +788,16 @@ class AnalysisTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertTrue((root / "out" / "analysis.json").is_file())
 
+    def test_analyze_retains_the_protocol_recorded_for_archived_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runs = root / "runs"
+            runs.mkdir()
+            historical = {"max_tokens": 2048, "probe_max_tokens": 512}
+            write_atomic(runs / "manifest.json", {"design": {"protocol": historical}})
+            analysis = study.analyze_runs(self.args(runs, root / "out", [3000001]))
+            self.assertEqual(analysis["protocol"], historical)
+
 
 class SplitAndSessionTests(unittest.TestCase):
     def test_split_records_cut_the_single_session_at_the_switch(self):
@@ -867,7 +931,7 @@ class SplitAndSessionTests(unittest.TestCase):
             run = Path(directory) / "session"
             with patch.object(study.subprocess, "run", side_effect=fake_lab), \
                  patch.object(study, "analyze_session") as analyze:
-                study.run_session(Path("lab"), {"hands": 120}, run,
+                study.run_session(Path("lab"), {"hands": 120, "local_port": 9934}, run,
                                   "frozen_notes_h40", "station_to_overfolder")
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][1], "openrouter")
@@ -880,7 +944,14 @@ class SplitAndSessionTests(unittest.TestCase):
             self.assertEqual(Path(calls[0][2]).parent, run.parent)
             self.assertFalse(Path(calls[0][2]).exists())
             self.assertEqual(json.loads((run / "config.json").read_text()),
-                             {"hands": 120})
+                             {"hands": 120, "local_port": 9934})
+
+    def test_run_session_rejects_a_config_without_a_local_port(self):
+        with patch.object(study.subprocess, "run") as invoke:
+            with self.assertRaisesRegex(ValueError, "explicit local_port"):
+                study.run_session(Path("lab"), {"hands": 120}, Path("unused"),
+                                  "fresh_obs_notes", "station_to_overfolder")
+            invoke.assert_not_called()
 
     def test_run_session_fails_loudly_on_an_unclean_session(self):
         def fake_lab(argv, **kwargs):
@@ -892,7 +963,7 @@ class SplitAndSessionTests(unittest.TestCase):
             with patch.object(study.subprocess, "run", side_effect=fake_lab), \
                  patch.object(study, "analyze_session") as analyze, \
                  self.assertRaisesRegex(RuntimeError, "did not complete cleanly"):
-                study.run_session(Path("lab"), {"hands": 120}, run,
+                study.run_session(Path("lab"), {"hands": 120, "local_port": 9934}, run,
                                   "no_memory", "station_to_overfolder")
             analyze.assert_not_called()
 
@@ -907,7 +978,7 @@ class SplitAndSessionTests(unittest.TestCase):
             run = Path(directory) / "arm" / "session"
             with patch.object(study.subprocess, "run", side_effect=fake_lab), \
                  patch.object(study, "analyze_session"):
-                study.run_session(Path("lab"), {"hands": 120}, run,
+                study.run_session(Path("lab"), {"hands": 120, "local_port": 9934}, run,
                                   "no_memory", "station_to_overfolder")
             self.assertTrue((run / "summary.json").is_file())
 
@@ -920,7 +991,7 @@ class SplitAndSessionTests(unittest.TestCase):
             with patch.object(study.subprocess, "run", side_effect=failing_lab), \
                  patch.object(study, "analyze_session") as analyze, \
                  self.assertRaises(study.subprocess.CalledProcessError):
-                study.run_session(Path("lab"), {"hands": 120}, run,
+                study.run_session(Path("lab"), {"hands": 120, "local_port": 9934}, run,
                                   "no_memory", "station_to_overfolder")
             analyze.assert_not_called()
             self.assertEqual(list(Path(directory).iterdir()), [])
@@ -1066,7 +1137,7 @@ class PlanAndExecuteTests(unittest.TestCase):
             def fake_post_json(url, payload, timeout):
                 self.assertEqual(url, "http://127.0.0.1:9934/v1/chat/completions")
                 calls.append(json.loads(payload["messages"][1]["content"]))
-                return {"choices": [{"message": {"content": json.dumps(
+                return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(
                     {"archetype": "station", "confidence": 0.9,
                      "evidence": "never bets"})}}], "usage": {}}
 
@@ -1088,6 +1159,35 @@ class PlanAndExecuteTests(unittest.TestCase):
                     (runs / "probes.jsonl").read_text().splitlines()]
             self.assertEqual(len(rows), 10)
             self.assertTrue(all(row["correct"] for row in rows))  # sham stays station
+
+    def test_probe_reasks_with_same_observation_after_truncation(self):
+        answer = json.dumps({"archetype": "station", "confidence": 0.9,
+                             "evidence": "calls frequently"})
+        responses = [
+            {"choices": [{"finish_reason": finish, "message": {"content": answer}}]}
+            for finish in ("length", "stop")
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            direction, arm = "station_to_overfolder", "fresh_obs_notes"
+            args = types.SimpleNamespace(url=study.LOCAL_URL, runs=root)
+            archive = {"notebooks": {100: "seat 1 often calls"}, "stat_snapshots": []}
+            journal = root / "probes.jsonl"
+            with patch.dict(study.PROTOCOL, probe_hands=(110,)), \
+                 patch.object(study, "load_views", return_value=[[]] * 120), \
+                 patch.object(study, "load_audit", return_value=archive), \
+                 patch.object(study, "post_json", side_effect=responses) as send, \
+                 journal.open("w") as stream:
+                study.run_probes(args, direction, arm, 3000001, set(), stream)
+            result = json.loads(journal.read_text())
+        first, retry = (call.args[1] for call in send.call_args_list)
+        self.assertEqual(first["messages"], retry["messages"])
+        self.assertTrue(first["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(retry["chat_template_kwargs"],
+                         {"enable_thinking": False, "reasoning_effort": "none"})
+        self.assertEqual([attempt["finish_reason"] for attempt in result["attempts"]],
+                         ["length", "stop"])
+        self.assertEqual(result["answer"]["archetype"], "station")
 
     def test_probes_wait_for_a_clean_session(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1237,6 +1337,89 @@ class LiveLabSessionTests(unittest.TestCase):
                                 audit["stat_snapshots"] if len(snapshot) > 1))
 
 
+@unittest.skipUnless(study.LAB.is_file() and os.environ.get("INKLING_LIVE_LAB_TESTS") == "1",
+                     "set INKLING_LIVE_LAB_TESTS=1 with target/debug/poker-lab built")
+class RecoveryReplayTests(unittest.TestCase):
+    def test_120_hand_lab_replay_recovers_truncated_actions_and_compacts_notes(self):
+        calls = {"cut": 0, "compress": 0}
+
+        def reply(request_text):
+            request = json.loads(request_text)
+            system = request["messages"][0]["content"]
+            thinking = request["chat_template_kwargs"]["enable_thinking"]
+            if system.startswith("The notebook draft is"):
+                calls["compress"] += 1
+                self.assertFalse(thinking)
+                self.assertEqual(len(request["messages"]), 2)
+                return '{"operation":"replace","notebook":"Seat 1 sometimes calls."}'
+            if "prior_notebook" in request["messages"][1]["content"]:
+                self.assertFalse(thinking)
+                return json.dumps({"operation": "replace", "notebook": "x" * 1601})
+            if thinking:
+                calls["cut"] += 1
+                self.assertEqual(request["max_tokens"], 4096)
+                return "length", ""
+            self.assertEqual(request["max_tokens"], 256)
+            return _legal_action_reply(request_text)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), _ChatHandler) as server:
+            server.reply = reply
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with tempfile.TemporaryDirectory(dir=study.ROOT / "target") as directory:
+                    root = Path(directory)
+                    run = root / "run"
+                    direction = "station_to_overfolder"
+                    arm = "fresh_obs_notes"
+                    config = study.table_config(arm, direction, 3000001, server.server_port)
+                    write_atomic(root / "config.json", config)
+                    subprocess.run(study.session_command(study.LAB, root / "config.json", run,
+                                                         arm, direction), check=True,
+                                   capture_output=True)
+                    summary = study.completed_summary(run)
+                    self.assertIsNotNone(summary)
+                    counts = study.session_reliability(run, summary)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(calls["cut"], counts["action_decisions"])
+        self.assertEqual(counts["reasked_actions"], counts["truncated_actions"])
+        self.assertEqual(calls["compress"], 24)
+        self.assertEqual(counts["memory_errors"], 0)
+        self.assertLess(counts["fallbacks"] / counts["action_decisions"], 0.005)
+
+
+@unittest.skipUnless(os.environ.get("INKLING_PHASE1_REPLAY_ROOT"),
+                     "set INKLING_PHASE1_REPLAY_ROOT to the archived seed-3000001 runs")
+class ArchivedContextReplayTests(unittest.TestCase):
+    def test_120_hand_archives_fit_all_registered_probes_with_completion_headroom(self):
+        root = Path(os.environ["INKLING_PHASE1_REPLAY_ROOT"])
+        base = os.environ.get("INKLING_PHASE1_TOKENIZER_URL", study.LOCAL_URL).rstrip("/")
+        runs = sorted(root.glob("*/*/seed-3000001"))
+        self.assertEqual(len(runs), 4)
+        lengths = []
+        for run in runs:
+            views = study.load_views(run)
+            self.assertEqual(len(views), 120)
+            direction, arm = run.parts[-3:-1]
+            audit = study.load_audit(run)
+            audit["first_stats"] = study.align_stats(views, audit["stat_snapshots"])
+            for hand in study.PROTOCOL["probe_hands"]:
+                notebook, stats = study.probe_memory(arm, direction, hand, audit)
+                observation = study.build_probe_observation(
+                    [("session", views, 1)], notebook, stats, hand)
+                for thinking in (True, False):
+                    payload = study.probe_payload(observation, thinking=thinking)
+                    prompt = study.post_json(f"{base}/apply-template", payload, 10)["prompt"]
+                    tokens = study.post_json(f"{base}/tokenize",
+                                             {"content": prompt, "add_special": True}, 10)["tokens"]
+                    total = len(tokens) + payload["max_tokens"]
+                    self.assertLess(total, study.PROTOCOL["context_per_slot"], (run, hand))
+                    lengths.append(total)
+        print(f"Longest archived prompt plus completion allowance: {max(lengths)} tokens")
+
+
 def _legal_action_reply(request_text: str) -> str:
     """Check when the observation makes check legal, otherwise call.
 
@@ -1253,11 +1436,13 @@ class _ChatHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request_text = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        reply = self.server.reply(request_text)
+        finish, content = reply if isinstance(reply, tuple) else ("stop", reply)
         body = json.dumps({
             "id": "mock", "object": "chat.completion",
-            "choices": [{"index": 0, "finish_reason": "stop",
+            "choices": [{"index": 0, "finish_reason": finish,
                          "message": {"role": "assistant",
-                                     "content": self.server.reply(request_text)}}],
+                                     "content": content}}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         }).encode()
         self.send_response(200)

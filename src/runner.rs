@@ -81,6 +81,18 @@ fn create(path: impl AsRef<Path>) -> Result<BufWriter<File>, String> {
         .map(BufWriter::new)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
+fn append(path: impl AsRef<Path>) -> Result<BufWriter<File>, String> {
+    let path = path.as_ref();
+    private_fs::append_file(path)
+        .map(BufWriter::new)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+fn overwrite(path: impl AsRef<Path>) -> Result<BufWriter<File>, String> {
+    let path = path.as_ref();
+    private_fs::write_file(path)
+        .map(BufWriter::new)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
 fn line(file: &mut impl Write, value: &impl serde::Serialize) -> Result<(), String> {
     serde_json::to_writer(&mut *file, value).map_err(|e| e.to_string())?;
     writeln!(file)
@@ -277,6 +289,303 @@ pub fn session(config: Config, dir: &Path, env: &Env) -> Result<Value, String> {
     }
     if !env.quiet {
         println!("Pilot complete: {completed} hands; net chips by seat: {net:?}");
+    }
+    Ok(result)
+}
+
+/// Resumes an interrupted in-process session directory in place from its last completed hand
+/// in `evaluator.jsonl`, deterministically replaying RNG/bot state, HUD tracker, and notebook.
+pub fn resume_session(config: Config, dir: &Path, env: &Env) -> Result<Value, String> {
+    use crate::arena::Record;
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader};
+
+    config.validate()?;
+    if config.execution == Execution::Subprocess {
+        return Err("mid-session resume currently supports in_process execution only".into());
+    }
+    let eval_path = dir.join("evaluator.jsonl");
+    if !eval_path.is_file() {
+        return Err(format!("missing {}", eval_path.display()));
+    }
+    let records: Vec<Record> = BufReader::new(
+        File::open(&eval_path).map_err(|e| format!("{}: {e}", eval_path.display()))?,
+    )
+    .lines()
+    .filter_map(|l| l.ok())
+    .filter(|l| !l.trim().is_empty())
+    .map(|l| serde_json::from_str::<Record>(&l).map_err(|e| format!("evaluator.jsonl: {e}")))
+    .collect::<Result<Vec<_>, _>>()?;
+    let completed_before = records.len();
+    if completed_before == 0 {
+        return Err("no completed hands in evaluator.jsonl to resume from".into());
+    }
+    if completed_before >= config.hands {
+        let sum_path = dir.join("summary.json");
+        if sum_path.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&sum_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                    if val["completed_hands"].as_u64() == Some(config.hands as u64) {
+                        return Ok(val);
+                    }
+                }
+            }
+        }
+    }
+    // Verify companion per-hand JSONL logs match evaluator.jsonl line count exactly.
+    for rel in std::iter::once("public.jsonl".to_owned())
+        .chain((0..config.seats).map(|i| format!("seat-{i}.jsonl")))
+    {
+        let p = dir.join(&rel);
+        let count = BufReader::new(File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?)
+            .lines()
+            .filter_map(|l| l.ok())
+            .filter(|l| !l.trim().is_empty())
+            .count();
+        if count != completed_before {
+            return Err(format!(
+                "resume line count mismatch: {rel} has {count} hands vs evaluator.jsonl {completed_before}"
+            ));
+        }
+    }
+
+    let bots = config.seat_bots();
+    let labels = config.seat_labels();
+    let llm_seats = config.llm_seats();
+    let stats = Rc::new(RefCell::new(Stats {
+        global: env.global.clone(),
+        ..Stats::default()
+    }));
+
+    // Build scripted opponent agents first (placeholders in llm_seats during deterministic replay).
+    let mut agents: Vec<Box<dyn Agent>> = bots
+        .into_iter()
+        .enumerate()
+        .map(|(seat, bot)| {
+            if llm_seats.contains(&seat) {
+                Box::new(Scripted::Caller) as Box<dyn Agent>
+            } else if let Some(spec) = config.seat_specs.get(&seat) {
+                spec.agent()
+            } else if let Some(bot) = bot {
+                bot.agent()
+            } else {
+                Box::new(Scripted::Random(Rng(config.seed.wrapping_add(seat as u64))))
+            }
+        })
+        .collect();
+
+    let mut table = Session::new(config.seats, config.seed)?;
+    table.reset_stacks = config.reset_stacks;
+    let mut net = vec![0i64; config.seats];
+    let mut terminal_views_by_hand: Vec<Vec<crate::engine::PlayerView>> =
+        Vec::with_capacity(completed_before);
+    for rec in &records {
+        for (seat, total) in net.iter_mut().enumerate() {
+            *total += rec.final_stacks[seat] as i64 - rec.initial_stacks[seat] as i64;
+        }
+        let terms = table.replay_hand(rec, &mut agents, &llm_seats)?;
+        terminal_views_by_hand.push(terms);
+    }
+
+    // Reconstruct each LLM seat's audit log (dropping any uncommitted hand > completed_before),
+    // counters, HUD tracker, and notebook history.
+    for &seat in &llm_seats {
+        let name = if config.all_models {
+            format!("model-seat-{seat}-private.jsonl")
+        } else {
+            "model-private.jsonl".into()
+        };
+        let audit_path = dir.join(&name);
+        let mut kept_lines: Vec<String> = vec![];
+        let mut notebooks: BTreeMap<usize, (String, u64)> = BTreeMap::new();
+        let mut max_decision: u64 = 0;
+        if audit_path.is_file() {
+            let text = std::fs::read_to_string(&audit_path)
+                .map_err(|e| format!("{}: {e}", audit_path.display()))?;
+            for raw in text.lines() {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(raw) else {
+                    continue;
+                };
+                let hand_num = val["id"]["hand"]
+                    .as_u64()
+                    .or_else(|| val["hand"].as_u64())
+                    .unwrap_or(0) as usize;
+                if hand_num > completed_before {
+                    continue;
+                }
+                if let Some(dec) = val["id"]["decision"].as_u64() {
+                    max_decision = max_decision.max(dec);
+                }
+                match val["kind"].as_str() {
+                    Some("request") => {
+                        let mut st = stats.borrow_mut();
+                        st.requests += 1;
+                        if matches!(
+                            val["purpose"].as_str(),
+                            Some("notebook" | "notebook_compress")
+                        ) {
+                            st.memory_requests += 1;
+                        }
+                    }
+                    Some("response") => {
+                        let mut st = stats.borrow_mut();
+                        if let Some(u) = val.get("usage") {
+                            st.prompt_tokens += u["prompt_tokens"].as_u64().unwrap_or(0);
+                            st.completion_tokens += u["completion_tokens"].as_u64().unwrap_or(0);
+                        }
+                        if val["purpose"].as_str() == Some("action_reask")
+                            && val["result"].get("Ok").is_some()
+                        {
+                            st.reasked_actions += 1;
+                        }
+                        if val["purpose"].as_str() == Some("action_repair")
+                            && val["result"].get("Ok").is_some()
+                        {
+                            st.repaired_actions += 1;
+                        }
+                        if val["purpose"].as_str() == Some("notebook")
+                            && val["result"].get("Err").is_some()
+                        {
+                            st.memory_errors += 1;
+                        }
+                    }
+                    Some("notebook_update") => {
+                        if let Some(after) = val["after"].as_str() {
+                            let rev = val["revision"].as_u64().unwrap_or(0);
+                            notebooks.insert(hand_num, (after.to_owned(), rev));
+                        }
+                    }
+                    _ => {}
+                }
+                kept_lines.push(raw.to_owned());
+            }
+            // Atomically rewrite trimmed audit file containing only committed hands <= completed_before.
+            let mut trimmed = overwrite(&audit_path)?;
+            for l in &kept_lines {
+                writeln!(trimmed, "{l}").map_err(|e| e.to_string())?;
+            }
+            trimmed.flush().map_err(|e| e.to_string())?;
+        }
+        // Count prior fallbacks on this seat from evaluator records.
+        let prior_fallbacks: u64 = records
+            .iter()
+            .flat_map(|r| r.decisions.iter())
+            .filter(|d| d.seat == seat && d.error.is_some())
+            .count() as u64;
+        stats.borrow_mut().fallbacks += prior_fallbacks;
+
+        let mut seat_config = config.clone();
+        seat_config.model = config.model_for(seat).to_owned();
+        let mut model = OpenRouterAgent::with_endpoint(
+            seat_config,
+            env.key.clone(),
+            Box::new(append(&audit_path)?),
+            env.endpoint.clone(),
+        )?;
+        model.stats = stats.clone();
+        if config.memory == Mode::Oracle {
+            model.set_notebook(config.oracle_notes());
+        }
+        for (idx, terms) in terminal_views_by_hand.iter().enumerate() {
+            let hand_num = idx + 1;
+            model.replay_completed_hand(hand_num, &terms[seat], notebooks.remove(&hand_num));
+        }
+        model.set_decision_counter(max_decision);
+        agents[seat] = Box::new(model);
+    }
+
+    if !env.quiet {
+        println!(
+            "Resuming session in {} from hand {} of {}",
+            dir.display(),
+            completed_before + 1,
+            config.hands
+        );
+    }
+
+    let mut public = append(dir.join("public.jsonl"))?;
+    let mut evaluator = append(&eval_path)?;
+    let mut private = (0..config.seats)
+        .map(|i| append(dir.join(format!("seat-{i}.jsonl"))))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut history = append(dir.join("hand-history-private.txt"))?;
+    let mut completed = completed_before;
+    let mut lifecycle_errors = vec![];
+    let mut outage = false;
+    for index in completed_before..config.hands {
+        let played = match table.next_hand(&mut agents) {
+            Ok(played) => played,
+            Err(e) if e == crate::arena::OUTAGE => {
+                outage = true;
+                if !env.quiet {
+                    println!("Provider outage during hand {}: hand abandoned", index + 1);
+                }
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        completed += 1;
+        for error in &played.lifecycle_errors {
+            lifecycle_errors.push(
+                json!({"hand":index + 1,"seat":error.seat,"phase":error.phase,"error":error.error}),
+            );
+        }
+        let record = &played.record;
+        for (seat, total) in net.iter_mut().enumerate() {
+            *total += record.final_stacks[seat] as i64 - record.initial_stacks[seat] as i64;
+        }
+        write!(
+            history,
+            "{}",
+            report::hand(record, index + 1, Some(config.model_seat))?
+        )
+        .and_then(|_| history.flush())
+        .map_err(|e| e.to_string())?;
+        line(&mut public, &record.events)?;
+        line(&mut evaluator, record)?;
+        for (file, views) in private.iter_mut().zip(&played.private_views) {
+            line(file, views)?;
+        }
+        let stats = stats.borrow();
+        if !env.quiet {
+            println!(
+                "Hand {} stacks={:?} requests={} reported_cost=${:.6}",
+                index + 1,
+                table.stacks,
+                stats.requests,
+                stats.reported_cost_usd
+            );
+        }
+        if let Some(reason) = stats.halt_reason.as_deref() {
+            if !env.quiet {
+                println!(
+                    "Stopped after completing current hand with fallback where needed: {reason}"
+                );
+            }
+            break;
+        }
+    }
+    let clean = {
+        let stats = stats.borrow();
+        stats.fallbacks == 0
+            && stats.memory_errors == 0
+            && stats.halt_reason.is_none()
+            && completed == config.hands
+            && lifecycle_errors.is_empty()
+    };
+    let result = json!({"completed_hands":completed,"requested_hands":config.hands,"llm_seats":llm_seats,
+        "seat_labels":labels,"stats":*stats.borrow(),"final_stacks":table.stacks,"rebuys":table.rebuys,
+        "net_chips":net,"outage":outage,"pilot_only":true,"execution":config.execution,"clean":clean,
+        "lifecycle_errors":lifecycle_errors,"cleanup_error":Value::Null,
+        "participants":Value::Null});
+    let mut summary = overwrite(dir.join("summary.json"))?;
+    serde_json::to_writer_pretty(&mut summary, &result).map_err(|e| e.to_string())?;
+    summary.flush().map_err(|e| e.to_string())?;
+    if !env.quiet {
+        println!("Pilot complete (resumed): {completed} hands; net chips by seat: {net:?}");
     }
     Ok(result)
 }

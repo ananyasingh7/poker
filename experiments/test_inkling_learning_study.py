@@ -480,6 +480,27 @@ class ProbeContextTests(unittest.TestCase):
             self.assertEqual(study.stats_through(first, 2, 2)[1]["dealt"], 3)
             self.assertIsNone(study.stats_through({}, 0, 2))
 
+    def test_align_stats_skips_terminal_complete_views(self):
+        # Real seat-0.jsonl rows append a terminal {street: Complete, legal: None} view
+        # after the acting decision views; align_stats must not shift later hands.
+        views = [
+            [{"street": "Preflop", "legal": {"fold": True}}, {"street": "Complete", "legal": None}],
+            [{"street": "Preflop", "legal": {"fold": True}}, {"street": "Flop", "legal": {"check": True}},
+             {"street": "Complete", "legal": None}],
+            [{"street": "Preflop", "legal": {"fold": True}}, {"street": "Complete", "legal": None}],
+        ]
+        snapshots = [
+            [{"dealt": 0}, {"dealt": 0}],  # hand 0 decision 0
+            [{"dealt": 1}, {"dealt": 1}],  # hand 1 decision 0
+            [{"dealt": 1}, {"dealt": 1}],  # hand 1 decision 1
+            [{"dealt": 2}, {"dealt": 2}],  # hand 2 decision 0
+        ]
+        first = study.align_stats(views, snapshots)
+        self.assertEqual(sorted(first), [0, 1, 2])
+        self.assertEqual(first[0][1]["dealt"], 0)
+        self.assertEqual(first[1][1]["dealt"], 1)
+        self.assertEqual(first[2][1]["dealt"], 2)
+
     def test_probe_memory_for_fresh_notes_follows_every_update(self):
         audit = {"notebooks": {5: "early", 40: "pre-switch", 60: "post-switch"},
                  "first_stats": {}}

@@ -28,3 +28,27 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Opens an existing file for appending (or creates it with 0600 permissions).
+pub fn append_file(path: impl AsRef<Path>) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Creates or truncates a file with 0600 permissions.
+pub fn write_file(path: impl AsRef<Path>) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}

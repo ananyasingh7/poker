@@ -957,6 +957,40 @@ impl OpenRouterAgent {
     pub fn hud(&self) -> &HudTracker {
         &self.hud
     }
+    /// Restores memory, HUD, pending notebook queue, and hand counter from one replayed
+    /// completed hand during deterministic mid-session resume (zero provider calls).
+    pub fn replay_completed_hand(
+        &mut self,
+        hand_number: usize,
+        terminal_view: &PlayerView,
+        notebook_after: Option<(String, u64)>,
+    ) {
+        self.hand = hand_number;
+        if self.config.memory.stats() {
+            self.memory.observe(terminal_view);
+            self.hud.observe(terminal_view);
+        }
+        let frozen = self
+            .config
+            .freeze_notes_at_hand
+            .is_some_and(|limit| hand_number > limit);
+        if self.config.memory.updates() && !frozen {
+            if self.config.notebook_every > 1 {
+                self.pending.push(terminal_view.clone());
+                if self.pending.len() >= self.config.notebook_every as usize {
+                    self.pending.clear();
+                }
+            }
+            if let Some((text, rev)) = notebook_after {
+                self.memory.notebook = text;
+                self.memory.revision = rev;
+            }
+        }
+    }
+    /// Restores the sequential decision counter when resuming mid-session.
+    pub fn set_decision_counter(&mut self, decision: u64) {
+        self.decision = decision;
+    }
     pub(crate) fn connect(
         config: Config,
         key: String,

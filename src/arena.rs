@@ -235,4 +235,66 @@ impl Session {
         self.hands_played += 1;
         Ok(played)
     }
+
+    /// Replays one previously recorded hand to advance `Session` RNG/stacks/button and
+    /// scripted opponent agents (including `SwitchingBot`, `Adaptive`, and mixing RNGs)
+    /// without invoking LLM seats over the network. Returns the terminal `PlayerView` per seat.
+    pub fn replay_hand(
+        &mut self,
+        record: &Record,
+        agents: &mut [Box<dyn Agent>],
+        skip_seats: &[usize],
+    ) -> Result<Vec<PlayerView>, String> {
+        if record.version != 1 {
+            return Err("unsupported replay version".into());
+        }
+        for (seat, agent) in agents.iter_mut().enumerate() {
+            if !skip_seats.contains(&seat) {
+                let _ = agent.start_hand(self.hands_played + 1);
+            }
+        }
+        for (i, stack) in self.stacks.iter_mut().enumerate() {
+            if self.reset_stacks {
+                *stack = 100 * self.rules.big_blind;
+            } else if *stack == 0 {
+                *stack = 100 * self.rules.big_blind;
+                self.rebuys[i] += *stack;
+            }
+        }
+        let expected_seed = self.rng.next_u64();
+        if record.seed != expected_seed || record.button != self.button || record.initial_stacks != self.stacks {
+            return Err(format!(
+                "resume replay mismatch at hand {}: seed/button/stacks diverged",
+                self.hands_played + 1
+            ));
+        }
+        let mut hand = Hand::new(
+            record.rules.clone(),
+            record.initial_stacks.clone(),
+            record.button,
+            record.seed,
+        )?;
+        for d in &record.decisions {
+            let view = hand.view(d.seat)?;
+            if !skip_seats.contains(&d.seat) {
+                let _ = agents[d.seat].decide(&view);
+            }
+            hand.act(d.seat, d.applied)?;
+        }
+        if !hand.is_complete() || hand.events() != record.events || hand.stacks() != record.final_stacks {
+            return Err(format!("resume replay mismatch at hand {}", self.hands_played + 1));
+        }
+        let mut terminal_views = Vec::with_capacity(agents.len());
+        for (seat, agent) in agents.iter_mut().enumerate() {
+            let term = hand.view(seat)?;
+            if !skip_seats.contains(&seat) {
+                let _ = agent.finish_hand(&term);
+            }
+            terminal_views.push(term);
+        }
+        self.stacks = record.final_stacks.clone();
+        self.button = (self.button + 1) % self.stacks.len();
+        self.hands_played += 1;
+        Ok(terminal_views)
+    }
 }

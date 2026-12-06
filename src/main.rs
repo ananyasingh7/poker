@@ -225,10 +225,13 @@ fn pilot(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut positional = vec![];
     let mut freeze = None;
     let mut hud_window = None;
+    let mut resume = false;
     let mut cli_specs = vec![];
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
-        if arg == "--freeze-notes-at-hand" {
+        if arg == "--resume" {
+            resume = true;
+        } else if arg == "--freeze-notes-at-hand" {
             freeze = Some(rest.next().ok_or(usage)?.parse::<usize>()?);
         } else if let Some(val) = arg.strip_prefix("--freeze-notes-at-hand=") {
             freeze = Some(val.parse::<usize>()?);
@@ -268,7 +271,11 @@ fn pilot(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         poker_lab::supervisor::install_interrupt_cleanup();
     }
     let env = runner::Env::for_config(&config)?;
-    runner::session(config, Path::new(dir), &env)?;
+    if resume {
+        runner::resume_session(config, Path::new(dir), &env)?;
+    } else {
+        runner::session(config, Path::new(dir), &env)?;
+    }
     Ok(())
 }
 

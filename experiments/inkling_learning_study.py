@@ -180,6 +180,18 @@ ARMS = {
     "tracker_plus_notes": "both",
     "oracle_cheat_sheet": "oracle",
 }
+FIVE_CLEAN_ARMS = (
+    "no_memory",
+    "sliding_tracker",
+    "fresh_obs_notes",
+    "frozen_notes_h40",
+    "tracker_plus_notes",
+)
+FIVE_CLEAN_DIRECTIONS = (
+    "station_to_overfolder",
+    "overfolder_to_station",
+    "sham_stationary_h40",
+)
 NOTEBOOK_ARMS = frozenset(arm for arm, memory in ARMS.items() if memory in ("notes", "both"))
 FREEZE_AT_SWITCH = frozenset({"frozen_notes_h40"})
 
@@ -579,25 +591,43 @@ def read_split(run_dir: Path) -> dict | None:
     return split
 
 
+def can_resume_session(run_dir: Path) -> bool:
+    """True when `run_dir` holds a valid partial in-process session resumable via `--resume`."""
+    eval_path = run_dir / "evaluator.jsonl"
+    seat0_path = run_dir / "seat-0.jsonl"
+    manifest_path = run_dir / "manifest.json"
+    if not (eval_path.is_file() and seat0_path.is_file() and manifest_path.is_file()):
+        return False
+    try:
+        ev_n = sum(1 for l in eval_path.read_text().splitlines() if l.strip())
+        s0_n = sum(1 for l in seat0_path.read_text().splitlines() if l.strip())
+        return ev_n > 0 and ev_n == s0_n
+    except OSError:
+        return False
+
+
 def run_session(lab: Path, config: dict, run_dir: Path, arm: str, direction: str) -> None:
-    """Run one continuous session, then cache all of its lab gradings."""
+    """Run one continuous session (resuming in place if paused mid-session), then cache gradings."""
     port = config.get("local_port")
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Phase 1 requires an explicit local_port in every lab config")
+    resuming = False
     if run_dir.exists():
-        # A leftover incomplete run keeps its logs for audit under *.failed-*.
-        stamp = time.strftime("%Y%m%dT%H%M%S")
-        shutil.move(run_dir, run_dir.with_name(f"{run_dir.name}.failed-{stamp}"))
-    # poker-lab creates run_dir itself and refuses one that already exists, so
-    # the config is staged beside it and moved in once the lab has created it.
+        if can_resume_session(run_dir):
+            resuming = True
+        else:
+            # A leftover empty/corrupted run keeps its logs for audit under *.failed-*.
+            stamp = time.strftime("%Y%m%dT%H%M%S")
+            shutil.move(run_dir, run_dir.with_name(f"{run_dir.name}.failed-{stamp}"))
+    # poker-lab creates run_dir itself on fresh runs, so stage the config beside it.
     run_dir.parent.mkdir(parents=True, exist_ok=True)
     staged_config = run_dir.with_name(f"{run_dir.name}.config.json")
     atomic(staged_config, json.dumps(config, indent=2, sort_keys=True) + "\n")
+    cmd = session_command(lab, staged_config, run_dir, arm, direction)
+    if resuming:
+        cmd.append("--resume")
     try:
-        subprocess.run(
-            session_command(lab, staged_config, run_dir, arm, direction),
-            check=True,
-        )
+        subprocess.run(cmd, check=True)
     finally:
         if run_dir.is_dir():
             shutil.move(staged_config, run_dir / "config.json")
@@ -715,15 +745,33 @@ def load_audit(run_dir: Path) -> dict:
     return {"notebooks": notebooks, "stat_snapshots": stat_snapshots}
 
 
+def _is_decision_view(view: dict) -> bool:
+    """True when a PlayerView entry in seat-0.jsonl represents an acting decision.
+
+    Real seat-0.jsonl lines append a terminal summary view with `street == "Complete"`
+    and `legal == None` at the end of every hand. That terminal view never triggers an
+    action request and must be excluded when aligning `model-private.jsonl` snapshots.
+    """
+    if not isinstance(view, dict):
+        return True
+    if "legal" in view:
+        return view["legal"] is not None
+    return view.get("street") != "Complete"
+
+
 def align_stats(views_per_hand: list, stat_snapshots: list) -> dict[int, list]:
     """Map 0-based hand index -> tracker stats as the model saw them.
 
     Action requests appear in decision order, and seat 0's views are one line
     per hand, so the first-attempt action requests align to (hand, decision)
-    by cumulative view counts. The first request of 0-based hand h carries the
-    stats through the previous hand.
+    by cumulative decision-view counts (excluding each hand's terminal
+    `legal: null` / `Complete` view). The first request of 0-based hand h
+    carries the stats through the previous hand.
     """
-    decisions_per_hand = [len(views) for views in views_per_hand]
+    decisions_per_hand = [
+        sum(1 for view in views if _is_decision_view(view))
+        for views in views_per_hand
+    ]
     total = sum(decisions_per_hand)
     first_in_hand = {}
     index = 0

@@ -53,6 +53,7 @@ from typing import Any, Callable, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import canonical_schema as cs  # noqa: E402
 from training_guard import (  # noqa: E402
     DEFAULT_WINDOW_END,
     DEFAULT_WINDOW_START,
@@ -105,23 +106,13 @@ DEFAULT_TEMPERATURE = 1.0
 DEFAULT_MAX_EXTERNAL_CHECKPOINTS = 3
 DEFAULT_INVALID_DECISION_ADV_PENALTY = 1.0
 
-POLICY_SCHEMA = "policy.v1"
+POLICY_SCHEMA = cs.SCHEMA_VERSION
+LEGACY_POLICY_SCHEMA = "policy.v1"
 ACTION_CLASSES = ("fold", "check", "call", "raise_to")
 THINK_OPEN = "<" + "think>"
 THINK_CLOSE = "<" + "/think>"
 
-SYSTEM_PROMPT = (
-    "You are Inkling, a no-limit Texas hold'em player. "
-    "Reason concisely inside a single <think>...</think> block using only the "
-    "game_state, the deterministic facts provided (made_hand, best_five, draws, "
-    "board_texture, blockers, pot_odds, pricing_and_stacks) and the opponent "
-    "sliding-window HUD counts (recent_20 vs session_total); never invent numbers. "
-    "End with a final line containing ONLY one strict JSON object: "
-    '{"action": "fold"|"check"|"call"|"raise_to", "amount": <int or null>}. '
-    "amount must be null for fold, check and call (call pays the supplied call "
-    "amount implicitly). For raise_to, amount is the integer total street "
-    "commitment on this street."
-)
+SYSTEM_PROMPT = cs.canonical_system_prompt(has_memory=True, has_aids=True)
 
 # Sealed or historical evaluation seed bands that training must never touch.
 SEALED_SEED_RANGES: tuple[tuple[int, int], ...] = (
@@ -197,6 +188,8 @@ class Decision:
     reference: list[float]
     valid: bool = True
     cot: str = ""
+    street: str = ""
+    regret_bb: float | None = None
 
 
 @dataclass
@@ -208,13 +201,24 @@ class Hand:
     invalid: int = 0
     seats: int = DEFAULT_SEATS
 
-    def reward(self, invalid_penalty: float | None = None) -> float:
-        """Verifiable dense chip-EV reward in big blinds.
+    def early_street_ev_bb(self) -> float:
+        """Counterfactual hand EV before late-street (turn/river) regret.
 
-        Combines luck-adjusted hand chip EV (``adjusted_bb``), negative exact
-        ``RiverGrader`` regret, negative approximate ``TurnGrader`` regret, and
-        a strict illegal-JSON / illegal-action penalty exceeding the maximum
-        unshaped hand outcome range.
+        Since ``adjusted_bb`` already reflects chip loss from turn and river
+        errors, adding back ``river_regret + turn_regret`` recovers the
+        uncontaminated preflop/flop EV with zero double-counting.
+        """
+        return self.adjusted_bb + self.river_regret + self.turn_regret
+
+    def reward(self, invalid_penalty: float | None = None) -> float:
+        """Non-double-counted hand summary reward in big blinds.
+
+        ``adjusted_bb`` already includes realized turn/river loss; when
+        exact/approximate regret is non-zero, the hand-level diagnostic uses
+        pure negative regret (or ``adjusted_bb`` when ungraded) minus the
+        invalid-action penalty, never subtracting regret on top of ``adjusted_bb``.
+        Per-decision GRPO training uses :func:`group_decision_datums` for
+        exact street-level credit assignment.
         """
         penalty = (
             default_invalid_penalty(self.seats)
@@ -230,12 +234,59 @@ class Hand:
             or self.invalid < 0
         ):
             raise ValueError("Invalid referee reward inputs")
-        return (
-            self.adjusted_bb
-            - self.river_regret
-            - self.turn_regret
-            - penalty * self.invalid
-        )
+        total_regret = self.river_regret + self.turn_regret
+        base = -total_regret if total_regret > 0.0 else self.adjusted_bb
+        return base - penalty * self.invalid
+
+
+def group_decision_datums(
+    peers: Sequence[Hand],
+    kl: float,
+    *,
+    invalid_adv_penalty: float = DEFAULT_INVALID_DECISION_ADV_PENALTY,
+) -> tuple[list[dict[str, list[int] | list[float]]], list[float]]:
+    """Street-level credit assignment across identical-deal GRPO peers.
+
+    Eliminates both reward double-counting and multi-street credit conflation:
+    1. Graded turn/river decisions (``decision.regret_bb is not None``) are
+       scored purely by ``-decision.regret_bb`` (exact counterfactual EV loss).
+    2. Ungraded early-street decisions (preflop/flop or self-play) are scored
+       by ``hand.early_street_ev_bb() = adjusted_bb + river_regret + turn_regret``
+       so late-street blunders never corrupt early-street gradients.
+    3. Invalid decisions receive ``-invalid_adv_penalty`` in isolation without
+       poisoning valid decisions made on earlier streets of the same hand.
+    """
+    hand_rewards = [h.reward() for h in peers]
+    early_rewards = [h.early_street_ev_bb() for h in peers]
+    early_advs = advantages(early_rewards)
+
+    graded_refs: list[tuple[int, int, float]] = []
+    for p_idx, hand in enumerate(peers):
+        for d_idx, dec in enumerate(hand.decisions):
+            if dec.valid and dec.regret_bb is not None:
+                graded_refs.append((p_idx, d_idx, -float(dec.regret_bb)))
+    graded_adv_map: dict[tuple[int, int], float] = {}
+    if graded_refs:
+        g_vals = [val for _, _, val in graded_refs]
+        g_advs = advantages(g_vals)
+        if all(a == 0.0 for a in g_advs) and any(v < 0.0 for v in g_vals):
+            g_advs = [max(-1.0, v / 10.0) for v in g_vals]
+        for (p_idx, d_idx, _), g_adv in zip(graded_refs, g_advs):
+            graded_adv_map[(p_idx, d_idx)] = g_adv
+
+    payloads: list[dict[str, list[int] | list[float]]] = []
+    for p_idx, hand in enumerate(peers):
+        for d_idx, dec in enumerate(hand.decisions):
+            if not dec.valid:
+                eff_adv = -float(invalid_adv_penalty)
+            elif (p_idx, d_idx) in graded_adv_map:
+                eff_adv = graded_adv_map[(p_idx, d_idx)]
+            else:
+                eff_adv = early_advs[p_idx]
+            payloads.append(
+                datum(dec, eff_adv, kl, invalid_adv_penalty=invalid_adv_penalty)
+            )
+    return payloads, hand_rewards
 
 
 def advantages(rewards: Sequence[float]) -> list[float]:
@@ -383,8 +434,20 @@ def _opponent_hud_payload(view: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def render_canonical_prompt(view: dict[str, Any]) -> str:
+    """Render a poker-lab PlayerView (+ decision_aids + recent_20 HUD) in canonical Rust schema.
+
+    Strips oracle-marked notebooks so RL never leaks privileged opponent descriptions.
+    """
+    obs = dict(view)
+    notes = obs.get("private_notebook")
+    if isinstance(notes, str) and _ORACLE_MARKER_RE.search(notes):
+        obs.pop("private_notebook", None)
+    return cs.serialize_observation(obs)
+
+
 def render_policy_v1_prompt(view: dict[str, Any]) -> str:
-    """Render a poker-lab ``PlayerView`` (+ scaffold + HUD) into ``policy.v1`` JSON."""
+    """Legacy policy.v1 JSON renderer (retained for backwards-compatible unit tests)."""
     legal = view.get("legal") if isinstance(view.get("legal"), dict) else {}
     call_val = legal.get("call")
     to_call = int(call_val) if isinstance(call_val, int) and not isinstance(call_val, bool) else 0
@@ -421,7 +484,7 @@ def render_policy_v1_prompt(view: dict[str, Any]) -> str:
     )
 
     payload: dict[str, Any] = {
-        "schema": POLICY_SCHEMA,
+        "schema": LEGACY_POLICY_SCHEMA,
         "game_state": game_state,
         "facts": facts,
         "hud": _opponent_hud_payload(view),
@@ -708,13 +771,14 @@ def rust_rollout(
                 style = VARIED_STYLES[(seed + seat) % len(VARIED_STYLES)]
             return worker_for(seat, style).decide(view, idx)
 
-        prompt_json = render_policy_v1_prompt(view)
+        prompt_json = render_canonical_prompt(view)
         is_hero = seat == 0
         active_policy = policy if is_hero else opp_sampler
         dec = active_policy(prompt_json, rng.randrange(2**31), is_hero)
         cot, chosen = parse_cot_and_action(dec.text, legal)
         dec.cot = cot
         dec.valid = chosen is not None
+        dec.street = str(view.get("street", "")).lower()
         if is_hero:
             trajectory[idx].decisions.append(dec)
             trajectory[idx].invalid += int(chosen is None)
@@ -887,6 +951,15 @@ def rust_rollout(
                     or sum(d["error"] is not None for d in seat0) != hand.invalid
                 ):
                     raise RuntimeError("Policy trace disagrees with Rust decisions")
+                # Assign street-level regret directly to turn/river decisions so
+                # group_decision_datums routes counterfactual regret without double-counting.
+                turn_decs = [d for d in hand.decisions if d.street == "turn" and d.valid]
+                river_decs = [d for d in hand.decisions if d.street == "river" and d.valid]
+                if opponent != "self_play":
+                    for d in turn_decs:
+                        d.regret_bb = hand.turn_regret / len(turn_decs)
+                    for d in river_decs:
+                        d.regret_bb = hand.river_regret / len(river_decs)
     finally:
         for bot in workers.values():
             bot.close()
@@ -1507,10 +1580,10 @@ def run_training(
                 rewards: list[float] = []
                 scores: list[float] = []
                 for peers in zip(*group):
-                    returns = [h.reward() for h in peers]
+                    peer_payloads, returns = group_decision_datums(peers, kl)
                     rewards.extend(returns)
-                    for h, adv in zip(peers, advantages(returns)):
-                        payloads.extend(datum(d, adv, kl) for d in h.decisions)
+                    payloads.extend(peer_payloads)
+                    for h in peers:
                         scores.append(
                             1.0 if h.adjusted_bb > 0.0 else (0.5 if h.adjusted_bb == 0.0 else 0.0)
                         )

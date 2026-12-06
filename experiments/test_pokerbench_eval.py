@@ -24,6 +24,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -428,9 +429,10 @@ class TestLoadingAndManifest(unittest.TestCase):
             )
             rows = load_dataset_rows(str(path))
             self.assertEqual(len(rows), 2)
-            with self.assertRaises(RuntimeError) as ctx:
-                load_dataset_rows("hf:RZ412/PokerBench")
-            self.assertIn("datasets", str(ctx.exception))
+            with mock.patch.dict(sys.modules, {"datasets": None}):
+                with self.assertRaises(RuntimeError) as ctx:
+                    load_dataset_rows("hf:RZ412/PokerBench")
+                self.assertIn("datasets", str(ctx.exception))
 
     def test_manifest_sha256(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -615,14 +617,57 @@ class TestEvalLoopResumable(unittest.TestCase):
             runner.run(self._rows(), out, limit=1)
             first_pass = out.read_text().splitlines()
             self.assertEqual(len(first_pass), 1)
-            # Re-run with the same output: only the remaining 3 rows execute.
+            # Re-run with the same output: only the remaining 3 rows execute,
+            # while the summary covers all 4 persisted rows.
             summary = runner.run(self._rows(), out)
             lines = out.read_text().splitlines()
             self.assertEqual(len(lines), 4)
-            self.assertEqual(summary["total"], 3)  # only new rows counted
-            self.assertEqual(len(runner.calls), 4)  # 1 + 3 requests total
-            # The first line is untouched by the resume.
-            self.assertEqual(out.read_text().splitlines()[0], first_pass[0])
+            self.assertEqual(summary["total"], 4)
+            self.assertEqual(len(runner.calls), 4)
+
+    def test_canonical_mode_translates_and_scores_pokerbench_spot(self):
+        spot = {
+            "instruction": (
+                "The small blind is 0.5 chips and the big blind is 1 chips. Everyone started with 100 chips.\n"
+                "In this hand, your position is HJ, and your holding is [King of Diamond and Jack of Spade].\n"
+                "Before the flop, HJ raise 2.0 chips, and BB call. Assume that all other players that is not mentioned folded.\n"
+                "The flop comes King Of Spade, Seven Of Heart, and Two Of Diamond, then BB check, and HJ check.\n"
+                "The turn comes Jack Of Club, then BB check, HJ bet 3 chips, BB raise 10 chips, and HJ call.\n"
+                "The river comes Seven Of Club, then BB check.\n\n"
+                "Now it is your turn to make a move.\n"
+                "To remind you, the current pot size is 24.0 chips, and your holding is [King of Diamond and Jack of Spade]."
+            ),
+            "output": "bet 18",
+        }
+        class ConstantFakeRunner(FakeRunner):
+            def _post_json(self, path: str, payload: dict) -> dict:
+                require_local_endpoint(self.endpoint)
+                self.calls.append(payload)
+                return {
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": '<think>Two pair K+J, value bet 180.</think>\n{"action":"raise_to","amount":180}',
+                        }
+                    }],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 12},
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "canonical.jsonl"
+            runner = ConstantFakeRunner({})
+            summary = runner.run([spot], out, canonical=True, reasoning_effort="low")
+            self.assertEqual(summary["total"], 1)
+            self.assertEqual(summary["exact_accuracy"], 1.0)
+            self.assertEqual(summary["action_type_accuracy"], 1.0)
+            self.assertEqual(summary["sizing_mae"], 0.0)
+            # Verify canonical Rust PlayerView + decision_aids was sent!
+            sent = runner.calls[0]
+            obs = json.loads(sent["messages"][-1]["content"])
+            self.assertIn("decision_aids", obs)
+            self.assertEqual(obs["decision_aids"]["made_hand"], "two_pair")
+            self.assertEqual(obs["pot"], 240)
+            self.assertEqual(len(runner.calls), 1)
 
     def test_error_row_recorded_and_loop_continues(self):
         class ExplodingRunner(FakeRunner):

@@ -100,6 +100,14 @@ except ImportError:  # pragma: no cover - exercised via spec_from_file_location
         write_manifest,
     )
 
+try:
+    from . import canonical_schema as cs  # type: ignore
+    from .training_guard import require_local_endpoint  # type: ignore
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import canonical_schema as cs  # noqa: E402
+    from training_guard import require_local_endpoint  # noqa: E402
+
 __all__ = [
     "POLICY_SCHEMA",
     "ACTION_CLASSES",
@@ -604,23 +612,22 @@ def extract_cards_from_text(text: str) -> list[tuple[int, int]]:
     return ordered
 
 
-_AMOUNT_POT_RE = re.compile(r"\bpot (?:is |of |size )?([\d,]+)", re.IGNORECASE)
-_AMOUNT_CALL_RE = re.compile(r"\bto call ([\d,]+)", re.IGNORECASE)
+_AMOUNT_POT_RE = re.compile(
+    r"\bpot\s+(?:size\s+is\s+|size\s+of\s+|is\s+|of\s+|size\s+)?([\d,]+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_AMOUNT_CALL_RE = re.compile(r"\bto call\s+([\d,]+(?:\.\d+)?)", re.IGNORECASE)
 
 
 def extract_amounts_from_text(text: str) -> tuple[int | None, int | None]:
-    """Narrow deterministic fallback: "(pot|to call) <int>" patterns only.
-
-    Used when a row carries no structured ``pot``/``to_call`` fields; an
-    absent pattern yields ``None`` rather than a guess.
-    """
+    """Deterministic pot/to_call extractor supporting PokerBench 'pot size is X.0 chips'."""
     pot = to_call = None
     pot_match = _AMOUNT_POT_RE.search(text)
     if pot_match:
-        pot = int(pot_match.group(1).replace(",", ""))
+        pot = int(round(float(pot_match.group(1).replace(",", ""))))
     call_match = _AMOUNT_CALL_RE.search(text)
     if call_match:
-        to_call = int(call_match.group(1).replace(",", ""))
+        to_call = int(round(float(call_match.group(1).replace(",", ""))))
     return pot, to_call
 
 
@@ -1990,6 +1997,529 @@ def run_build(
 
 
 # ---------------------------------------------------------------------------
+# Canonical v2 Neuro-Symbolic SFT Pipeline (Real HUDs + EV Weights + STaR CoT)
+# ---------------------------------------------------------------------------
+
+CANONICAL_SFT_SCHEMA = cs.SCHEMA_VERSION
+FULL_SEALED_SEED_RANGES: tuple[tuple[int, int], ...] = (
+    (21, 40),
+    (41, 80),
+    (901, 901),
+    (225_001, 225_003),
+    (1_140_000, 1_140_095),
+    (1_210_000, 1_270_399),
+    (1_410_000, 1_460_239),
+    (3_000_001, 3_000_099),
+)
+_ORACLE_NOTEBOOK_RE = re.compile(
+    r"\b(?:oracle|cheat[\s_-]*sheet|supplied by the experimenter|ground[\s_-]*truth)\b",
+    re.IGNORECASE,
+)
+
+
+def is_sealed_seed(seed: int, extra_blocklist: Iterable[int] = ()) -> bool:
+    """True when ``seed`` belongs to any reserved evaluation band or extra blocklist."""
+    if seed in extra_blocklist:
+        return True
+    return any(lo <= seed <= hi for lo, hi in FULL_SEALED_SEED_RANGES)
+
+
+def ev_regret_weight(
+    delta_ev_bb: float,
+    *,
+    min_weight: float = 0.5,
+    max_weight: float = 10.0,
+) -> float:
+    """Cost-aware SFT loss weight: ``1 + log(1 + delta_ev_bb)``, clamped to [min, max].
+
+    Ensures a 150bb missed river value bet outweighs a 0.5bb marginal spot.
+    """
+    import math as _math
+
+    val = 1.0 + _math.log1p(max(0.0, float(delta_ev_bb)))
+    return round(max(float(min_weight), min(float(max_weight), val)), 4)
+
+
+def make_local_rejection_teacher(
+    endpoint: str,
+    model: str,
+    *,
+    attempts: int = 3,
+    temperature: float = 0.35,
+    max_tokens: int = 1024,
+    reasoning_effort: str = "low",
+    sizing_rel_tol: float = 0.0,
+    timeout: float = 120.0,
+) -> Any:
+    """Build a strictly local rejection-sampling teacher (STaR/RFT) for real ``<think>`` traces.
+
+    Calls ``endpoint`` (validated loopback-only via ``require_local_endpoint``)
+    on the exact canonical ``[system, user]`` prompt up to ``attempts`` times.
+    Returns the first real ``<think>`` trace whose parsed canonical action matches
+    ``(target_action, target_amount)`` — or ``None`` if no attempt matched.
+    """
+    import urllib.request
+
+    base = endpoint.rstrip("/")
+    require_local_endpoint(base)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _matches(
+        pred_action: str,
+        pred_amount: int | None,
+        target_action: str,
+        target_amount: int | None,
+    ) -> bool:
+        if pred_action != target_action:
+            return False
+        if target_action != "raise_to":
+            return True
+        if pred_amount is None or target_amount is None:
+            return False
+        if pred_amount == target_amount:
+            return True
+        if sizing_rel_tol > 0.0 and target_amount > 0:
+            return abs(pred_amount - target_amount) / float(target_amount) <= sizing_rel_tol
+        return False
+
+    def _teacher(
+        system_prompt: str,
+        user_obs_json: str,
+        legal: dict[str, Any],
+        target_action: str,
+        target_amount: int | None,
+    ) -> str | None:
+        require_local_endpoint(base)
+        for attempt in range(max(1, int(attempts))):
+            temp = 0.0 if attempt == 0 else float(temperature)
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_obs_json},
+                ],
+                "temperature": temp,
+                "max_tokens": int(max_tokens),
+                "reasoning_effort": reasoning_effort,
+                "chat_template_kwargs": {
+                    "enable_thinking": reasoning_effort != "none",
+                    "reasoning_effort": reasoning_effort,
+                },
+            }
+            req = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with opener.open(req, timeout=float(timeout)) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                continue
+            choice = (data.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            content = msg.get("content") or ""
+            reasoning_content = msg.get("reasoning_content") or ""
+            try:
+                parsed = cs.parse_canonical_action(
+                    content, legal=legal, reasoning_content=reasoning_content
+                )
+            except ValueError:
+                continue
+            trace = parsed["thinking"].strip()
+            if not trace:
+                continue
+            if _matches(parsed["action"], parsed["amount"], target_action, target_amount):
+                return trace
+        return None
+
+    return _teacher
+
+
+def _build_canonical_sft_row(
+    *,
+    system_prompt: str,
+    observation: dict[str, Any],
+    action: str,
+    amount: int | None,
+    thinking_trace: str,
+    weight: float,
+    meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Assemble one canonical ``poker_action_v2`` SFT example with real CoT + EV weight."""
+    user_json = cs.serialize_observation(observation)
+    action_json = cs.format_action_json(action, amount)
+    clean_trace = " ".join(thinking_trace.strip().split())
+    if not clean_trace:
+        raise ValueError("Canonical SFT refuses empty <think> trace")
+    assistant = f"<think>{clean_trace}</think>\n{action_json}"
+    sha = prompt_hash(user_json)
+    full_meta = {
+        **meta,
+        "schema": CANONICAL_SFT_SCHEMA,
+        "prompt_sha256": sha,
+    }
+    return {
+        "system": system_prompt,
+        "user": user_json,
+        "assistant": assistant,
+        "action": action,
+        "amount": amount,
+        "weight": float(weight),
+        "ev_advantage": float(weight),
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_json},
+            {"role": "assistant", "content": assistant},
+        ],
+        "meta": full_meta,
+    }
+
+
+def build_canonical_stage2a_examples(
+    rows: Iterable[dict[str, Any]],
+    *,
+    teacher_fn: Any,
+    chip_scale: int = 10,
+    exclude_hashes: set[str] | None = None,
+    max_class_share: float = DEFAULT_MAX_CLASS_SHARE,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build canonical Stage 2A (PokerBench) SFT rows using exact PlayerView + STaR CoT."""
+    sys_prompt = cs.canonical_system_prompt(has_memory=False, has_aids=True)
+    examples: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    rejected: dict[str, int] = {}
+
+    for row in rows:
+        try:
+            translated = cs.pokerbench_to_canonical(row, chip_scale=chip_scale, include_aids=True)
+        except Exception as exc:
+            k = f"translate_error:{type(exc).__name__}"
+            rejected[k] = rejected.get(k, 0) + 1
+            continue
+        obs = translated["observation"]
+        gold = translated["gold_canonical"]
+        if gold is None:
+            rejected["missing_gold"] = rejected.get("missing_gold", 0) + 1
+            continue
+        action, amount = gold
+        if not cs.is_legal_canonical_action(action, amount, obs["legal"]):
+            rejected["illegal_gold"] = rejected.get("illegal_gold", 0) + 1
+            continue
+
+        raw_prompt = extract_prompt(row)
+        raw_sha = prompt_hash(raw_prompt)
+        user_json = cs.serialize_observation(obs)
+        user_sha = prompt_hash(user_json)
+        if exclude_hashes and (raw_sha in exclude_hashes or user_sha in exclude_hashes):
+            rejected["excluded_leakage"] = rejected.get("excluded_leakage", 0) + 1
+            continue
+        if user_sha in seen:
+            rejected["duplicate"] = rejected.get("duplicate", 0) + 1
+            continue
+
+        trace = teacher_fn(sys_prompt, user_json, obs["legal"], action, amount)
+        if not trace or not str(trace).strip():
+            rejected["rejection_sampled_miss"] = rejected.get("rejection_sampled_miss", 0) + 1
+            continue
+
+        seen.add(user_sha)
+        pot_bb = float(obs["pot"]) / float(obs["decision_aids"]["big_blind"])
+        weight = ev_regret_weight(pot_bb * 0.25)
+        examples.append(
+            _build_canonical_sft_row(
+                system_prompt=sys_prompt,
+                observation=obs,
+                action=action,
+                amount=amount,
+                thinking_trace=str(trace),
+                weight=weight,
+                meta={
+                    "source": "pokerbench_train",
+                    "street": translated["street"],
+                    "pot_bb": round(pot_bb, 2),
+                    "has_hud": False,
+                    "has_notebook": False,
+                    "cot_source": "rejection_sampled",
+                    "raw_prompt_sha256": raw_sha,
+                },
+            )
+        )
+
+    if examples:
+        validate_class_imbalance(examples, max_share=max_class_share)
+
+    stats: dict[str, Any] = {
+        "schema": CANONICAL_SFT_SCHEMA,
+        "total": len(examples),
+        "by_street": {},
+        "by_action": {},
+        "non_null_pot": sum(1 for e in examples if json.loads(e["user"]).get("pot", 0) > 0),
+        "rejected": rejected,
+    }
+    for ex in examples:
+        st = ex["meta"]["street"]
+        stats["by_street"][st] = stats["by_street"].get(st, 0) + 1
+        stats["by_action"][ex["action"]] = stats["by_action"].get(ex["action"], 0) + 1
+    return examples, stats
+
+
+def _load_notebook_timeline(run_dir: Path) -> dict[int, str]:
+    """Extract non-oracle notebook updates keyed by 1-based completed hand."""
+    notebooks: dict[int, str] = {}
+    audit_path = run_dir / "model-private.jsonl"
+    if not audit_path.is_file():
+        return notebooks
+    for line in audit_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if row.get("kind") == "notebook_update":
+            text = str(row.get("after") or "")
+            if text and _ORACLE_NOTEBOOK_RE.search(text):
+                continue
+            hand_num = row.get("hand")
+            if isinstance(hand_num, int):
+                notebooks[hand_num] = text
+    return notebooks
+
+
+def _latest_notebook_before(notebooks: dict[int, str], hand_1based: int) -> str | None:
+    if not notebooks:
+        return None
+    prior = [h for h in notebooks if h < hand_1based]
+    if not prior:
+        return ""
+    return notebooks[max(prior)]
+
+
+def _load_decision_grades(run_dir: Path) -> dict[tuple[int, int], dict[str, Any]]:
+    """Load exact per-decision river/turn grades keyed by (1-based hand, 0-based seat0 decision idx)."""
+    path = run_dir / "decisions.jsonl"
+    grades: dict[tuple[int, int], dict[str, Any]] = {}
+    if not path.is_file():
+        return grades
+    per_hand_counter: dict[int, int] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        hand_num = row.get("hand")
+        if not isinstance(hand_num, int):
+            continue
+        idx = per_hand_counter.get(hand_num, 0)
+        per_hand_counter[hand_num] = idx + 1
+        grades[(hand_num, idx)] = row
+    return grades
+
+
+def build_canonical_stage2b_from_run_dir(
+    run_dir: str | Path,
+    *,
+    teacher_fn: Any,
+    require_graded: bool = True,
+    use_optimal_label: bool = True,
+    min_delta_ev_bb: float = 0.0,
+    hud_window: int = cs.DEFAULT_HUD_WINDOW,
+    extra_seed_blocklist: Iterable[int] = (),
+    exclude_hashes: set[str] | None = None,
+    max_class_share: float = DEFAULT_MAX_CLASS_SHARE,
+    allow_sealed_seeds: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build canonical Stage 2B SFT examples directly from a Rust run directory.
+
+    - Replays ``seat-0.jsonl`` through ``canonical_schema.HudTracker(20)`` so every
+      post-hand-1 example carries real ``completed_hand_stats`` + ``hud_stats``
+      (``session_total`` and ``recent_20``).
+    - Attaches real non-oracle ``private_notebook`` from ``model-private.jsonl`` when present.
+    - Joins ``decisions.jsonl`` exact RiverGrader/TurnGrader grades so labels use
+      grader-optimal ``best`` actions (not ungraded GLM limps) weighted by
+      ``1 + log(1 + delta_ev_bb)``.
+    - Uses ``teacher_fn`` to generate real rejection-sampled ``<think>`` traces.
+    """
+    rdir = Path(run_dir)
+    seat_path = rdir / "seat-0.jsonl"
+    if not seat_path.is_file():
+        raise FileNotFoundError(f"Missing seat-0.jsonl in {rdir}")
+
+    eval_seeds: list[int | None] = []
+    eval_path = rdir / "evaluator.jsonl"
+    if eval_path.is_file():
+        for line in eval_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                eval_seeds.append(json.loads(line).get("seed"))
+
+    notebooks = _load_notebook_timeline(rdir)
+    grades = _load_decision_grades(rdir)
+    tracker = cs.HudTracker(hud_window)
+    sys_prompt = cs.canonical_system_prompt(has_memory=True, has_aids=True)
+
+    examples: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    rejected: dict[str, int] = {}
+
+    hand_lines = [
+        json.loads(line)
+        for line in seat_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    for hand_idx, views in enumerate(hand_lines):
+        hand_1based = hand_idx + 1
+        seed = eval_seeds[hand_idx] if hand_idx < len(eval_seeds) else None
+        if (
+            not allow_sealed_seeds
+            and isinstance(seed, int)
+            and is_sealed_seed(seed, extra_seed_blocklist)
+        ):
+            rejected["sealed_seed"] = rejected.get("sealed_seed", 0) + 1
+            if views:
+                tracker.observe(views[-1])
+            continue
+
+        notebook = _latest_notebook_before(notebooks, hand_1based) if notebooks else None
+        dec_idx = 0
+        # Map hero's played actions from the terminal Complete view's history.
+        terminal = views[-1] if views else {}
+        hero_played = [
+            ev["action"]
+            for ev in terminal.get("history", [])
+            if ev.get("event") == "act" and ev.get("seat") == terminal.get("seat", 0)
+        ]
+
+        for v in views:
+            if v.get("legal") is None:
+                continue
+            cur_dec = dec_idx
+            dec_idx += 1
+
+            obs = cs.build_canonical_observation(
+                v,
+                include_aids=True,
+                hud_tracker=tracker,
+                private_notebook=notebook,
+            )
+            grade_row = grades.get((hand_1based, cur_dec))
+            grade = None
+            grade_street = None
+            if grade_row is not None:
+                if grade_row.get("river") is not None:
+                    grade = grade_row["river"]
+                    grade_street = "river"
+                elif grade_row.get("turn") is not None:
+                    grade = grade_row["turn"]
+                    grade_street = "turn"
+
+            if require_graded and grade is None:
+                rejected["ungraded_spot"] = rejected.get("ungraded_spot", 0) + 1
+                continue
+
+            bb = max(1, int(obs["decision_aids"]["big_blind"]))
+            if grade is not None and use_optimal_label and isinstance(grade.get("best"), dict):
+                best = grade["best"]
+                target_action = str(best.get("type", "")).lower()
+                target_amount = best.get("amount") if target_action == "raise_to" else None
+                loss_chips = float(grade.get("loss", 0.0) or 0.0)
+                delta_ev_bb = loss_chips / bb
+                if delta_ev_bb == 0.0:
+                    # Already-optimal spot: still weight proportionally to pot stakes.
+                    delta_ev_bb = float(obs["pot"]) / (4.0 * bb)
+            else:
+                if cur_dec >= len(hero_played):
+                    rejected["missing_played_action"] = rejected.get("missing_played_action", 0) + 1
+                    continue
+                played = hero_played[cur_dec]
+                target_action = str(played.get("type", "")).lower()
+                target_amount = played.get("amount") if target_action == "raise_to" else None
+                delta_ev_bb = 0.0
+
+            if delta_ev_bb < min_delta_ev_bb:
+                rejected["below_min_ev"] = rejected.get("below_min_ev", 0) + 1
+                continue
+
+            if not cs.is_legal_canonical_action(target_action, target_amount, obs["legal"]):
+                rejected["illegal_target"] = rejected.get("illegal_target", 0) + 1
+                continue
+
+            user_json = cs.serialize_observation(obs)
+            user_sha = prompt_hash(user_json)
+            if exclude_hashes and user_sha in exclude_hashes:
+                rejected["excluded_leakage"] = rejected.get("excluded_leakage", 0) + 1
+                continue
+            if user_sha in seen:
+                rejected["duplicate"] = rejected.get("duplicate", 0) + 1
+                continue
+
+            trace = teacher_fn(sys_prompt, user_json, obs["legal"], target_action, target_amount)
+            if not trace or not str(trace).strip():
+                rejected["rejection_sampled_miss"] = rejected.get("rejection_sampled_miss", 0) + 1
+                continue
+
+            seen.add(user_sha)
+            weight = ev_regret_weight(delta_ev_bb)
+            has_nonzero_hud = bool(
+                obs.get("hud_stats")
+                and any(
+                    entry["session_total"]["stats"]["dealt"] > 0
+                    for entry in obs["hud_stats"]
+                )
+            )
+            examples.append(
+                _build_canonical_sft_row(
+                    system_prompt=sys_prompt,
+                    observation=obs,
+                    action=target_action,
+                    amount=target_amount,
+                    thinking_trace=str(trace),
+                    weight=weight,
+                    meta={
+                        "source": "rust_lab_canonical",
+                        "run_dir": rdir.name,
+                        "hand": hand_1based,
+                        "decision": cur_dec,
+                        "seed": seed,
+                        "street": str(obs["street"]).lower(),
+                        "graded_street": grade_street,
+                        "delta_ev_bb": round(delta_ev_bb, 3),
+                        "has_hud": has_nonzero_hud,
+                        "has_notebook": bool(notebook and notebook.strip()),
+                        "cot_source": "rejection_sampled",
+                    },
+                )
+            )
+
+        if views:
+            tracker.observe(views[-1])
+
+    if examples and len(examples) >= 4:
+        validate_class_imbalance(examples, max_share=max_class_share)
+
+    stats: dict[str, Any] = {
+        "schema": CANONICAL_SFT_SCHEMA,
+        "total": len(examples),
+        "by_street": {},
+        "by_action": {},
+        "with_hud": sum(1 for e in examples if e["meta"].get("has_hud")),
+        "with_notebook": sum(1 for e in examples if e["meta"].get("has_notebook")),
+        "mean_weight": (
+            round(sum(e["weight"] for e in examples) / len(examples), 3) if examples else 0.0
+        ),
+        "rejected": rejected,
+    }
+    for ex in examples:
+        st = ex["meta"]["street"]
+        stats["by_street"][st] = stats["by_street"].get(st, 0) + 1
+        stats["by_action"][ex["action"]] = stats["by_action"].get(ex["action"], 0) + 1
+    return examples, stats
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1998,8 +2528,49 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Build full-table CoT SFT datasets (Stage 2A/2B).")
     subparsers = parser.add_subparsers(dest="stage", required=True)
 
+    c2a = subparsers.add_parser(
+        "canonical-stage2a",
+        help="Build poker_action_v2 PokerBench SFT with exact PlayerView+decision_aids and STaR rejection-sampled CoT.",
+    )
+    c2a.add_argument("--input", required=True, help="PokerBench train JSONL")
+    c2a.add_argument("--out", required=True, help="Output JSONL path")
+    c2a.add_argument("--manifest", required=True, help="Manifest JSON path")
+    c2a.add_argument("--stats", default=None, help="Stats JSON path")
+    c2a.add_argument("--teacher-endpoint", required=True, help="Local llama-server endpoint (127.0.0.1 only)")
+    c2a.add_argument("--teacher-model", required=True, help="Local model alias for STaR rejection sampling")
+    c2a.add_argument("--attempts", type=int, default=3, help="Rejection sampling attempts per spot")
+    c2a.add_argument("--temperature", type=float, default=0.35)
+    c2a.add_argument("--max-tokens", type=int, default=1024)
+    c2a.add_argument("--sizing-rel-tol", type=float, default=0.10)
+    c2a.add_argument("--limit", type=int, default=None, help="Optional max input rows to process")
+    c2a.add_argument("--exclude-prompts", nargs="*", default=[])
+    c2a.add_argument("--max-class-share", type=float, default=DEFAULT_MAX_CLASS_SHARE)
+    c2a.set_defaults(stage_name="canonical-stage2a")
+
+    c2b = subparsers.add_parser(
+        "canonical-stage2b",
+        help="Build poker_action_v2 Rust-lab SFT from run dirs (real seat-0 HUDs + decisions.jsonl EV grades + STaR CoT).",
+    )
+    c2b.add_argument("--run-dirs", nargs="+", required=True, help="One or more Rust run directories containing seat-0.jsonl")
+    c2b.add_argument("--out", required=True, help="Output JSONL path")
+    c2b.add_argument("--manifest", required=True, help="Manifest JSON path")
+    c2b.add_argument("--stats", default=None, help="Stats JSON path")
+    c2b.add_argument("--teacher-endpoint", required=True, help="Local llama-server endpoint (127.0.0.1 only)")
+    c2b.add_argument("--teacher-model", required=True, help="Local model alias for STaR rejection sampling")
+    c2b.add_argument("--attempts", type=int, default=3)
+    c2b.add_argument("--temperature", type=float, default=0.35)
+    c2b.add_argument("--max-tokens", type=int, default=1024)
+    c2b.add_argument("--sizing-rel-tol", type=float, default=0.15)
+    c2b.add_argument("--include-ungraded", action="store_true", help="Include preflop/flop spots without turn/river grades")
+    c2b.add_argument("--min-delta-ev-bb", type=float, default=0.0)
+    c2b.add_argument("--exclude-prompts", nargs="*", default=[])
+    c2b.add_argument("--seed-blocklist", default="")
+    c2b.add_argument("--seed-blocklist-file", default=None)
+    c2b.add_argument("--max-class-share", type=float, default=DEFAULT_MAX_CLASS_SHARE)
+    c2b.set_defaults(stage_name="canonical-stage2b")
+
     stage2a = subparsers.add_parser(
-        "stage2a", help="Convert PokerBench train rows into policy.v1 CoT SFT."
+        "stage2a", help="Legacy: convert PokerBench train rows into policy.v1 CoT SFT."
     )
     stage2a.add_argument("--input", required=True, help="PokerBench train JSONL")
     stage2a.add_argument("--out", required=True, help="Output JSONL path")
@@ -2067,7 +2638,86 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        extra_blocklist: set[int] = set()
+        if args.stage_name in ("canonical-stage2a", "canonical-stage2b"):
+            teacher = make_local_rejection_teacher(
+                args.teacher_endpoint,
+                args.teacher_model,
+                attempts=args.attempts,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                sizing_rel_tol=args.sizing_rel_tol,
+            )
+            exclude = collect_exclude_hashes(args.exclude_prompts) if args.exclude_prompts else None
+            if args.stage_name == "canonical-stage2a":
+                raw_rows = list(load_dataset_rows(str(args.input)))
+                if args.limit is not None:
+                    raw_rows = raw_rows[: args.limit]
+                examples, stats = build_canonical_stage2a_examples(
+                    raw_rows,
+                    teacher_fn=teacher,
+                    exclude_hashes=exclude,
+                    max_class_share=args.max_class_share,
+                )
+                src_label = str(args.input)
+            else:
+                extra_blocklist: set[int] = set()
+                if args.seed_blocklist:
+                    extra_blocklist |= parse_seed_spec(args.seed_blocklist)
+                if args.seed_blocklist_file:
+                    extra_blocklist |= load_seed_blocklist_file(args.seed_blocklist_file)
+                examples = []
+                merged_rejected: dict[str, int] = {}
+                for rdir in args.run_dirs:
+                    ex_part, st_part = build_canonical_stage2b_from_run_dir(
+                        rdir,
+                        teacher_fn=teacher,
+                        require_graded=not args.include_ungraded,
+                        min_delta_ev_bb=args.min_delta_ev_bb,
+                        extra_seed_blocklist=extra_blocklist,
+                        exclude_hashes=exclude,
+                        max_class_share=1.0,
+                    )
+                    examples.extend(ex_part)
+                    for k, v in st_part.get("rejected", {}).items():
+                        merged_rejected[k] = merged_rejected.get(k, 0) + v
+                if examples:
+                    validate_class_imbalance(examples, max_share=args.max_class_share)
+                stats = {
+                    "schema": CANONICAL_SFT_SCHEMA,
+                    "total": len(examples),
+                    "with_hud": sum(1 for e in examples if e["meta"].get("has_hud")),
+                    "with_notebook": sum(1 for e in examples if e["meta"].get("has_notebook")),
+                    "mean_weight": (
+                        round(sum(e["weight"] for e in examples) / len(examples), 3)
+                        if examples
+                        else 0.0
+                    ),
+                    "rejected": merged_rejected,
+                }
+                src_label = ",".join(args.run_dirs)
+            out = Path(args.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with out.open("w", encoding="utf-8") as handle:
+                for ex in examples:
+                    handle.write(json.dumps(ex, sort_keys=True) + "\n")
+            stats_out = Path(args.stats) if args.stats else Path(str(out) + ".stats.json")
+            stats_out.parent.mkdir(parents=True, exist_ok=True)
+            stats_out.write_text(json.dumps(stats, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            manifest = write_manifest(
+                args.manifest,
+                out,
+                schema=CANONICAL_SFT_SCHEMA,
+                stage=args.stage_name,
+                input=src_label,
+                max_class_share=args.max_class_share,
+                stats=stats,
+            )
+            print(f"Wrote {len(examples)} canonical examples to {out}")
+            print(f"Stats written to {stats_out}")
+            print(f"Manifest written to {args.manifest} (sha256 {manifest['sha256'][:16]}...)")
+            return 0
+
+        extra_blocklist = set()
         if args.stage_name == "stage2b":
             if args.seed_blocklist:
                 extra_blocklist |= parse_seed_spec(args.seed_blocklist)

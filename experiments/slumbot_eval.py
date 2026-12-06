@@ -102,6 +102,7 @@ from urllib.parse import urlparse
 # Make sibling imports work both as a script and as a plain module import.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import canonical_schema as cs  # noqa: E402
 from training_guard import require_local_endpoint  # noqa: E402
 
 __all__ = [
@@ -351,7 +352,7 @@ class SlumbotState:
                 max_to,
             ]
         else:
-            targets = [min_to, round(pot / 2), pot, max_to]
+            targets = [min_to, contribution + round(pot / 2), contribution + pot, max_to]
         candidates: list[int] = []
         for target in targets:
             clamped = min(int(target), max_to)
@@ -717,11 +718,12 @@ def made_hand_facts(hole_cards: str, board: str) -> dict[str, Any]:
 
 
 def render_prompt(state: SlumbotState, hole_cards: str, board: str) -> str:
-    """Render the model-facing prompt for the current decision."""
+    """Render the legacy text prompt (now including hero's explicit SB/BTN vs BB position)."""
     facts = made_hand_facts(hole_cards, board)
     pot = state.total_pot()
     price = state.call_price("hero")
     allowed = legal_actions(state)
+    pos_label = "SB/BTN (acts 1st preflop, in position postflop)" if state.hero_client_pos == 1 else "BB (acts 2nd preflop, out of position postflop)"
     if price > 0:
         min_to, max_to = bet_bounds(state, "hero")
         sizing_line = (
@@ -737,6 +739,7 @@ def render_prompt(state: SlumbotState, hole_cards: str, board: str) -> str:
     return (
         f"You are playing heads-up no-limit hold'em against Slumbot. "
         f"Blinds {SB}/{BB}, stacks {STACK} chips ({STACK // BB} big blinds).\n"
+        f"Your position: {pos_label}.\n"
         f"Street: {state.street_name()}.\n"
         f"Hole cards: {hole_cards}\n"
         f"Board: {board if board else '(none)'}\n"
@@ -791,20 +794,42 @@ class LLMDecision:
     raw: str = ""
 
 
+def _normalize_slumbot_prob_key(key: str) -> str:
+    k = key.strip().lower()
+    if k in ("fold", "f"):
+        return "f"
+    if k in ("check", "k"):
+        return "k"
+    if k in ("call", "c"):
+        return "c"
+    m = re.fullmatch(r"(?:raise_to|bet|raise)[:\s]+(\d+)", k)
+    if m:
+        return f"b{int(m.group(1))}"
+    return k
+
+
+def _normalize_json_action_to_wire(raw_action: str, amount: Any) -> str:
+    act = raw_action.strip().lower()
+    if act in ("fold", "f"):
+        return "f"
+    if act in ("check", "k"):
+        return "k"
+    if act in ("call", "c"):
+        return "c"
+    if act in ("raise_to", "bet", "raise"):
+        if isinstance(amount, (int, float)) and not isinstance(amount, bool) and int(amount) > 0:
+            return f"b{int(amount)}"
+        raise ValueError(f"{act} requires positive integer amount, got {amount!r}")
+    m = re.fullmatch(r"(?:raise_to|bet|raise)[:\s]+(\d+)", act)
+    if m:
+        return f"b{int(m.group(1))}"
+    return act
+
+
 def parse_action(
     text: str, allowed: Sequence[str] | Callable[[str], bool] | None = None
 ) -> LLMDecision:
-    """Extract a clean action (and optional probabilities) from a response.
-
-    ``reasoning_effort=none`` answers are a JSON object with an ``action``
-    key; ``reasoning_effort=low`` answers wrap the same object in a
-    ``<think>...</think>`` block, which is stripped and kept as the trace.
-    An *unclosed* ``<think>`` block is rejected outright — JSON inside
-    truncated reasoning must never be parsed. When several JSON objects are
-    present, the *last* one after ``</think>`` wins. ``allowed`` is either
-    a sequence of legal actions or a predicate (exact legality). Raises
-    :class:`ValueError` when no action — or no *legal* action — is found.
-    """
+    """Extract a clean Slumbot wire action (from canonical or wire JSON) and optional probabilities."""
     # Strip zero-width spaces / BOMs that sneak into model output around
     # the think tags (written as escapes so they stay visible in source).
     body = (text or "").replace("\u200b", "").replace("\ufeff", "")
@@ -846,21 +871,23 @@ def parse_action(
         for key in _JSON_ACTION_KEYS:
             value = obj.get(key)
             if isinstance(value, str) and value.strip():
+                wire = _normalize_json_action_to_wire(value, obj.get("amount"))
                 probs_raw = obj.get("probabilities") or obj.get("probs") or {}
                 probs: dict[str, float] = {}
                 if isinstance(probs_raw, dict):
                     for name, weight in probs_raw.items():
                         try:
-                            probs[str(name).strip().lower()] = float(weight)
+                            probs[_normalize_slumbot_prob_key(str(name))] = float(weight)
                         except (TypeError, ValueError):
                             continue
                 # The LAST JSON object with an action key wins.
                 best = LLMDecision(
-                    action=str(value).strip().lower(),
+                    action=wire,
                     probabilities=probs,
                     reasoning=reasoning,
                     raw=text or "",
                 )
+                break
         continue
     if best is None:
         stripped = body.strip().lower()
@@ -886,27 +913,34 @@ def parse_action(
 
 
 def sample_mixed_action(
-    decision: LLMDecision, candidates: Sequence[str], rng: random.Random
+    decision: LLMDecision,
+    candidates: Sequence[str],
+    rng: random.Random,
+    allowed: Callable[[str], bool] | None = None,
 ) -> str:
     """Sample an action from ``decision.probabilities`` with a seeded RNG.
 
-    Probabilities are renormalized over the candidate actions only; missing
-    weights count as zero. Falls back to the model's own action when the
-    probabilities are absent or do not sum to anything positive.
+    Preserves deterministic ordering over ``candidates`` plus, when ``allowed``
+    is supplied, any legal custom bet sizes present in ``decision.probabilities``.
     """
     if not decision.probabilities:
         return decision.action
-    weights = [max(0.0, decision.probabilities.get(a, 0.0)) for a in candidates]
+    pool = list(candidates)
+    if allowed is not None:
+        for extra in sorted(decision.probabilities):
+            if extra not in pool and allowed(extra):
+                pool.append(extra)
+    weights = [max(0.0, decision.probabilities.get(a, 0.0)) for a in pool]
     total = sum(weights)
     if total <= 0.0:
         return decision.action
     roll = rng.random() * total
     cumulative = 0.0
-    for action, weight in zip(candidates, weights):
+    for action, weight in zip(pool, weights):
         cumulative += weight
         if roll < cumulative:
             return action
-    return candidates[-1]
+    return pool[-1]
 
 
 class LocalLLMClient:
@@ -967,6 +1001,9 @@ class LocalLLMClient:
         temperature: float = 0.0,
         max_tokens: int = 256,
         seed: int | None = None,
+        system_prompt: str | None = None,
+        prefill: str | None = None,
+        reasoning_effort_override: str | None = None,
     ) -> tuple[str, str, int, int, float]:
         """One completion.
 
@@ -975,15 +1012,22 @@ class LocalLLMClient:
         separate reasoning field llama-server emits with
         ``--reasoning-format deepseek`` (empty when absent).
         """
+        effort = reasoning_effort_override or self.reasoning_effort
+        messages: list[dict[str, str]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        if prefill:
+            messages.append({"role": "assistant", "content": prefill})
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "reasoning_effort": self.reasoning_effort,
+            "reasoning_effort": effort,
             "chat_template_kwargs": {
-                "enable_thinking": self.reasoning_effort != "none",
-                "reasoning_effort": self.reasoning_effort,
+                "enable_thinking": effort != "none",
+                "reasoning_effort": effort,
             },
         }
         if seed is not None:
@@ -994,6 +1038,8 @@ class LocalLLMClient:
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
         content = message.get("content") or ""
+        if prefill and content and not content.lstrip().startswith(prefill):
+            content = prefill + content
         reasoning_content = message.get("reasoning_content") or ""
         usage = data.get("usage") or {}
         return (
@@ -1013,6 +1059,8 @@ class LocalLLMClient:
         temperature: float = 0.0,
         max_tokens: int = 256,
         seed: int | None = None,
+        system_prompt: str | None = None,
+        reask_truncated: bool = False,
     ) -> LLMDecision:
         """Ask the model to act; optionally sample a mixed strategy.
 
@@ -1020,13 +1068,33 @@ class LocalLLMClient:
         standard discrete sizings used for mixed-strategy sampling.
         """
         content, reasoning_content, *_ = self.chat(
-            prompt, temperature=temperature, max_tokens=max_tokens, seed=seed
+            prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            seed=seed,
+            system_prompt=system_prompt,
         )
-        decision = parse_action(content, allowed=allowed)
+        try:
+            decision = parse_action(content, allowed=allowed)
+        except ValueError as exc:
+            is_truncation = "unclosed <think>" in str(exc).lower() or "no json action" in str(exc).lower()
+            if not (reask_truncated and is_truncation):
+                raise
+            c2, r2, *_ = self.chat(
+                prompt,
+                temperature=0.0,
+                max_tokens=256,
+                seed=seed,
+                system_prompt=system_prompt,
+                prefill="{",
+                reasoning_effort_override="none",
+            )
+            decision = parse_action(c2, allowed=allowed)
+            reasoning_content = "\n".join(p for p in (reasoning_content, r2) if p)
         trace = "\n".join(part for part in (reasoning_content, decision.reasoning) if part)
         decision.reasoning = trace
         if rng is not None and decision.probabilities:
-            action = sample_mixed_action(decision, candidates, rng)
+            action = sample_mixed_action(decision, candidates, rng, allowed=allowed)
             if action != decision.action:
                 decision = LLMDecision(
                     action=action,
@@ -1148,6 +1216,9 @@ class SlumbotSession:
         max_tokens: int = 256,
         mixed_sampling: bool = True,
         timeout: float = 30.0,
+        canonical: bool = True,
+        hud_window: int = cs.DEFAULT_HUD_WINDOW,
+        fallback_on_error: bool = False,
     ) -> None:
         self.client = client
         self.opponent_base = require_slumbot_opponent(opponent_base).rstrip("/")
@@ -1157,6 +1228,9 @@ class SlumbotSession:
         self.max_tokens = int(max_tokens)
         self.mixed_sampling = bool(mixed_sampling)
         self.timeout = float(timeout)
+        self.canonical = bool(canonical)
+        self.fallback_on_error = bool(fallback_on_error)
+        self._hud = cs.HudTracker(hud_window)
         self._token: str | None = None
         self._recorded: dict[int, float] = {}
         if self.out_path and self.out_path.exists():
@@ -1208,6 +1282,19 @@ class SlumbotSession:
                     and not record.get("error")
                 ):
                     recorded[int(index)] = float(record["payoff_chips"])
+                    if record.get("hole_cards") and record.get("action") is not None:
+                        try:
+                            completed = cs.slumbot_to_canonical(
+                                client_pos=int(record.get("client_pos", 1)),
+                                action_str=str(record.get("action", "")),
+                                hole_cards=record["hole_cards"],
+                                board=record.get("board") or [],
+                                complete=True,
+                                villain_cards=record.get("bot_hole_cards"),
+                            )
+                            self._hud.observe(completed["view"])
+                        except Exception:
+                            pass
         return recorded
 
     # -- persistence ---------------------------------------------------------
@@ -1242,6 +1329,8 @@ class SlumbotSession:
 
         steps: list[dict[str, Any]] = []
         decisions = 0
+        fallback_count = 0
+        bot_hole_cards: list[str] | None = None
         while winnings is None:
             state = parse_action_string(action, hero_client_pos=client_pos)
             if state.complete:
@@ -1270,17 +1359,48 @@ class SlumbotSession:
                     f"{self.MAX_DECISIONS_PER_HAND} hero decisions without "
                     "terminating; refusing to loop forever"
                 )
-            prompt = render_prompt(state, " ".join(hole_cards), " ".join(board))
-            decision = self.client.act(
-                prompt,
-                allowed=lambda a: is_legal_action(state, "hero", a),
-                candidates=candidates,
-                rng=rng if self.mixed_sampling else None,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-                seed=self.seed,
-            )
-            steps.append(evaluate_action_result(state, decision))
+            if self.canonical:
+                translated = cs.slumbot_to_canonical(
+                    client_pos=client_pos,
+                    action_str=action,
+                    hole_cards=hole_cards,
+                    board=board,
+                    hud_tracker=self._hud,
+                    include_aids=True,
+                )
+                prompt = cs.serialize_observation(translated["observation"])
+                sys_prompt = cs.canonical_system_prompt(
+                    has_memory=True,
+                    has_aids=True,
+                    allow_probabilities=self.mixed_sampling,
+                )
+            else:
+                prompt = render_prompt(state, " ".join(hole_cards), " ".join(board))
+                sys_prompt = None
+            fallback_err: str | None = None
+            try:
+                decision = self.client.act(
+                    prompt,
+                    allowed=lambda a: is_legal_action(state, "hero", a),
+                    candidates=candidates,
+                    rng=rng if self.mixed_sampling else None,
+                    temperature=self.temperature,
+                    max_tokens=self.max_tokens,
+                    seed=self.seed,
+                    system_prompt=sys_prompt,
+                    reask_truncated=self.canonical,
+                )
+            except ValueError as exc:
+                if not self.fallback_on_error:
+                    raise
+                fallback_count += 1
+                fallback_err = str(exc)
+                fb_wire = "k" if is_legal_action(state, "hero", "k") else "f"
+                decision = LLMDecision(action=fb_wire, reasoning="", raw=f"fallback: {exc}")
+            step_rec = evaluate_action_result(state, decision)
+            if fallback_err is not None:
+                step_rec["fallback_error"] = fallback_err
+            steps.append(step_rec)
             act_response = self._opponent_post(
                 "act", {"token": token, "incr": decision.action}
             )
@@ -1290,15 +1410,35 @@ class SlumbotSession:
                 self._token = token
             action = str(act_response.get("action", action) or action)
             board = list(act_response.get("board", board))
+            if act_response.get("bot_hole_cards"):
+                bot_hole_cards = list(act_response["bot_hole_cards"])
             winnings = act_response.get("winnings")
+
+        try:
+            completed = cs.slumbot_to_canonical(
+                client_pos=client_pos,
+                action_str=action,
+                hole_cards=hole_cards,
+                board=board,
+                complete=True,
+                villain_cards=bot_hole_cards,
+            )
+            self._hud.observe(completed["view"])
+        except Exception:
+            pass
 
         payoff = int(winnings)
         return {
             "hand_index": int(hand_index),
+            "client_pos": client_pos,
+            "position": "button_small_blind" if client_pos == 1 else "big_blind",
+            "schema": cs.SCHEMA_VERSION if self.canonical else "legacy_slumbot",
             "hole_cards": hole_cards,
+            "bot_hole_cards": bot_hole_cards,
             "board": board,
             "action": action,
             "steps": steps,
+            "fallback_count": fallback_count,
             "payoff_chips": payoff,
             "payoff_mbb": mbb_from_payoff(payoff),
             "error": None,
@@ -1357,6 +1497,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         max_tokens=args.max_tokens,
         mixed_sampling=not args.no_mixed_sampling,
         timeout=args.slumbot_timeout,
+        canonical=not args.legacy_prompt,
+        fallback_on_error=True,
     )
     summary = session.run(
         args.hands,
@@ -1401,7 +1543,12 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--hands", type=int, default=100, help="Number of hands.")
     eval_parser.add_argument("--seed", type=int, default=0, help="Base seed.")
     eval_parser.add_argument("--temperature", type=float, default=0.0)
-    eval_parser.add_argument("--max-tokens", type=int, default=256)
+    eval_parser.add_argument("--max-tokens", type=int, default=2048)
+    eval_parser.add_argument(
+        "--legacy-prompt",
+        action="store_true",
+        help="Use legacy plain-text Slumbot prompt instead of canonical PlayerView+decision_aids+HUD.",
+    )
     eval_parser.add_argument(
         "--no-mixed-sampling",
         action="store_true",

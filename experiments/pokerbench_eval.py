@@ -57,6 +57,7 @@ from urllib.parse import urlparse
 # Make sibling imports work both as a script and as a plain module import.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import canonical_schema as cs  # noqa: E402
 from training_guard import require_local_endpoint  # noqa: E402
 
 __all__ = [
@@ -262,15 +263,22 @@ _STREET_RE = re.compile(r"\bpre[\s-]?flop\b", re.IGNORECASE)
 
 
 def detect_street(text: str, default: str = "unknown") -> str:
-    """Detect the betting street from spot text (preflop checked first)."""
+    """Detect the betting street from spot text (immune to 'your turn to make a move')."""
     lowered = text.lower()
-    if _STREET_RE.search(lowered):
-        return "preflop"
-    if re.search(r"\briver\b", lowered):
+    if "the river comes" in lowered:
         return "river"
-    if re.search(r"\bturn\b", lowered):
+    if "the turn comes" in lowered:
         return "turn"
-    if re.search(r"\bflop\b", lowered):
+    if "the flop comes" in lowered:
+        return "flop"
+    if _STREET_RE.search(lowered) or "before the flop" in lowered:
+        return "preflop"
+    stripped = re.sub(r"\byour turn\b", "", lowered)
+    if re.search(r"\briver\b", stripped):
+        return "river"
+    if re.search(r"\bturn\b", stripped):
+        return "turn"
+    if re.search(r"\bflop\b", stripped):
         return "flop"
     return default
 
@@ -525,10 +533,17 @@ def extract_reasoning_and_action(response: str) -> tuple[str, str]:
             for key in _JSON_ACTION_KEYS:
                 value = obj.get(key)
                 if isinstance(value, str) and value.strip():
-                    action_text = value
+                    amt = obj.get("amount")
+                    if (
+                        isinstance(amt, (int, float))
+                        and not isinstance(amt, bool)
+                        and not re.search(r"\d", value)
+                    ):
+                        amt_str = str(int(amt)) if float(amt).is_integer() else str(amt)
+                        action_text = f"{value.strip()} {amt_str}"
+                    else:
+                        action_text = value
                     break
-        if action_text is not None:
-            break
     if action_text is None:
         action_text = body
     return reasoning, action_text
@@ -639,24 +654,40 @@ class LocalEvalRunner:
         temperature: float = 0.0,
         max_tokens: int = 256,
         system_prompt: str | None = None,
+        reasoning_effort: str | None = None,
+        prefill: str | None = None,
     ) -> tuple[str, int, int, float]:
         """One chat completion. Returns (content, prompt_tokens, completion_tokens, latency_ms)."""
         messages: list[dict[str, str]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
-        payload = {
+        if prefill:
+            messages.append({"role": "assistant", "content": prefill})
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if reasoning_effort is not None:
+            enabled = reasoning_effort != "none"
+            payload["reasoning_effort"] = reasoning_effort
+            payload["chat_template_kwargs"] = {
+                "enable_thinking": enabled,
+                "reasoning_effort": reasoning_effort,
+            }
         started = time.monotonic()
         data = self._post_json("/v1/chat/completions", payload)
         latency_ms = (time.monotonic() - started) * 1000.0
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
         content = message.get("content") or ""
+        if prefill and content and not content.lstrip().startswith(prefill):
+            content = prefill + content
+        reasoning = message.get("reasoning_content") or ""
+        if reasoning and "<think>" not in content.lower():
+            content = f"<think>{reasoning}</think>\n{content}" if content else f"<think>{reasoning}</think>"
         usage = data.get("usage") or {}
         return (
             content,
@@ -676,14 +707,22 @@ class LocalEvalRunner:
         temperature: float = 0.0,
         max_tokens: int = 256,
         system_prompt: str | None = None,
+        canonical: bool = False,
+        reasoning_effort: str | None = None,
+        chip_scale: int = 10,
+        reask_truncated: bool = True,
     ) -> dict[str, Any]:
         """Evaluate rows, appending JSONL results (resumable by prompt hash).
 
         Rows whose ``_prompt_sha256`` already appears in ``out_path`` are
-        skipped, so an interrupted run can simply be re-invoked.
+        skipped, so an interrupted run can simply be re-invoked. When
+        ``canonical=True``, each PokerBench row is translated into the
+        canonical Rust ``PlayerView + decision_aids`` contract and scored
+        via ``{"action": ..., "amount": ...}`` mapped back to PokerBench units.
         """
         out = Path(out_path)
         done: set[str] = set()
+        results: list[dict[str, Any]] = []
         if resume and out.exists():
             with out.open("r", encoding="utf-8") as handle:
                 for line in handle:
@@ -696,10 +735,10 @@ class LocalEvalRunner:
                         continue
                     if record.get("prompt_sha256"):
                         done.add(record["prompt_sha256"])
+                        results.append(record)
 
         write_mode = "a" if (resume and out.exists()) else "w"
         processed = 0
-        results: list[dict[str, Any]] = []
         with out.open(write_mode, encoding="utf-8") as handle:
             for index, row in enumerate(rows):
                 if limit is not None and processed >= limit:
@@ -715,30 +754,94 @@ class LocalEvalRunner:
                     "index": index,
                     "prompt_sha256": prompt_sha,
                     "street": street,
+                    "schema": cs.SCHEMA_VERSION if canonical else "raw_pokerbench",
                     "gold": gold_label.to_dict(),
                 }
                 try:
-                    content, prompt_tokens, completion_tokens, latency_ms = self.chat(
-                        prompt,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        system_prompt=system_prompt,
-                    )
-                    evaluation = evaluate_response(content, gold_raw)
-                    result.update(
-                        {
-                            "pred": evaluation["pred"],
-                            "response_text": content,
-                            "reasoning": evaluation["reasoning"],
-                            "exact_match": evaluation["exact_match"],
-                            "action_type_match": evaluation["action_type_match"],
-                            "sizing_abs_error": evaluation["sizing_abs_error"],
-                            "latency_ms": latency_ms,
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "error": None,
-                        }
-                    )
+                    if canonical:
+                        translated = cs.pokerbench_to_canonical(row, chip_scale=chip_scale)
+                        obs = translated["observation"]
+                        result["street"] = translated["street"]
+                        eff_sys = system_prompt or cs.canonical_system_prompt(
+                            has_memory=False, has_aids=True
+                        )
+                        user_msg = cs.serialize_observation(obs)
+                        content, prompt_tokens, completion_tokens, latency_ms = self.chat(
+                            user_msg,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            system_prompt=eff_sys,
+                            reasoning_effort=reasoning_effort,
+                        )
+                        try:
+                            parsed = cs.parse_canonical_action(content, legal=obs["legal"])
+                        except ValueError:
+                            if not reask_truncated:
+                                raise
+                            c2, pt2, ct2, lat2 = self.chat(
+                                user_msg,
+                                temperature=0.0,
+                                max_tokens=256,
+                                system_prompt=eff_sys,
+                                reasoning_effort="none",
+                                prefill="{",
+                            )
+                            prompt_tokens += pt2
+                            completion_tokens += ct2
+                            latency_ms += lat2
+                            content = c2
+                            parsed = cs.parse_canonical_action(content, legal=obs["legal"])
+                        pb_type, pb_amt = cs.canonical_to_pokerbench_action(
+                            parsed["action"], parsed["amount"], obs["legal"], chip_scale=chip_scale
+                        )
+                        pred_label = ActionLabel(
+                            raw=cs.format_action_json(parsed["action"], parsed["amount"]),
+                            primary=PokerAction(type=pb_type, amount=pb_amt),
+                            components=((PokerAction(type=pb_type, amount=pb_amt), 1.0),),
+                            is_mixed=False,
+                        )
+                        scores = score_prediction(gold_label, pred_label)
+                        result.update(
+                            {
+                                "pred": pred_label.to_dict(),
+                                "canonical_pred": {
+                                    "action": parsed["action"],
+                                    "amount": parsed["amount"],
+                                },
+                                "response_text": content,
+                                "reasoning": parsed["thinking"],
+                                "exact_match": scores["exact_match"],
+                                "action_type_match": scores["action_type_match"],
+                                "sizing_abs_error": scores["sizing_abs_error"],
+                                "latency_ms": latency_ms,
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "error": None,
+                            }
+                        )
+                    else:
+                        content, prompt_tokens, completion_tokens, latency_ms = self.chat(
+                            prompt,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            system_prompt=system_prompt,
+                            reasoning_effort=reasoning_effort,
+                        )
+                        evaluation = evaluate_response(content, gold_raw)
+                        result.update(
+                            {
+                                "pred": evaluation["pred"],
+                                "response_text": content,
+                                "reasoning": evaluation["reasoning"],
+                                "exact_match": evaluation["exact_match"],
+                                "action_type_match": evaluation["action_type_match"],
+                                "sizing_abs_error": evaluation["sizing_abs_error"],
+                                "latency_ms": latency_ms,
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "error": None,
+                            }
+                        )
                 except Exception as exc:  # noqa: BLE001 - record and continue
                     result.update(
                         {
@@ -862,6 +965,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         temperature=args.temperature,
         max_tokens=args.max_tokens,
         system_prompt=args.system_prompt,
+        canonical=not args.raw_prompt,
+        reasoning_effort=args.reasoning_effort,
     )
     summary_path = Path(args.out).with_suffix(".summary.json")
     summary_path.write_text(
@@ -908,9 +1013,20 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--limit", type=int, default=None, help="Max new rows this run")
     evaluate.add_argument("--no-resume", action="store_true", help="Overwrite output")
     evaluate.add_argument("--temperature", type=float, default=0.0)
-    evaluate.add_argument("--max-tokens", type=int, default=256)
+    evaluate.add_argument("--max-tokens", type=int, default=2048)
     evaluate.add_argument("--timeout", type=float, default=120.0)
     evaluate.add_argument("--system-prompt", default=None)
+    evaluate.add_argument(
+        "--reasoning-effort",
+        choices=("none", "low", "medium"),
+        default="low",
+        help="Reasoning effort passed to local llama-server (default: low)",
+    )
+    evaluate.add_argument(
+        "--raw-prompt",
+        action="store_true",
+        help="Legacy raw PokerBench prose prompt instead of canonical PlayerView+decision_aids",
+    )
     evaluate.set_defaults(func=cmd_eval)
 
     return parser

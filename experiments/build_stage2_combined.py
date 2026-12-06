@@ -208,7 +208,9 @@ def tokenize_examples(
     if renderer_factory is None:
         renderer_factory = default_tokenizer_factory
     if weight_of is None:
-        weight_of = lambda example: 1.0  # noqa: E731
+        weight_of = lambda example: float(  # noqa: E731
+            example.get("weight", example.get("ev_advantage", 1.0))
+        )
     renderer, _tokenizer = renderer_factory(tokenizer_model)
     rows: List[Dict[str, Any]] = []
     dropped: Dict[str, int] = {"over_max_length": 0, "render_error": 0}
@@ -217,24 +219,30 @@ def tokenize_examples(
             _as_renderer_message(message) for message in example["messages"]
         ]
         try:
-            model_input, _mask = renderer.build_supervised_example(
+            model_input, mask = renderer.build_supervised_example(
                 messages,
             )
             tokens = list(model_input.to_ints())
+            loss_mask = (
+                [float(x) for x in mask.tolist()]
+                if hasattr(mask, "tolist")
+                else ([float(x) for x in mask] if mask is not None else None)
+            )
         except Exception:  # noqa: BLE001 - renderer rejects malformed roles
             dropped["render_error"] += 1
             continue
-        rows.append(
-            {
-                "tokens": tokens,
-                "weight": weight_of(example),
-                "prompt_sha256": example["meta"]["prompt_sha256"],
-                "action": example["action"],
-                "amount": example.get("amount"),
-                "source": example["meta"].get("source"),
-                "street": example["meta"].get("street"),
-            }
-        )
+        row_out: Dict[str, Any] = {
+            "tokens": tokens,
+            "weight": weight_of(example),
+            "prompt_sha256": example["meta"]["prompt_sha256"],
+            "action": example["action"],
+            "amount": example.get("amount"),
+            "source": example["meta"].get("source"),
+            "street": example["meta"].get("street"),
+        }
+        if loss_mask is not None and len(loss_mask) == len(tokens):
+            row_out["loss_mask"] = loss_mask
+        rows.append(row_out)
     return rows, dropped
 
 

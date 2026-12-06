@@ -663,7 +663,16 @@ class FakeLocalLLM(LocalLLMClient):
         self.payloads.append({"path": path, **payload})
         raise AssertionError("FakeLocalLLM must not hit the network in tests")
 
-    def chat(self, prompt, temperature=0.0, max_tokens=256, seed=None):
+    def chat(
+        self,
+        prompt,
+        temperature=0.0,
+        max_tokens=256,
+        seed=None,
+        system_prompt=None,
+        prefill=None,
+        reasoning_effort_override=None,
+    ):
         self.prompts.append(prompt)
         return self.replies.pop(0), "", 1, 1, 0.0
 
@@ -814,12 +823,16 @@ class TestSessionRunner(unittest.TestCase):
             self.assertEqual(summary["played"], 1)
             self.assertEqual(summary["hands"], 1)
             self.assertAlmostEqual(summary["mean_mbb"], 1500.0)
-            # The prompts carried the parsed state facts and history.
+            # The prompts carried the canonical PlayerView + decision_aids + HUD contract.
             first_prompt = session.client.prompts[0]
-            self.assertIn("preflop", first_prompt)
-            self.assertIn("As Kd", first_prompt)
-            self.assertIn("Call price: 50", first_prompt)  # SB facing the BB
-            self.assertIn("Action so far: (none)", first_prompt)
+            obs = json.loads(first_prompt)
+            self.assertEqual(obs["street"], "Preflop")
+            self.assertEqual(obs["hole"], ["As", "Kd"])
+            self.assertEqual(obs["decision_aids"]["position"], "button_small_blind")
+            self.assertEqual(obs["decision_aids"]["to_call"], 50)
+            self.assertIn("hud_stats", obs)
+            self.assertEqual(record["client_pos"], 1)
+            self.assertEqual(record["position"], "button_small_blind")
 
     def test_session_token_is_forwarded(self):
         with tempfile.TemporaryDirectory() as tmp:

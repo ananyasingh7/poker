@@ -424,18 +424,42 @@ def run_training(
         batch_examples, batch_weights = batches[step]
         payloads = []
         for example, weight in zip(batch_examples, batch_weights):
-            tokens = example["tokens"]
+            tokens = list(example["tokens"])
             if "target_tokens" in example:
-                target = example["target_tokens"]
+                input_tokens = tokens
+                target = list(example["target_tokens"])
+            elif len(tokens) >= 2:
+                # Proper causal SFT shift (no BOS wraparound on final token).
+                input_tokens = tokens[:-1]
+                target = tokens[1:]
             else:
-                # Standard SFT shift: predict the next token of the same
-                # sequence; the final token predicts the trailing pad token.
-                target = tokens[1:] + [tokens[0]]
+                input_tokens = tokens
+                target = list(tokens)
+
+            if "loss_mask" in example and example["loss_mask"] is not None:
+                mask = list(example["loss_mask"])
+                if len(mask) == len(tokens) and len(input_tokens) == len(tokens) - 1:
+                    mask = mask[1:]
+                if len(mask) != len(input_tokens):
+                    raise ValueError(
+                        f"loss_mask length {len(mask)} does not match input_tokens {len(input_tokens)}"
+                    )
+                token_weights = [float(weight) * float(m) for m in mask]
+            elif "prompt_len" in example and example["prompt_len"] is not None:
+                # Mask prompt tokens with 0.0 so CE loss trains ONLY on assistant <think>+JSON tokens.
+                prompt_len = int(example["prompt_len"])
+                masked_prefix = max(0, min(len(input_tokens), prompt_len - 1))
+                token_weights = [0.0] * masked_prefix + [float(weight)] * (
+                    len(input_tokens) - masked_prefix
+                )
+            else:
+                token_weights = [float(weight)] * len(input_tokens)
+
             payloads.append(
                 {
-                    "tokens": list(tokens),
-                    "target_tokens": list(target),
-                    "weights": [weight] * len(tokens),
+                    "tokens": input_tokens,
+                    "target_tokens": target,
+                    "weights": token_weights,
                 }
             )
         datums = [datum_builder(p) for p in payloads]

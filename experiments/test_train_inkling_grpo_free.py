@@ -423,14 +423,34 @@ class TrainerTests(unittest.TestCase):
         return grpo.run_training(self.directory, **kwargs)
 
     def test_reward_shaping_and_validation(self) -> None:
-        # 2-seat default penalty = 201bb; 9 - 1 - 2 - 201*1 = -195
-        self.assertEqual(grpo.Hand([], 9.0, 1.0, 2.0, 1, seats=2).reward(), -195.0)
-        # 6-seat default penalty = 601bb; 10 - 2 - 3 - 601*1 = -596
-        self.assertEqual(grpo.Hand([], 10.0, 2.0, 3.0, 1, seats=6).reward(), -596.0)
+        # Non-double-counted reward: when regret > 0, uses pure negative regret
+        # minus invalid penalty (never subtracting regret on top of adjusted_bb).
+        # 2-seat default penalty = 201bb; -(1 + 2) - 201*1 = -204
+        self.assertEqual(grpo.Hand([], 9.0, 1.0, 2.0, 1, seats=2).reward(), -204.0)
+        # 6-seat default penalty = 601bb; -(2 + 3) - 601*1 = -606
+        self.assertEqual(grpo.Hand([], 10.0, 2.0, 3.0, 1, seats=6).reward(), -606.0)
+        # Ungraded hand uses adjusted_bb directly.
+        self.assertEqual(grpo.Hand([], 9.0, 0.0, 0.0, 0, seats=2).reward(), 9.0)
+        # Early-street counterfactual EV adds back late-street regret (zero double-counting).
+        self.assertEqual(grpo.Hand([], -5.0, 15.0, 0.0, 0).early_street_ev_bb(), 10.0)
         # Large missed value bet (125bb river regret) dominates small 3bb bluff regret
         big_mistake = grpo.Hand([], 0.0, 125.0, 0.0, 0).reward()
         small_mistake = grpo.Hand([], 0.0, 3.0, 0.0, 0).reward()
         self.assertLess(big_mistake, small_mistake - 120.0)
+
+        # Multi-street credit assignment: river blunder / invalid river reply must NOT
+        # poison preflop decision advantage in the same hand.
+        pre_a = grpo.Decision("ok", [1, 2], [3], [-0.1], [-0.1], valid=True, street="preflop")
+        riv_a = grpo.Decision("bad", [1, 2], [4], [-0.1], [-0.1], valid=False, street="river")
+        pre_b = grpo.Decision("ok", [1, 2], [3], [-0.1], [-0.1], valid=True, street="preflop")
+        riv_b = grpo.Decision("ok", [1, 2], [5], [-0.1], [-0.1], valid=True, street="river", regret_bb=0.0)
+        peer_a = grpo.Hand([pre_a, riv_a], adjusted_bb=-10.0, river_regret=20.0, invalid=1)
+        peer_b = grpo.Hand([pre_b, riv_b], adjusted_bb=4.0, river_regret=0.0, invalid=0)
+        payloads, _ = grpo.group_decision_datums([peer_a, peer_b], kl=0.0)
+        # peer_a's preflop EV (+10bb) > peer_b's preflop EV (+4bb) => pre_a gets +1.0 adv!
+        self.assertGreater(payloads[0]["advantages"][-1], 0.0)
+        # peer_a's invalid river decision still gets -1.0 in isolation.
+        self.assertEqual(payloads[1]["advantages"][-1], -1.0)
 
         for bad in (
             grpo.Hand([], float("nan")),
@@ -872,16 +892,15 @@ class TrainerTests(unittest.TestCase):
 
         def passive_cot_policy(prompt_json: str, _seed: int, is_hero: bool) -> grpo.Decision:
             payload = json.loads(prompt_json)
-            self.assertEqual(payload["schema"], "policy.v1")
-            self.assertIn("pricing_and_stacks", payload["facts"])
-            opp_key = "seat_1" if is_hero else "seat_0"
-            self.assertIn(opp_key, payload["hud"])
-            self.assertNotIn("seat_0" if is_hero else "seat_1", payload["hud"])
-            self.assertIn("recent_20", payload["hud"][opp_key])
-            state = payload["game_state"]
+            # Canonical Rust PlayerView + decision_aids + hud_stats (recent_20) contract!
+            self.assertIn("decision_aids", payload)
+            self.assertIn("pricing_and_stacks", payload["decision_aids"])
+            self.assertIn("hud_stats", payload)
+            if payload["hud_stats"]:
+                self.assertIn("recent_20", payload["hud_stats"][0])
             if is_hero:
-                seen_streets.add(state["street"])
-            legal = state["legal"]
+                seen_streets.add(str(payload["street"]).lower())
+            legal = payload["legal"]
             act_name = "check" if legal["check"] else "call"
             reply = f'<think>Play {act_name} using HUD.</think>\n{{"action":"{act_name}","amount":null}}'
             return grpo.Decision(reply, [1, 2], [3, 4], [-0.1, -0.1], [-0.1, -0.1])
@@ -908,8 +927,9 @@ class TrainerTests(unittest.TestCase):
         # Verify invalid output triggers Rust legal fallback and severe negative reward
         def faulty_hero(prompt_json: str, _seed: int, is_hero: bool) -> grpo.Decision:
             payload = json.loads(prompt_json)
-            legal = payload["game_state"]["legal"]
-            if is_hero and payload["hud"]["seat_1"]["session_total"]["stats"]["dealt"] == 1:
+            legal = payload["legal"]
+            hud = payload.get("hud_stats") or []
+            if is_hero and len(hud) > 1 and hud[1]["session_total"]["stats"]["dealt"] == 1:
                 return grpo.Decision("not-json", [1], [2], [-0.5], [-0.5])
             act_name = "check" if legal["check"] else "call"
             return grpo.Decision(

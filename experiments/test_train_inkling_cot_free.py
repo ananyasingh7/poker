@@ -570,6 +570,26 @@ class TestClientVerification(unittest.TestCase):
             )
         self.assertIn("rank", str(ctx.exception))
 
+    def test_prompt_token_masking_and_causal_shift(self):
+        import tempfile as _tempfile
+        with _tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            dataset = tmp / "masked.jsonl"
+            # 6 tokens: prompt_len=4 => shifted input has len 5, first 3 targets masked to 0.0,
+            # last 2 assistant targets weighted by ev_advantage=2.5 (no BOS wraparound!).
+            dataset.write_text(
+                json.dumps({"tokens": [10, 11, 12, 13, 14, 15], "prompt_len": 4, "ev_advantage": 2.5}) + "\n",
+                encoding="utf-8",
+            )
+            service = FakeService()
+            kwargs = train_kwargs(dataset, tmp / "run", service, FakeClock([IN_WINDOW, IN_WINDOW]))
+            kwargs["batch_size"] = 1
+            run_training(**kwargs)
+            seen_datum = service.fb_batches[0][0]
+            self.assertEqual(seen_datum["tokens"], [10, 11, 12, 13, 14])
+            self.assertEqual(seen_datum["target_tokens"], [11, 12, 13, 14, 15])
+            self.assertEqual(seen_datum["weights"], [0.0, 0.0, 0.0, 2.5, 2.5])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,74 @@
+{
+  "base": {
+    "name": "Tinker Base Inkling-2-Mini (effort=0.3)",
+    "n": 40,
+    "errors": 7,
+    "action_type": 0.5,
+    "exact": 0.4,
+    "by_street": {
+      "preflop": [
+        10,
+        7,
+        6
+      ],
+      "flop": [
+        10,
+        6,
+        4
+      ],
+      "turn": [
+        10,
+        4,
+        4
+      ],
+      "river": [
+        10,
+        3,
+        2
+      ]
+    },
+    "pred_dist": {
+      "call": 18,
+      "raise_to": 10,
+      "check": 4,
+      "None": 7,
+      "fold": 1
+    }
+  },
+  "sft_v1": {
+    "name": "Tinker Canonical SFT v1 (effort=0.3)",
+    "n": 40,
+    "errors": 6,
+    "action_type": 0.55,
+    "exact": 0.5,
+    "by_street": {
+      "preflop": [
+        10,
+        9,
+        8
+      ],
+      "flop": [
+        10,
+        7,
+        6
+      ],
+      "turn": [
+        10,
+        3,
+        3
+      ],
+      "river": [
+        10,
+        3,
+        3
+      ]
+    },
+    "pred_dist": {
+      "call": 20,
+      "check": 7,
+      "raise_to": 5,
+      "None": 6,
+      "fold": 2
+    }
+  }
+}

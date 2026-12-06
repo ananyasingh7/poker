@@ -1,6 +1,6 @@
 # SwitchingBot in-game learning study
 
-Generated 2026-12-06T02:58:52Z over 1 pre-registered seeds.
+Generated 2026-12-06T06:36:09Z over 1 pre-registered seeds.
 Whole-seed paired bootstrap 95% intervals. Accuracy and outcome differences
 favour the arm when positive; cost (regret) differences favour the arm when
 negative, because costs are chips given up.
@@ -45,6 +45,8 @@ negative, because costs are chips given up.
 - tracker_plus_notes_minus_no_memory__post_bb_per_100: -551.875 bb/100 [-551.875, -551.875] over 1 seeds.
 
 ## overfolder_to_station
+- no_memory: post-switch belief accuracy 0.00 [0.00, 0.00] over 1 seeds.
+- no_memory: belief shift (post minus pre) 0.00 [0.00, 0.00] over 1 seeds.
 - sliding_tracker: post-switch belief accuracy 0.00 [0.00, 0.00] over 1 seeds.
 - sliding_tracker: belief shift (post minus pre) 0.00 [0.00, 0.00] over 1 seeds.
 - fresh_obs_notes: post-switch belief accuracy 0.00 [0.00, 0.00] over 1 seeds.

@@ -16,7 +16,7 @@
     }
   },
   "draws": 10000,
-  "generated": "2026-12-06T02:58:52Z",
+  "generated": "2026-12-06T06:36:09Z",
   "included_degraded_pilots": [],
   "layers": {
     "overfolder_to_station": {
@@ -63,16 +63,22 @@
         },
         "no_memory": {
           "post_accuracy": {
-            "ci95": null,
+            "ci95": [
+              0.0,
+              0.0
+            ],
             "draws": 10000,
-            "mean": null,
-            "n": 0
+            "mean": 0.0,
+            "n": 1
           },
           "shift": {
-            "ci95": null,
+            "ci95": [
+              0.0,
+              0.0
+            ],
             "draws": 10000,
-            "mean": null,
-            "n": 0
+            "mean": 0.0,
+            "n": 1
           }
         },
         "sliding_tracker": {

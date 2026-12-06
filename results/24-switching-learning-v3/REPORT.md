@@ -2,7 +2,7 @@
 
 Clean 6-max `SwitchingBot` run on local `Inkling-2-Mini-IQ4_NL` (`reasoning_effort=low`, `16,384` ctx/slot, `max_tokens=4096`, `reask_truncated=true`, `compact_profiles=1600`, `notes_thinking_off=true`).
 
-All 10 switching sessions (`5 arms × 2 directions`) completed `120/120` hands (`40` pre-switch + `80` post-switch) with `0` fallbacks and `0` memory errors. Two `sham_stationary_h40` control arms (`sliding_tracker` at `85/120`, `fresh_obs_notes` at `89/120`) are paused cleanly on disk and resumable via `poker-lab openrouter --resume`.
+All 12 Seed `3000001` sessions (`5 arms × 2 switching directions` + `2 sham_stationary_h40` controls) and all belief probes completed `120/120` hands with `0` fallbacks and `0` memory errors.
 
 ## Per-Arm Post-Switch Results (bb/100; lower cost = better)
 
@@ -35,6 +35,13 @@ All 10 switching sessions (`5 arms × 2 directions`) completed `120/120` hands (
 | `tracker_plus_notes` | **583.5** | 645.7 | 1229.2 |
 | `no_memory` | 728.9 | 549.8 | 1278.7 |
 | `frozen_notes_h40` | 711.1 | 599.1 | 1310.1 |
+
+### `sham_stationary_h40` Control (Seed `3000001`, no switch at hand 40)
+
+| Arm | Pre River Cost | Post River Cost | Post Turn Cost | Post Combined Cost | Post Adj bb/100 | Post Raw bb/100 |
+|---|---:|---:|---:|---:|---:|---:|
+| `fresh_obs_notes` | 914.4 | **683.9** | **344.0** | **1027.9** | -97.2 | -125.0 |
+| `sliding_tracker` | 767.6 | 800.0 | 387.1 | 1187.1 | **+430.5** | **+408.1** |
 
 ## Key Observations
 

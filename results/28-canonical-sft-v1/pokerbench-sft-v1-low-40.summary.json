@@ -1,0 +1,34 @@
+{
+  "action_type_accuracy": 0.4722222222222222,
+  "errors": 4,
+  "exact_accuracy": 0.4166666666666667,
+  "mean_latency_ms": 46616.045759305256,
+  "per_street": {
+    "flop": {
+      "action_type_accuracy": 0.5,
+      "exact_accuracy": 0.5,
+      "n": 10
+    },
+    "preflop": {
+      "action_type_accuracy": 0.6,
+      "exact_accuracy": 0.5,
+      "n": 10
+    },
+    "river": {
+      "action_type_accuracy": 0.375,
+      "exact_accuracy": 0.25,
+      "n": 8
+    },
+    "turn": {
+      "action_type_accuracy": 0.375,
+      "exact_accuracy": 0.375,
+      "n": 8
+    }
+  },
+  "scored": 36,
+  "sizing_mae": 6.0,
+  "sizing_n": 2,
+  "total": 40,
+  "total_completion_tokens": 38131,
+  "total_prompt_tokens": 54958
+}

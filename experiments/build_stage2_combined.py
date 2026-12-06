@@ -46,7 +46,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Sequence, Tuple
@@ -186,8 +188,14 @@ def default_tokenizer_factory(
             f"--tokenize requires the tinker_cookbook package; {exc}"
         ) from exc
     tokenizer = tokenizer_utils.get_tokenizer(tokenizer_model)
-    renderer = renderers.get_renderer("tml_v0", tokenizer, model_name=tokenizer_model)
+    try:
+        renderer = renderers.get_renderer("tml_v0", tokenizer, model_name=tokenizer_model)
+    except TypeError:
+        renderer = renderers.get_renderer("tml_v0", tokenizer)
     return renderer, tokenizer
+
+
+_THINK_SPLIT_RE = re.compile(r"^\s*<think>(.*?)</think>\s*(.*)$", re.DOTALL)
 
 
 def tokenize_examples(
@@ -195,15 +203,15 @@ def tokenize_examples(
     tokenizer_model: str = BASE_MODEL.split(":")[0],
     renderer_factory: Callable[[str], Tuple[Any, Any]] | None = None,
     weight_of: Callable[[Dict[str, Any]], float] | None = None,
+    effort: float | None = None,
+    native_thinking: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-    """Render each policy.v1 example into trainer-ready token rows.
+    """Render each policy.v1 / poker_action_v2 example into trainer-ready token rows.
 
-    The renderer's own per-token mask (assistant-only training, LAST_
-    ASSISTANT_MESSAGE) decides the ``weight`` vector semantics of the
-    underlying recipe; the Phase 2 trainer currently applies one scalar loss
-    weight per sequence, so the rendered tokens (never the mask) are the
-    training surface here and the per-example scalar ``weight`` stays 1.0
-    unless the caller overrides it.
+    Preserves the renderer's exact assistant-only ``loss_mask`` and per-example EV
+    ``weight``. When ``native_thinking=True``, splits assistant ``<think>...</think>``
+    blocks into native Inkling ``[{"type":"thinking"}, {"type":"text"}]`` content parts
+    so SFT matches Inkling-2-Mini's native ``<|content_thinking|>`` format.
     """
     if renderer_factory is None:
         renderer_factory = default_tokenizer_factory
@@ -212,16 +220,26 @@ def tokenize_examples(
             example.get("weight", example.get("ev_advantage", 1.0))
         )
     renderer, _tokenizer = renderer_factory(tokenizer_model)
+    supports_effort = (
+        effort is not None
+        and "effort" in inspect.signature(renderer.build_supervised_example).parameters
+    )
     rows: List[Dict[str, Any]] = []
     dropped: Dict[str, int] = {"over_max_length": 0, "render_error": 0}
     for example in examples:
         messages = [
-            _as_renderer_message(message) for message in example["messages"]
+            _as_renderer_message(message, native_thinking=native_thinking)
+            for message in example["messages"]
         ]
         try:
-            model_input, mask = renderer.build_supervised_example(
-                messages,
-            )
+            if supports_effort:
+                model_input, mask = renderer.build_supervised_example(
+                    messages, effort=float(effort)
+                )
+            else:
+                model_input, mask = renderer.build_supervised_example(
+                    messages,
+                )
             tokens = list(model_input.to_ints())
             loss_mask = (
                 [float(x) for x in mask.tolist()]
@@ -246,8 +264,23 @@ def tokenize_examples(
     return rows, dropped
 
 
-def _as_renderer_message(message: Any) -> Any:
-    return {"role": message["role"], "content": message["content"]}
+def _as_renderer_message(message: Any, *, native_thinking: bool = False) -> Any:
+    role = message["role"]
+    content = message["content"]
+    if native_thinking and role == "assistant" and isinstance(content, str):
+        m = _THINK_SPLIT_RE.match(content)
+        if m:
+            think_text = m.group(1).strip()
+            answer_text = m.group(2).strip()
+            if think_text and answer_text:
+                return {
+                    "role": role,
+                    "content": [
+                        {"type": "thinking", "thinking": think_text},
+                        {"type": "text", "text": answer_text},
+                    ],
+                }
+    return {"role": role, "content": content}
 
 
 def filter_token_rows(
@@ -328,6 +361,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TOKEN_MAX_LENGTH,
         help="Drop tokenized sequences longer than this (never truncate)",
     )
+    parser.add_argument(
+        "--effort",
+        type=float,
+        default=None,
+        help="Optional TmlV0Renderer reasoning effort in [0.0, 1.0) (e.g. 0.3 for low)",
+    )
+    parser.add_argument(
+        "--native-thinking",
+        action="store_true",
+        help="Render assistant <think>...</think> blocks as native Inkling <|content_thinking|> parts",
+    )
     return parser
 
 
@@ -354,7 +398,12 @@ def main(argv: List[str] | None = None) -> int:
     if args.tokenize:
         if not args.tokens_out:
             raise ValueError("--tokens-out is required with --tokenize")
-        rows, dropped = tokenize_examples(unique, tokenizer_model=args.tokenizer_model)
+        rows, dropped = tokenize_examples(
+            unique,
+            tokenizer_model=args.tokenizer_model,
+            effort=args.effort,
+            native_thinking=args.native_thinking,
+        )
         rows, over_length = filter_token_rows(rows, args.max_length)
         if not rows:
             raise ValueError(

@@ -386,6 +386,227 @@ class CanonicalSFTBuilderTests(unittest.TestCase):
             self.assertIn("hud_stats", obs3)
             self.assertIn("recent_20", obs3["hud_stats"][1])
 
+    def test_parallel_resume_deadline_and_recorded_optimal_reuse(self):
+        import datetime
+        import tempfile
+        import threading
+        import time
+
+        from experiments import build_fulltable_sft as sft
+
+        # 1. parse_stop_at rollover + min with max_minutes
+        base_dt = datetime.datetime(2026, 12, 5, 23, 30, 0)
+        base_ts = base_dt.timestamp()
+        d_next = sft.parse_stop_at("06:50", now=base_ts)
+        expected_next = datetime.datetime(2026, 12, 6, 6, 50, 0).timestamp()
+        self.assertEqual(d_next, expected_next)
+        d_capped = sft.parse_stop_at("06:50", max_minutes=30.0, now=base_ts)
+        self.assertEqual(d_capped, base_ts + 1800.0)
+
+        # 2. Stage 2A parallel workers + incremental resume skips both hits and misses
+        pb_rows = [
+            {
+                "instruction": (
+                    "You are a specialist in playing 6-handed No Limit Texas Holdem.\n"
+                    f"In this hand, your position is BTN, and your holding is [{c1} and {c2}].\n"
+                    "Before the flop, BTN raise 2.5 chips, BB call.\n"
+                    "The flop comes Two of Club, Seven of Diamond, Jack of Heart, then BB check.\n"
+                    "Now it is your turn to make a move.\n"
+                    "To remind you, the current pot size is 5.5 chips."
+                ),
+                "output": "check",
+            }
+            for c1, c2 in [
+                ("Ace of Spade", "King of Spade"),
+                ("Queen of Heart", "Ten of Club"),
+                ("Nine of Spade", "Eight of Spade"),
+                ("Six of Diamond", "Five of Diamond"),
+            ]
+        ]
+
+        seen_calls: list[str] = []
+        call_lock = threading.Lock()
+
+        def flaky_teacher(sys_prompt, user_json, legal, action, amount):
+            with call_lock:
+                seen_calls.append(user_json)
+                idx = len(seen_calls)
+            # First two succeed, third misses
+            if idx == 3:
+                return None
+            return f"Worker evaluated {action} cleanly on call {idx}."
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "stage2a.jsonl"
+            ex1, st1 = sft.build_canonical_stage2a_examples(
+                pb_rows,
+                teacher_fn=flaky_teacher,
+                max_class_share=1.0,
+                workers=2,
+                out_path=out_path,
+                resume=False,
+                max_teacher_spots=3,
+            )
+            self.assertEqual(st1["total"], 2)
+            self.assertEqual(st1["rejected"].get("rejection_sampled_miss"), 1)
+            self.assertEqual(len(seen_calls), 3)
+
+            # Resume should only call teacher on the 4th (unattempted) row!
+            ex2, st2 = sft.build_canonical_stage2a_examples(
+                pb_rows,
+                teacher_fn=lambda *a: "Resumed fourth row.",
+                max_class_share=1.0,
+                workers=2,
+                out_path=out_path,
+                resume=True,
+            )
+            self.assertEqual(st2["total"], 3)
+            self.assertEqual(st2["new_this_run"], 1)
+            self.assertEqual(len(out_path.read_text().splitlines()), 3)
+
+            # Already-expired deadline stops immediately with 0 new calls
+            deadline_calls = 0
+
+            def should_not_run(*_a):
+                nonlocal deadline_calls
+                deadline_calls += 1
+                return "nope"
+
+            out_dead = Path(tmp) / "stage2a_dead.jsonl"
+            ex_d, st_d = sft.build_canonical_stage2a_examples(
+                pb_rows,
+                teacher_fn=should_not_run,
+                max_class_share=1.0,
+                workers=2,
+                deadline_epoch=time.time() - 5.0,
+                out_path=out_dead,
+            )
+            self.assertEqual(deadline_calls, 0)
+            self.assertEqual(st_d["total"], 0)
+            self.assertTrue(st_d["stopped_by_deadline"])
+
+        # 3. Stage 2B recorded_optimal reuse + EV-regret priority order on a real v3 run dir
+        v3_run = ROOT / "runs/switching-learning/v3/station_to_overfolder/tracker_plus_notes/seed-3000001"
+        if v3_run.is_dir():
+            visited_losses: list[float] = []
+
+            def recording_teacher(sys_prompt, user_json, legal, action, amount):
+                visited_losses.append(1.0)
+                return f"Corrected to {action} ({amount})."
+
+            ex_v3, st_v3 = sft.build_canonical_stage2b_from_run_dirs(
+                [v3_run],
+                teacher_fn=recording_teacher,
+                require_graded=True,
+                reuse_optimal_traces=True,
+                prioritize_by_ev=True,
+                max_teacher_spots=5,
+                max_class_share=1.0,
+                workers=1,
+            )
+            # Free recorded optimal traces harvested with 0 teacher calls, plus 5 highest-EV mistakes!
+            self.assertGreater(st_v3["reused_optimal_this_run"], 15)
+            self.assertEqual(st_v3["rejection_sampled_this_run"], 5)
+            self.assertEqual(len(visited_losses), 5)
+            sampled = [e for e in ex_v3 if e["meta"]["cot_source"] == "rejection_sampled"]
+            regrets = [e["meta"]["regret_bb"] for e in sampled]
+            self.assertEqual(regrets, sorted(regrets, reverse=True))
+            self.assertGreater(regrets[0], 20.0)
+
+    def test_tinker_free_teacher_guards_and_batched_sampling(self):
+        import datetime
+        from types import SimpleNamespace
+
+        from experiments import build_fulltable_sft as sft
+
+        # 1. Refuses any non-:free model immediately
+        with self.assertRaises(RuntimeError):
+            sft.make_tinker_free_rejection_teacher(
+                "thinkingmachines/Inkling-2-Mini",
+                clock=lambda: datetime.datetime(2026, 12, 6, 1, 0, 0),
+            )
+
+        # 2. Refuses starting outside 23:30-05:30 window
+        with self.assertRaises(RuntimeError):
+            sft.make_tinker_free_rejection_teacher(
+                "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+                clock=lambda: datetime.datetime(2026, 12, 5, 22, 0, 0),
+            )
+
+        # 3. Batched num_samples=3 picks matching sample & extracts thinking trace
+        class FakeRenderer:
+            def get_stop_sequences(self):
+                return [200006]
+
+            def build_generation_prompt(self, messages, effort=0.3):
+                self.last_effort = effort
+                return messages
+
+            def parse_response(self, tokens):
+                if tokens == [1]:
+                    return (
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "thinking", "thinking": "Check is too passive."},
+                                {"type": "text", "text": '{"action":"check","amount":null}'},
+                            ],
+                        },
+                        "stop_sequence",
+                    )
+                return (
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "Top set vs station: value bet 20."},
+                            {"type": "text", "text": '{"action":"raise_to","amount":20}'},
+                        ],
+                    },
+                    "stop_sequence",
+                )
+
+        sample_calls = []
+
+        class FakeSampler:
+            def sample(self, *, prompt, num_samples, sampling_params):
+                sample_calls.append((num_samples, sampling_params))
+                return SimpleNamespace(
+                    sequences=[
+                        SimpleNamespace(tokens=[1]),
+                        SimpleNamespace(tokens=[2]),
+                    ]
+                )
+
+        class FakeService:
+            def create_sampling_client(self, *, base_model):
+                self.base_model = base_model
+                return FakeSampler()
+
+        current_time = [datetime.datetime(2026, 12, 6, 0, 15, 0)]
+        ren = FakeRenderer()
+        svc = FakeService()
+        teacher = sft.make_tinker_free_rejection_teacher(
+            "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+            attempts=3,
+            temperature=0.6,
+            effort=0.3,
+            service_client=svc,
+            tokenizer=object(),
+            renderer=ren,
+            sdk=SimpleNamespace(),
+            clock=lambda: current_time[0],
+        )
+        legal = {"can_check": True, "can_fold": False, "call_amount": None, "min_raise_to": 4, "max_raise_to": 100}
+        trace = teacher("sys", "{}", legal, "raise_to", 20)
+        self.assertEqual(trace, "Top set vs station: value bet 20.")
+        self.assertEqual(ren.last_effort, 0.3)
+        self.assertEqual(sample_calls[0][0], 3)
+
+        # 4. Once clock crosses 05:30, teacher returns None with 0 additional API calls
+        current_time[0] = datetime.datetime(2026, 12, 6, 5, 31, 0)
+        self.assertIsNone(teacher("sys", "{}", legal, "raise_to", 20))
+        self.assertEqual(len(sample_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

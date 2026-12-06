@@ -33,6 +33,7 @@ explicitly-free model ``thinkingmachines/Inkling-2-Mini:peft:65536:free`` ONLY:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import fcntl
 import inspect
 import json
@@ -101,10 +102,12 @@ DEFAULT_GROUP_SIZE = 4
 DEFAULT_HANDS = 20
 DEFAULT_SEATS = 2
 DEFAULT_SEED = 2_600_001
-DEFAULT_MAX_TOKENS = 384
+DEFAULT_MAX_TOKENS = 2048
 DEFAULT_TEMPERATURE = 1.0
 DEFAULT_MAX_EXTERNAL_CHECKPOINTS = 3
 DEFAULT_INVALID_DECISION_ADV_PENALTY = 1.0
+DEFAULT_EFFORT = 0.2
+DEFAULT_ADV_CLIP = 2.0
 
 POLICY_SCHEMA = cs.SCHEMA_VERSION
 LEGACY_POLICY_SCHEMA = "policy.v1"
@@ -244,6 +247,7 @@ def group_decision_datums(
     kl: float,
     *,
     invalid_adv_penalty: float = DEFAULT_INVALID_DECISION_ADV_PENALTY,
+    adv_clip: float | None = DEFAULT_ADV_CLIP,
 ) -> tuple[list[dict[str, list[int] | list[float]]], list[float]]:
     """Street-level credit assignment across identical-deal GRPO peers.
 
@@ -283,6 +287,8 @@ def group_decision_datums(
                 eff_adv = graded_adv_map[(p_idx, d_idx)]
             else:
                 eff_adv = early_advs[p_idx]
+            if adv_clip is not None and adv_clip > 0.0:
+                eff_adv = max(-float(adv_clip), min(float(adv_clip), eff_adv))
             payloads.append(
                 datum(dec, eff_adv, kl, invalid_adv_penalty=invalid_adv_penalty)
             )
@@ -997,6 +1003,7 @@ class TinkerBackend:
         learning_rate: float = DEFAULT_LEARNING_RATE,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = DEFAULT_TEMPERATURE,
+        effort: float = DEFAULT_EFFORT,
     ):
         require_free_tinker_model(model)
         if model != BASE_MODEL:
@@ -1014,6 +1021,7 @@ class TinkerBackend:
         self.learning_rate = learning_rate
         self.max_tokens = max_tokens
         self.temperature = temperature
+        self.effort = float(effort)
         self.client: Any = None
         self.reference: Any = None
         self.tokenizer: Any = None
@@ -1100,17 +1108,25 @@ class TinkerBackend:
 
             self.renderer = renderers.get_renderer("tml_v0", self.tokenizer)
 
-        user = [{"role": "user", "content": "hello"}]
-        example = user + [{"role": "assistant", "content": "hello"}]
-        full = self.renderer.build_supervised_examples(example)[0][0].to_ints()
-        offset = self.renderer.build_generation_prompt(user).length
-        self.header = list(full[offset : offset + 2])
-        if self.tokenizer.decode(self.header) != "<|message_model|><|content_text|>":
-            raise RuntimeError("Unexpected Inkling answer header")
-        end = next(
-            t for t in reversed(full) if self.tokenizer.decode([t]) == "<|end_message|>"
+        self._native_thinking = (
+            "effort" in inspect.signature(self.renderer.build_generation_prompt).parameters
+            and hasattr(self.renderer, "parse_response")
         )
-        self.stops = list(dict.fromkeys([end, *self.renderer.get_stop_sequences()]))
+        if self._native_thinking:
+            self.header = []
+            self.stops = list(self.renderer.get_stop_sequences())
+        else:
+            user = [{"role": "user", "content": "hello"}]
+            example = user + [{"role": "assistant", "content": "hello"}]
+            full = self.renderer.build_supervised_examples(example)[0][0].to_ints()
+            offset = self.renderer.build_generation_prompt(user).length
+            self.header = list(full[offset : offset + 2])
+            if self.tokenizer.decode(self.header) != "<|message_model|><|content_text|>":
+                raise RuntimeError("Unexpected Inkling answer header")
+            end = next(
+                t for t in reversed(full) if self.tokenizer.decode([t]) == "<|end_message|>"
+            )
+            self.stops = list(dict.fromkeys([end, *self.renderer.get_stop_sequences()]))
 
     def _make_sampler_fn(
         self, sampler: Any, guard: Callable[[], None]
@@ -1120,7 +1136,12 @@ class TinkerBackend:
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user_content},
             ]
-            prompt = self.renderer.build_generation_prompt(messages).to_ints() + self.header
+            if self._native_thinking:
+                prompt = self.renderer.build_generation_prompt(
+                    messages, effort=self.effort
+                ).to_ints()
+            else:
+                prompt = self.renderer.build_generation_prompt(messages).to_ints() + self.header
             if self.sdk is not None and hasattr(self.sdk, "SamplingParams"):
                 params = self.sdk.SamplingParams(
                     max_tokens=self.max_tokens,
@@ -1152,7 +1173,29 @@ class TinkerBackend:
                     self.reference.compute_logprobs(self._model_input(prompt + tokens))
                 )
                 ref = [float(x) for x in probs[len(prompt) :]]
-            text = self.tokenizer.decode(visible) if seq.stop_reason == "stop" else ""
+            if seq.stop_reason != "stop":
+                text = ""
+            elif self._native_thinking:
+                parsed_msg, _term = self.renderer.parse_response(tokens)
+                content = parsed_msg.get("content") if isinstance(parsed_msg, dict) else ""
+                if isinstance(content, list):
+                    think_parts = [
+                        str(p.get("thinking") or "")
+                        for p in content
+                        if isinstance(p, dict) and p.get("type") == "thinking"
+                    ]
+                    text_parts = [
+                        str(p.get("text") or "")
+                        for p in content
+                        if isinstance(p, dict) and p.get("type") == "text"
+                    ]
+                    t_str = "\n".join(p for p in think_parts if p).strip()
+                    a_str = "\n".join(p for p in text_parts if p).strip()
+                    text = f"<think>{t_str}</think>\n{a_str}" if t_str else a_str
+                else:
+                    text = str(content or "")
+            else:
+                text = self.tokenizer.decode(visible)
             return Decision(
                 text=text,
                 prompt=list(prompt),
@@ -1388,6 +1431,8 @@ def run_training(
     temperature: float = DEFAULT_TEMPERATURE,
     max_external_checkpoints: int = DEFAULT_MAX_EXTERNAL_CHECKPOINTS,
     sft_run: Path | str | None = None,
+    graded_only: bool = False,
+    parallel_rollouts: bool | None = None,
 ) -> dict[str, Any]:
     """Run or resume Stage 2C GRPO training inside the 23:30-05:30 window."""
     # Resolve the clock at call time so module-level patches (and tests) take effect.
@@ -1538,11 +1583,17 @@ def run_training(
 
             _open_backend(service, state["weights"] or parent, parent, guard)
 
+            active_pool = ("varied", "switching", "adaptive") if graded_only else POOL
+            use_parallel = (
+                (rollout_runner is rust_rollout and group_size > 1)
+                if parallel_rollouts is None
+                else bool(parallel_rollouts and group_size > 1)
+            )
             while state["step"] < iterations:
                 guard()
                 step = int(state["step"])
                 rng = random.Random(f"{seed}/{step}")
-                opponent = pfsp(state["pool"], rng, POOL)
+                opponent = pfsp(state["pool"], rng, active_pool)
                 deal = draw_deal_seed(rng)
                 policy = service.policy(guard)
 
@@ -1557,24 +1608,45 @@ def run_training(
                     else:
                         opp_policy = policy
 
-                group: list[list[Hand]] = []
-                for _ in range(group_size):
-                    guard()
-                    rollout_rng = random.Random(rng.getrandbits(64))
-                    trajectory = _invoke_rollout(
-                        rollout_runner,
-                        policy,
-                        opponent,
-                        deal,
-                        hands,
-                        rollout_rng,
-                        guard,
-                        opponent_policy=opp_policy,
-                        seats=seats,
-                    )
-                    if len(trajectory) != hands:
-                        raise ValueError("Incomplete trajectory")
-                    group.append(trajectory)
+                rollout_seeds = [rng.getrandbits(64) for _ in range(group_size)]
+                if use_parallel:
+                    def _run_traj(rseed: int) -> list[Hand]:
+                        guard()
+                        traj = _invoke_rollout(
+                            rollout_runner,
+                            policy,
+                            opponent,
+                            deal,
+                            hands,
+                            random.Random(rseed),
+                            guard,
+                            opponent_policy=opp_policy,
+                            seats=seats,
+                        )
+                        if len(traj) != hands:
+                            raise ValueError("Incomplete trajectory")
+                        return traj
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=group_size) as pool:
+                        group = list(pool.map(_run_traj, rollout_seeds))
+                else:
+                    group = []
+                    for rseed in rollout_seeds:
+                        guard()
+                        trajectory = _invoke_rollout(
+                            rollout_runner,
+                            policy,
+                            opponent,
+                            deal,
+                            hands,
+                            random.Random(rseed),
+                            guard,
+                            opponent_policy=opp_policy,
+                            seats=seats,
+                        )
+                        if len(trajectory) != hands:
+                            raise ValueError("Incomplete trajectory")
+                        group.append(trajectory)
 
                 payloads: list[dict[str, Any]] = []
                 rewards: list[float] = []
@@ -1691,6 +1763,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--kl", type=float, default=DEFAULT_KL_COEF)
     parser.add_argument("--learning-rate", type=float, default=DEFAULT_LEARNING_RATE)
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    parser.add_argument("--graded-only", action="store_true", help="Train on graded opponent pools only (varied, switching, adaptive)")
     parser.add_argument(
         "--max-external-checkpoints",
         type=int,
@@ -1708,6 +1782,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=args.seed,
             kl=args.kl,
             learning_rate=args.learning_rate,
+            max_tokens=args.max_tokens,
+            graded_only=args.graded_only,
             max_external_checkpoints=args.max_external_checkpoints,
         )
     except (RuntimeError, ValueError) as exc:

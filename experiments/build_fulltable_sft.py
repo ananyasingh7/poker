@@ -62,13 +62,17 @@ CLI::
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import datetime
 import gzip
 import itertools
 import json
 import re
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 # Reuse the existing PokerBench parsing helpers. Works both as a package module
 # and as a plain-file module load (the test suite loads it via spec_from_file).
@@ -102,11 +106,25 @@ except ImportError:  # pragma: no cover - exercised via spec_from_file_location
 
 try:
     from . import canonical_schema as cs  # type: ignore
-    from .training_guard import require_local_endpoint  # type: ignore
+    from .training_guard import (  # type: ignore
+        HARD_MAX_USD,
+        in_training_window,
+        require_free_tinker_model,
+        require_local_endpoint,
+        require_training_window,
+        require_zero_cost,
+    )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import canonical_schema as cs  # noqa: E402
-    from training_guard import require_local_endpoint  # noqa: E402
+    from training_guard import (  # noqa: E402
+        HARD_MAX_USD,
+        in_training_window,
+        require_free_tinker_model,
+        require_local_endpoint,
+        require_training_window,
+        require_zero_cost,
+    )
 
 __all__ = [
     "POLICY_SCHEMA",
@@ -2040,6 +2058,433 @@ def ev_regret_weight(
     return round(max(float(min_weight), min(float(max_weight), val)), 4)
 
 
+def parse_stop_at(
+    stop_at: str | None = None,
+    max_minutes: float | None = None,
+    *,
+    now: float | None = None,
+) -> float | None:
+    """Compute a Unix deadline epoch from ``HH:MM`` local wall-clock and/or ``max_minutes``.
+
+    When ``stop_at`` is ``"HH:MM"``, resolves to the next occurrence of that local
+    time after ``now`` (today if still ahead, otherwise tomorrow). When both
+    ``stop_at`` and ``max_minutes`` are given, returns the earlier deadline.
+    """
+    now_ts = time.time() if now is None else float(now)
+    deadlines: list[float] = []
+    if max_minutes is not None:
+        if float(max_minutes) <= 0:
+            raise ValueError(f"max_minutes must be > 0, got {max_minutes}")
+        deadlines.append(now_ts + float(max_minutes) * 60.0)
+    if stop_at:
+        raw = stop_at.strip()
+        if re.fullmatch(r"\d{1,2}:\d{2}", raw):
+            hh, mm = (int(part) for part in raw.split(":"))
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                raise ValueError(f"Invalid --stop-at time {stop_at!r}")
+            now_dt = datetime.datetime.fromtimestamp(now_ts)
+            target = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if target.timestamp() <= now_ts:
+                target += datetime.timedelta(days=1)
+            deadlines.append(target.timestamp())
+        else:
+            dt = datetime.datetime.fromisoformat(raw)
+            deadlines.append(dt.timestamp())
+    return min(deadlines) if deadlines else None
+
+
+def _attempted_state_path(out_path: Path) -> Path:
+    return Path(f"{out_path}.attempted.jsonl")
+
+
+def _load_resume_state(out_path: Path) -> tuple[list[dict[str, Any]], set[str]]:
+    """Load already-accepted examples and all attempted prompt hashes for ``--resume``."""
+    existing: list[dict[str, Any]] = []
+    attempted: set[str] = set()
+    if out_path.is_file():
+        for line in out_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict):
+                existing.append(row)
+                sha = (row.get("meta") or {}).get("prompt_sha256")
+                if isinstance(sha, str) and sha:
+                    attempted.add(sha)
+    state_path = _attempted_state_path(out_path)
+    if state_path.is_file():
+        for line in state_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            sha = row.get("prompt_sha256") if isinstance(row, dict) else None
+            if isinstance(sha, str) and sha:
+                attempted.add(sha)
+    return existing, attempted
+
+
+class _IncrementalSftWriter:
+    """Thread-safe incremental writer for accepted SFT rows and attempted hashes."""
+
+    def __init__(self, out_path: Path, *, append: bool) -> None:
+        self.out_path = out_path
+        self.state_path = _attempted_state_path(out_path)
+        self.out_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        mode = "a" if append else "w"
+        self._out_fh = self.out_path.open(mode, encoding="utf-8")
+        self._state_fh = self.state_path.open(mode, encoding="utf-8")
+
+    def write_example(self, example: dict[str, Any]) -> None:
+        sha = (example.get("meta") or {}).get("prompt_sha256", "")
+        with self._lock:
+            self._out_fh.write(json.dumps(example, sort_keys=True) + "\n")
+            self._out_fh.flush()
+            if sha:
+                self._state_fh.write(
+                    json.dumps({"prompt_sha256": sha, "status": "accepted"}, sort_keys=True)
+                    + "\n"
+                )
+                self._state_fh.flush()
+
+    def record_miss(self, prompt_sha256: str) -> None:
+        with self._lock:
+            self._state_fh.write(
+                json.dumps({"prompt_sha256": prompt_sha256, "status": "miss"}, sort_keys=True)
+                + "\n"
+            )
+            self._state_fh.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            self._out_fh.close()
+            self._state_fh.close()
+
+    def __enter__(self) -> "_IncrementalSftWriter":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+def _deadline_reached(deadline_epoch: float | None) -> bool:
+    return deadline_epoch is not None and time.time() >= deadline_epoch
+
+
+def _canonical_action_matches(
+    pred_action: str,
+    pred_amount: int | None,
+    target_action: str,
+    target_amount: int | None,
+    *,
+    sizing_rel_tol: float = 0.0,
+) -> bool:
+    if pred_action != target_action:
+        return False
+    if target_action != "raise_to":
+        return True
+    if pred_amount is None or target_amount is None:
+        return False
+    if pred_amount == target_amount:
+        return True
+    if sizing_rel_tol > 0.0 and target_amount > 0:
+        return abs(pred_amount - target_amount) / float(target_amount) <= sizing_rel_tol
+    return False
+
+
+def _extract_tinker_thinking_and_text(parsed_message: Any) -> tuple[str, str]:
+    """Extract ``(thinking, text)`` from a ``TmlV0Renderer.parse_response`` Message."""
+    content = parsed_message.get("content") if isinstance(parsed_message, dict) else getattr(parsed_message, "content", "")
+    if isinstance(content, str):
+        return "", content
+    if isinstance(content, list):
+        thinking_parts: list[str] = []
+        text_parts: list[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype == "thinking":
+                thinking_parts.append(str(part.get("thinking") or ""))
+            elif ptype == "text":
+                text_parts.append(str(part.get("text") or ""))
+        return "\n".join(p for p in thinking_parts if p).strip(), "\n".join(p for p in text_parts if p).strip()
+    return "", str(content or "")
+
+
+def make_tinker_free_rejection_teacher(
+    model: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+    *,
+    attempts: int = 4,
+    temperature: float = 0.6,
+    max_tokens: int = 2048,
+    effort: float = 0.3,
+    sizing_rel_tol: float = 0.0,
+    deadline_epoch: float | None = None,
+    enforce_window: bool = True,
+    service_client: Any = None,
+    tokenizer: Any = None,
+    renderer: Any = None,
+    sdk: Any = None,
+    clock: Callable[[], datetime.datetime] = datetime.datetime.now,
+) -> Any:
+    """Build a strictly ``$0`` Tinker ``:free`` STaR rejection-sampling teacher.
+
+    Hard operational fences (enforced at startup AND before every sample call):
+    - ``require_free_tinker_model(model)`` — refuses any non-``:free`` model.
+    - ``require_zero_cost(0.0, HARD_MAX_USD)`` — zero spend ceiling.
+    - ``in_training_window()`` — refuses sampling outside ``23:30–05:30`` local
+      when ``enforce_window=True``.
+
+    Uses Tinker's batched ``sampler.sample(prompt=..., num_samples=attempts)`` so all
+    rejection-sampling candidates share the prompt KV cache in a single GPU call.
+    """
+    validated_model = require_free_tinker_model(model)
+    require_zero_cost(0.0, HARD_MAX_USD)
+    if enforce_window:
+        require_training_window(clock())
+
+    if sdk is None:  # pragma: no cover - live tinker import
+        import tinker as _tinker
+
+        sdk = _tinker
+    if service_client is None:  # pragma: no cover - live tinker client
+        service_client = sdk.ServiceClient()
+    sampler_raw = service_client.create_sampling_client(base_model=validated_model)
+    sampler = sampler_raw.result() if hasattr(sampler_raw, "result") else sampler_raw
+
+    if tokenizer is None:  # pragma: no cover - live tinker_cookbook import
+        from tinker_cookbook import tokenizer_utils
+
+        tokenizer = tokenizer_utils.get_tokenizer(validated_model)
+    if renderer is None:  # pragma: no cover - live tinker_cookbook import
+        from tinker_cookbook import renderers
+
+        renderer = renderers.get_renderer("tml_v0", tokenizer)
+
+    stops = list(renderer.get_stop_sequences())
+    n_samples = max(1, int(attempts))
+
+    def _teacher(
+        system_prompt: str,
+        user_obs_json: str,
+        legal: dict[str, Any],
+        target_action: str,
+        target_amount: int | None,
+    ) -> str | None:
+        require_free_tinker_model(validated_model)
+        require_zero_cost(0.0, HARD_MAX_USD)
+        if _deadline_reached(deadline_epoch):
+            return None
+        if enforce_window and not in_training_window(clock()):
+            return None
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_obs_json},
+        ]
+        prompt = renderer.build_generation_prompt(messages, effort=float(effort))
+        if hasattr(sdk, "SamplingParams"):
+            params = sdk.SamplingParams(
+                max_tokens=int(max_tokens),
+                temperature=float(temperature),
+                stop=stops,
+            )
+        else:
+            params = {
+                "max_tokens": int(max_tokens),
+                "temperature": float(temperature),
+                "stop": list(stops),
+            }
+        try:
+            future = sampler.sample(
+                prompt=prompt,
+                num_samples=n_samples,
+                sampling_params=params,
+            )
+            result = future.result() if hasattr(future, "result") else future
+        except Exception:
+            return None
+
+        sequences = getattr(result, "sequences", None) or []
+        for seq in sequences:
+            tokens = list(getattr(seq, "tokens", []) or [])
+            if not tokens:
+                continue
+            parsed_msg, _term = renderer.parse_response(tokens)
+            thinking, text = _extract_tinker_thinking_and_text(parsed_msg)
+            try:
+                parsed = cs.parse_canonical_action(
+                    text, legal=legal, reasoning_content=thinking
+                )
+            except ValueError:
+                continue
+            trace = parsed["thinking"].strip()
+            if not trace:
+                continue
+            if _canonical_action_matches(
+                parsed["action"],
+                parsed["amount"],
+                target_action,
+                target_amount,
+                sizing_rel_tol=sizing_rel_tol,
+            ):
+                return trace
+        return None
+
+    return _teacher
+
+
+_RATIONALIZATION_LEAK_RE = re.compile(
+    r"\b(?:hint|solver|gto\s+solution|ground[\s_-]*truth|oracle|cheat[\s_-]*sheet|"
+    r"told\s+(?:me|to|that)|given\s+(?:the\s+)?(?:answer|action|label)|"
+    r"instructed\s+to|target\s+action|correct\s+action\s+is\s+given|user\s+hint|"
+    r"optimal\s+action\s+is\s+provided|as\s+requested)\b",
+    re.IGNORECASE,
+)
+
+
+def make_tinker_free_rationalization_teacher(
+    model: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+    *,
+    attempts: int = 4,
+    temperature: float = 0.6,
+    max_tokens: int = 2048,
+    effort: float = 0.3,
+    sizing_rel_tol: float = 0.15,
+    deadline_epoch: float | None = None,
+    enforce_window: bool = True,
+    service_client: Any = None,
+    tokenizer: Any = None,
+    renderer: Any = None,
+    sdk: Any = None,
+    clock: Callable[[], datetime.datetime] = datetime.datetime.now,
+) -> Any:
+    """STaR Rationalization teacher (Zelikman et al., 2022) on strictly ``$0`` Tinker ``:free``.
+
+    Used ONLY for high-EV-regret spots where unguided rejection sampling missed.
+    Passes a separate rationalization prompt naming the target action so the model
+    derives genuine in-distribution poker reasoning from visible cards/pricing/HUD/notes,
+    then strictly rejects any trace that mentions hints/solvers/oracles or fails to
+    produce the exact legal canonical JSON action. The saved SFT row uses the CLEAN
+    unhinted canonical observation prompt.
+    """
+    validated_model = require_free_tinker_model(model)
+    require_zero_cost(0.0, HARD_MAX_USD)
+    if enforce_window:
+        require_training_window(clock())
+
+    if sdk is None:  # pragma: no cover - live tinker import
+        import tinker as _tinker
+
+        sdk = _tinker
+    if service_client is None:  # pragma: no cover - live tinker client
+        service_client = sdk.ServiceClient()
+    sampler_raw = service_client.create_sampling_client(base_model=validated_model)
+    sampler = sampler_raw.result() if hasattr(sampler_raw, "result") else sampler_raw
+
+    if tokenizer is None:  # pragma: no cover - live tinker_cookbook import
+        from tinker_cookbook import tokenizer_utils
+
+        tokenizer = tokenizer_utils.get_tokenizer(validated_model)
+    if renderer is None:  # pragma: no cover - live tinker_cookbook import
+        from tinker_cookbook import renderers
+
+        renderer = renderers.get_renderer("tml_v0", tokenizer)
+
+    stops = list(renderer.get_stop_sequences())
+    n_samples = max(1, int(attempts))
+
+    def _teacher(
+        system_prompt: str,
+        user_obs_json: str,
+        legal: dict[str, Any],
+        target_action: str,
+        target_amount: int | None,
+    ) -> str | None:
+        require_free_tinker_model(validated_model)
+        require_zero_cost(0.0, HARD_MAX_USD)
+        if _deadline_reached(deadline_epoch):
+            return None
+        if enforce_window and not in_training_window(clock()):
+            return None
+
+        target_json = cs.format_action_json(target_action, target_amount)
+        rat_system = (
+            system_prompt
+            + "\n\nFor this training exercise, think carefully about why the best play in this spot is "
+            + target_json
+            + " using ONLY the visible cards, hand strength, blockers, pot odds, stack depth, HUD stats, and notes. "
+            + "Reason naturally in first person as a poker player deciding this play from scratch. "
+            + "NEVER mention any hint, exercise, solver, or that an action was provided. "
+            + "End with the exact JSON "
+            + target_json
+            + "."
+        )
+        messages = [
+            {"role": "system", "content": rat_system},
+            {"role": "user", "content": user_obs_json},
+        ]
+        prompt = renderer.build_generation_prompt(messages, effort=float(effort))
+        if hasattr(sdk, "SamplingParams"):
+            params = sdk.SamplingParams(
+                max_tokens=int(max_tokens),
+                temperature=float(temperature),
+                stop=stops,
+            )
+        else:
+            params = {
+                "max_tokens": int(max_tokens),
+                "temperature": float(temperature),
+                "stop": list(stops),
+            }
+        try:
+            future = sampler.sample(
+                prompt=prompt,
+                num_samples=n_samples,
+                sampling_params=params,
+            )
+            result = future.result() if hasattr(future, "result") else future
+        except Exception:
+            return None
+
+        sequences = getattr(result, "sequences", None) or []
+        for seq in sequences:
+            tokens = list(getattr(seq, "tokens", []) or [])
+            if not tokens:
+                continue
+            parsed_msg, _term = renderer.parse_response(tokens)
+            thinking, text = _extract_tinker_thinking_and_text(parsed_msg)
+            try:
+                parsed = cs.parse_canonical_action(
+                    text, legal=legal, reasoning_content=thinking
+                )
+            except ValueError:
+                continue
+            trace = parsed["thinking"].strip()
+            if not trace or len(trace) < 40:
+                continue
+            if _RATIONALIZATION_LEAK_RE.search(trace):
+                continue
+            if _canonical_action_matches(
+                parsed["action"],
+                parsed["amount"],
+                target_action,
+                target_amount,
+                sizing_rel_tol=sizing_rel_tol,
+            ):
+                return trace
+        return None
+
+    return _teacher
+
+
 def make_local_rejection_teacher(
     endpoint: str,
     model: str,
@@ -2050,13 +2495,15 @@ def make_local_rejection_teacher(
     reasoning_effort: str = "low",
     sizing_rel_tol: float = 0.0,
     timeout: float = 120.0,
+    deadline_epoch: float | None = None,
 ) -> Any:
     """Build a strictly local rejection-sampling teacher (STaR/RFT) for real ``<think>`` traces.
 
     Calls ``endpoint`` (validated loopback-only via ``require_local_endpoint``)
     on the exact canonical ``[system, user]`` prompt up to ``attempts`` times.
     Returns the first real ``<think>`` trace whose parsed canonical action matches
-    ``(target_action, target_amount)`` — or ``None`` if no attempt matched.
+    ``(target_action, target_amount)`` — or ``None`` if no attempt matched or
+    ``deadline_epoch`` was reached.
     """
     import urllib.request
 
@@ -2091,6 +2538,14 @@ def make_local_rejection_teacher(
     ) -> str | None:
         require_local_endpoint(base)
         for attempt in range(max(1, int(attempts))):
+            if _deadline_reached(deadline_epoch):
+                return None
+            req_timeout = float(timeout)
+            if deadline_epoch is not None:
+                remaining = deadline_epoch - time.time()
+                if remaining <= 2.0:
+                    return None
+                req_timeout = min(req_timeout, max(5.0, remaining))
             temp = 0.0 if attempt == 0 else float(temperature)
             payload: dict[str, Any] = {
                 "model": model,
@@ -2113,7 +2568,7 @@ def make_local_rejection_teacher(
                 method="POST",
             )
             try:
-                with opener.open(req, timeout=float(timeout)) as resp:
+                with opener.open(req, timeout=req_timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
             except Exception:
                 continue
@@ -2135,6 +2590,117 @@ def make_local_rejection_teacher(
         return None
 
     return _teacher
+
+
+def _run_teacher_candidates(
+    candidates: Sequence[dict[str, Any]],
+    *,
+    teacher_fn: Any,
+    build_row_fn: Callable[[dict[str, Any], str], dict[str, Any]],
+    workers: int = 1,
+    deadline_epoch: float | None = None,
+    writer: _IncrementalSftWriter | None = None,
+    max_teacher_spots: int | None = None,
+    label: str = "canonical-sft",
+    verbose: bool = False,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Run ``teacher_fn`` across ``candidates`` sequentially or across ``workers`` threads.
+
+    Submits at most ``workers`` in-flight calls at a time so hitting
+    ``deadline_epoch`` stops submitting new work immediately. Returns
+    ``(accepted_examples, miss_count, stopped_by_deadline)``.
+    """
+    selected = list(candidates)
+    if max_teacher_spots is not None:
+        selected = selected[: max(0, int(max_teacher_spots))]
+    if not selected:
+        return [], 0, False
+
+    accepted: list[dict[str, Any]] = []
+    misses = 0
+    stopped_by_deadline = False
+    started_at = time.time()
+    n_workers = max(1, int(workers))
+
+    def _eval_one(cand: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        trace = teacher_fn(
+            cand["system_prompt"],
+            cand["user_json"],
+            cand["obs"]["legal"],
+            cand["action"],
+            cand["amount"],
+        )
+        clean = str(trace).strip() if trace else ""
+        return cand, (clean or None)
+
+    def _handle_result(cand: dict[str, Any], trace: str | None) -> None:
+        nonlocal misses
+        if trace:
+            ex = build_row_fn(cand, trace)
+            accepted.append(ex)
+            if writer is not None:
+                writer.write_example(ex)
+        else:
+            misses += 1
+            if writer is not None and not _deadline_reached(deadline_epoch):
+                writer.record_miss(cand["user_sha"])
+
+    if n_workers == 1:
+        for idx, cand in enumerate(selected, 1):
+            if _deadline_reached(deadline_epoch):
+                stopped_by_deadline = True
+                break
+            c_out, trace = _eval_one(cand)
+            _handle_result(c_out, trace)
+            if verbose and (idx % 10 == 0 or idx == len(selected)):
+                elapsed_m = (time.time() - started_at) / 60.0
+                print(
+                    f"[{label}] {idx}/{len(selected)} attempted | "
+                    f"{len(accepted)} accepted | {misses} misses | {elapsed_m:.1f}m",
+                    flush=True,
+                )
+        return accepted, misses, stopped_by_deadline
+
+    # Bounded sliding window of at most n_workers active futures.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+        it = iter(selected)
+        in_flight: set[concurrent.futures.Future[tuple[dict[str, Any], str | None]]] = set()
+        completed = 0
+
+        def _submit_next() -> bool:
+            nonlocal stopped_by_deadline
+            if _deadline_reached(deadline_epoch):
+                stopped_by_deadline = True
+                return False
+            try:
+                cand = next(it)
+            except StopIteration:
+                return False
+            in_flight.add(pool.submit(_eval_one, cand))
+            return True
+
+        while len(in_flight) < n_workers and _submit_next():
+            pass
+
+        while in_flight:
+            done, in_flight = concurrent.futures.wait(
+                in_flight, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            for fut in done:
+                c_out, trace = fut.result()
+                _handle_result(c_out, trace)
+                completed += 1
+                if verbose and (completed % 10 == 0 or completed == len(selected)):
+                    elapsed_m = (time.time() - started_at) / 60.0
+                    print(
+                        f"[{label}] {completed}/{len(selected)} attempted | "
+                        f"{len(accepted)} accepted | {misses} misses | {elapsed_m:.1f}m",
+                        flush=True,
+                    )
+            while len(in_flight) < n_workers and _submit_next():
+                pass
+
+    return accepted, misses, stopped_by_deadline
 
 
 def _build_canonical_sft_row(
@@ -2184,6 +2750,12 @@ def build_canonical_stage2a_examples(
     chip_scale: int = 10,
     exclude_hashes: set[str] | None = None,
     max_class_share: float = DEFAULT_MAX_CLASS_SHARE,
+    workers: int = 1,
+    deadline_epoch: float | None = None,
+    out_path: str | Path | None = None,
+    resume: bool = False,
+    max_teacher_spots: int | None = None,
+    verbose: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Build canonical Stage 2A (PokerBench) SFT rows using exact PlayerView + STaR CoT."""
     sys_prompt = cs.canonical_system_prompt(has_memory=False, has_aids=True)
@@ -2191,6 +2763,13 @@ def build_canonical_stage2a_examples(
     seen: set[str] = set()
     rejected: dict[str, int] = {}
 
+    out_p = Path(out_path) if out_path is not None else None
+    if resume and out_p is not None:
+        prev_examples, prev_attempted = _load_resume_state(out_p)
+        examples.extend(prev_examples)
+        seen |= prev_attempted
+
+    candidates: list[dict[str, Any]] = []
     for row in rows:
         try:
             translated = cs.pokerbench_to_canonical(row, chip_scale=chip_scale, include_aids=True)
@@ -2218,41 +2797,74 @@ def build_canonical_stage2a_examples(
         if user_sha in seen:
             rejected["duplicate"] = rejected.get("duplicate", 0) + 1
             continue
-
-        trace = teacher_fn(sys_prompt, user_json, obs["legal"], action, amount)
-        if not trace or not str(trace).strip():
-            rejected["rejection_sampled_miss"] = rejected.get("rejection_sampled_miss", 0) + 1
-            continue
-
         seen.add(user_sha)
         pot_bb = float(obs["pot"]) / float(obs["decision_aids"]["big_blind"])
-        weight = ev_regret_weight(pot_bb * 0.25)
-        examples.append(
-            _build_canonical_sft_row(
-                system_prompt=sys_prompt,
-                observation=obs,
-                action=action,
-                amount=amount,
-                thinking_trace=str(trace),
-                weight=weight,
-                meta={
-                    "source": "pokerbench_train",
-                    "street": translated["street"],
-                    "pot_bb": round(pot_bb, 2),
-                    "has_hud": False,
-                    "has_notebook": False,
-                    "cot_source": "rejection_sampled",
-                    "raw_prompt_sha256": raw_sha,
-                },
-            )
+        candidates.append(
+            {
+                "system_prompt": sys_prompt,
+                "obs": obs,
+                "user_json": user_json,
+                "user_sha": user_sha,
+                "raw_sha": raw_sha,
+                "action": action,
+                "amount": amount,
+                "street": translated["street"],
+                "pot_bb": pot_bb,
+                "weight": ev_regret_weight(pot_bb * 0.25),
+            }
         )
 
-    if examples:
+    def _build_2a(cand: dict[str, Any], trace: str) -> dict[str, Any]:
+        return _build_canonical_sft_row(
+            system_prompt=cand["system_prompt"],
+            observation=cand["obs"],
+            action=cand["action"],
+            amount=cand["amount"],
+            thinking_trace=trace,
+            weight=cand["weight"],
+            meta={
+                "source": "pokerbench_train",
+                "street": cand["street"],
+                "pot_bb": round(cand["pot_bb"], 2),
+                "has_hud": False,
+                "has_notebook": False,
+                "cot_source": "rejection_sampled",
+                "raw_prompt_sha256": cand["raw_sha"],
+            },
+        )
+
+    writer: _IncrementalSftWriter | None = None
+    try:
+        if out_p is not None:
+            writer = _IncrementalSftWriter(out_p, append=bool(resume))
+        newly_accepted, misses, stopped_by_deadline = _run_teacher_candidates(
+            candidates,
+            teacher_fn=teacher_fn,
+            build_row_fn=_build_2a,
+            workers=workers,
+            deadline_epoch=deadline_epoch,
+            writer=writer,
+            max_teacher_spots=max_teacher_spots,
+            label="canonical-stage2a",
+            verbose=verbose,
+        )
+    finally:
+        if writer is not None:
+            writer.close()
+
+    examples.extend(newly_accepted)
+    if misses:
+        rejected["rejection_sampled_miss"] = rejected.get("rejection_sampled_miss", 0) + misses
+
+    if examples and max_class_share < 1.0:
         validate_class_imbalance(examples, max_share=max_class_share)
 
     stats: dict[str, Any] = {
         "schema": CANONICAL_SFT_SCHEMA,
         "total": len(examples),
+        "new_this_run": len(newly_accepted),
+        "candidates_total": len(candidates),
+        "stopped_by_deadline": stopped_by_deadline,
         "by_street": {},
         "by_action": {},
         "non_null_pot": sum(1 for e in examples if json.loads(e["user"]).get("pot", 0) > 0),
@@ -2288,6 +2900,68 @@ def _load_notebook_timeline(run_dir: Path) -> dict[int, str]:
     return notebooks
 
 
+def _load_decision_traces(run_dir: Path) -> dict[tuple[int, int], tuple[str, int | None, str]]:
+    """Load verified ``(action, amount, thinking_trace)`` for clean action responses in ``model-private.jsonl``.
+
+    Keyed by ``(hand_1based, per_hand_dec_0based)``. Only records clean ``purpose == "action"``
+    responses whose ``result`` is ``{"Ok": ...}`` and whose parsed ``raw_response`` matches
+    that exact action with a non-empty thinking trace (skipping truncated re-asks or faults).
+    """
+    traces: dict[tuple[int, int], tuple[str, int | None, str]] = {}
+    audit_path = run_dir / "model-private.jsonl"
+    if not audit_path.is_file():
+        return traces
+    per_hand_counter: dict[int, int] = {}
+    for line in audit_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if row.get("kind") != "response" or row.get("purpose") != "action":
+            continue
+        req_id = row.get("id")
+        if not isinstance(req_id, dict):
+            continue
+        hand_num = req_id.get("hand")
+        if not isinstance(hand_num, int):
+            continue
+        dec_idx = per_hand_counter.get(hand_num, 0)
+        per_hand_counter[hand_num] = dec_idx + 1
+
+        res = row.get("result")
+        if not isinstance(res, dict) or not isinstance(res.get("Ok"), dict):
+            continue
+        ok_act = res["Ok"]
+        ok_type = str(ok_act.get("type", "")).lower()
+        ok_amount = ok_act.get("amount") if ok_type == "raise_to" else None
+
+        raw_str = row.get("raw_response")
+        if not isinstance(raw_str, str) or not raw_str.strip():
+            continue
+        try:
+            raw = json.loads(raw_str)
+        except json.JSONDecodeError:
+            continue
+        choice = (raw.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        content = msg.get("content") or ""
+        reasoning_content = msg.get("reasoning_content") or ""
+        try:
+            parsed = cs.parse_canonical_action(
+                content, reasoning_content=reasoning_content
+            )
+        except ValueError:
+            continue
+        think = parsed["thinking"].strip()
+        if not think:
+            continue
+        if parsed["action"] == ok_type and parsed["amount"] == ok_amount:
+            traces[(hand_num, dec_idx)] = (ok_type, ok_amount, think)
+    return traces
+
+
 def _latest_notebook_before(notebooks: dict[int, str], hand_1based: int) -> str | None:
     if not notebooks:
         return None
@@ -2320,31 +2994,22 @@ def _load_decision_grades(run_dir: Path) -> dict[tuple[int, int], dict[str, Any]
     return grades
 
 
-def build_canonical_stage2b_from_run_dir(
-    run_dir: str | Path,
+def _extract_stage2b_candidates_for_run_dir(
+    rdir: Path,
     *,
-    teacher_fn: Any,
-    require_graded: bool = True,
-    use_optimal_label: bool = True,
-    min_delta_ev_bb: float = 0.0,
-    hud_window: int = cs.DEFAULT_HUD_WINDOW,
-    extra_seed_blocklist: Iterable[int] = (),
-    exclude_hashes: set[str] | None = None,
-    max_class_share: float = DEFAULT_MAX_CLASS_SHARE,
-    allow_sealed_seeds: bool = False,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Build canonical Stage 2B SFT examples directly from a Rust run directory.
-
-    - Replays ``seat-0.jsonl`` through ``canonical_schema.HudTracker(20)`` so every
-      post-hand-1 example carries real ``completed_hand_stats`` + ``hud_stats``
-      (``session_total`` and ``recent_20``).
-    - Attaches real non-oracle ``private_notebook`` from ``model-private.jsonl`` when present.
-    - Joins ``decisions.jsonl`` exact RiverGrader/TurnGrader grades so labels use
-      grader-optimal ``best`` actions (not ungraded GLM limps) weighted by
-      ``1 + log(1 + delta_ev_bb)``.
-    - Uses ``teacher_fn`` to generate real rejection-sampled ``<think>`` traces.
-    """
-    rdir = Path(run_dir)
+    sys_prompt: str,
+    require_graded: bool,
+    use_optimal_label: bool,
+    min_delta_ev_bb: float,
+    hud_window: int,
+    extra_seed_blocklist: Iterable[int],
+    exclude_hashes: set[str] | None,
+    allow_sealed_seeds: bool,
+    reuse_optimal_traces: bool,
+    seen: set[str],
+    rejected: dict[str, int],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract ``(free_optimal_candidates, teacher_candidates)`` from one Rust run dir."""
     seat_path = rdir / "seat-0.jsonl"
     if not seat_path.is_file():
         raise FileNotFoundError(f"Missing seat-0.jsonl in {rdir}")
@@ -2358,18 +3023,19 @@ def build_canonical_stage2b_from_run_dir(
 
     notebooks = _load_notebook_timeline(rdir)
     grades = _load_decision_grades(rdir)
+    recorded_traces = _load_decision_traces(rdir) if reuse_optimal_traces else {}
     tracker = cs.HudTracker(hud_window)
-    sys_prompt = cs.canonical_system_prompt(has_memory=True, has_aids=True)
 
-    examples: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    rejected: dict[str, int] = {}
+    free_optimal: list[dict[str, Any]] = []
+    need_teacher: list[dict[str, Any]] = []
 
     hand_lines = [
         json.loads(line)
         for line in seat_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    run_label = "/".join(rdir.parts[-3:]) if len(rdir.parts) >= 3 else rdir.name
+
     for hand_idx, views in enumerate(hand_lines):
         hand_1based = hand_idx + 1
         seed = eval_seeds[hand_idx] if hand_idx < len(eval_seeds) else None
@@ -2385,7 +3051,6 @@ def build_canonical_stage2b_from_run_dir(
 
         notebook = _latest_notebook_before(notebooks, hand_1based) if notebooks else None
         dec_idx = 0
-        # Map hero's played actions from the terminal Complete view's history.
         terminal = views[-1] if views else {}
         hero_played = [
             ev["action"]
@@ -2421,15 +3086,17 @@ def build_canonical_stage2b_from_run_dir(
                 continue
 
             bb = max(1, int(obs["decision_aids"]["big_blind"]))
+            pot_bb = float(obs["pot"]) / float(bb)
+            raw_loss_bb = 0.0
             if grade is not None and use_optimal_label and isinstance(grade.get("best"), dict):
                 best = grade["best"]
                 target_action = str(best.get("type", "")).lower()
                 target_amount = best.get("amount") if target_action == "raise_to" else None
                 loss_chips = float(grade.get("loss", 0.0) or 0.0)
-                delta_ev_bb = loss_chips / bb
+                raw_loss_bb = loss_chips / bb
+                delta_ev_bb = raw_loss_bb
                 if delta_ev_bb == 0.0:
-                    # Already-optimal spot: still weight proportionally to pot stakes.
-                    delta_ev_bb = float(obs["pot"]) / (4.0 * bb)
+                    delta_ev_bb = pot_bb / 4.0
             else:
                 if cur_dec >= len(hero_played):
                     rejected["missing_played_action"] = rejected.get("missing_played_action", 0) + 1
@@ -2455,14 +3122,8 @@ def build_canonical_stage2b_from_run_dir(
             if user_sha in seen:
                 rejected["duplicate"] = rejected.get("duplicate", 0) + 1
                 continue
-
-            trace = teacher_fn(sys_prompt, user_json, obs["legal"], target_action, target_amount)
-            if not trace or not str(trace).strip():
-                rejected["rejection_sampled_miss"] = rejected.get("rejection_sampled_miss", 0) + 1
-                continue
-
             seen.add(user_sha)
-            weight = ev_regret_weight(delta_ev_bb)
+
             has_nonzero_hud = bool(
                 obs.get("hud_stats")
                 and any(
@@ -2470,41 +3131,188 @@ def build_canonical_stage2b_from_run_dir(
                     for entry in obs["hud_stats"]
                 )
             )
-            examples.append(
-                _build_canonical_sft_row(
-                    system_prompt=sys_prompt,
-                    observation=obs,
-                    action=target_action,
-                    amount=target_amount,
-                    thinking_trace=str(trace),
-                    weight=weight,
-                    meta={
-                        "source": "rust_lab_canonical",
-                        "run_dir": rdir.name,
-                        "hand": hand_1based,
-                        "decision": cur_dec,
-                        "seed": seed,
-                        "street": str(obs["street"]).lower(),
-                        "graded_street": grade_street,
-                        "delta_ev_bb": round(delta_ev_bb, 3),
-                        "has_hud": has_nonzero_hud,
-                        "has_notebook": bool(notebook and notebook.strip()),
-                        "cot_source": "rejection_sampled",
-                    },
-                )
-            )
+            cand: dict[str, Any] = {
+                "system_prompt": sys_prompt,
+                "obs": obs,
+                "user_json": user_json,
+                "user_sha": user_sha,
+                "action": target_action,
+                "amount": target_amount,
+                "weight": ev_regret_weight(delta_ev_bb),
+                "raw_loss_bb": raw_loss_bb,
+                "pot_bb": pot_bb,
+                "delta_ev_bb": delta_ev_bb,
+                "meta_base": {
+                    "source": "rust_lab_canonical",
+                    "run_dir": run_label,
+                    "hand": hand_1based,
+                    "decision": cur_dec,
+                    "seed": seed,
+                    "street": str(obs["street"]).lower(),
+                    "graded_street": grade_street,
+                    "delta_ev_bb": round(delta_ev_bb, 3),
+                    "regret_bb": round(raw_loss_bb, 3),
+                    "has_hud": has_nonzero_hud,
+                    "has_notebook": bool(notebook and notebook.strip()),
+                },
+            }
+
+            reused = None
+            if reuse_optimal_traces and raw_loss_bb <= 1e-9:
+                rec = recorded_traces.get((hand_1based, cur_dec))
+                if rec is not None and rec[0] == target_action and rec[1] == target_amount and rec[2]:
+                    reused = rec[2]
+
+            if reused is not None:
+                cand["recorded_trace"] = reused
+                free_optimal.append(cand)
+            else:
+                need_teacher.append(cand)
 
         if views:
             tracker.observe(views[-1])
 
-    if examples and len(examples) >= 4:
+    return free_optimal, need_teacher
+
+
+def build_canonical_stage2b_from_run_dirs(
+    run_dirs: Sequence[str | Path],
+    *,
+    teacher_fn: Any,
+    require_graded: bool = True,
+    use_optimal_label: bool = True,
+    min_delta_ev_bb: float = 0.0,
+    hud_window: int = cs.DEFAULT_HUD_WINDOW,
+    extra_seed_blocklist: Iterable[int] = (),
+    exclude_hashes: set[str] | None = None,
+    max_class_share: float = DEFAULT_MAX_CLASS_SHARE,
+    allow_sealed_seeds: bool = False,
+    reuse_optimal_traces: bool = True,
+    prioritize_by_ev: bool = True,
+    workers: int = 1,
+    deadline_epoch: float | None = None,
+    out_path: str | Path | None = None,
+    resume: bool = False,
+    retry_misses: bool = False,
+    only_actions: set[str] | None = None,
+    teacher_cot_source: str = "rejection_sampled",
+    max_teacher_spots: int | None = None,
+    verbose: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build canonical Stage 2B SFT examples across one or more Rust run directories.
+
+    - Replays each session's ``seat-0.jsonl`` through ``HudTracker(20)`` and attaches
+      non-oracle ``private_notebook`` and exact ``decisions.jsonl`` EV grades.
+    - When ``reuse_optimal_traces=True``, reuses verified real ``<think>`` traces from
+      ``model-private.jsonl`` on already-optimal (``loss == 0``) spots with 0 LLM calls.
+    - When ``prioritize_by_ev=True``, sorts remaining mistake spots by highest EV regret
+      descending so the largest leaks are mined first.
+    - Supports parallel ``workers``, incremental ``--resume`` persistence, and ``deadline_epoch``.
+    """
+    sys_prompt = cs.canonical_system_prompt(has_memory=True, has_aids=True)
+    examples: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    rejected: dict[str, int] = {}
+
+    out_p = Path(out_path) if out_path is not None else None
+    if resume and out_p is not None:
+        prev_examples, prev_attempted = _load_resume_state(out_p)
+        examples.extend(prev_examples)
+        if retry_misses:
+            # Skip already-accepted rows in out_p, but allow retrying prior misses.
+            for row in prev_examples:
+                sha = (row.get("meta") or {}).get("prompt_sha256")
+                if isinstance(sha, str) and sha:
+                    seen.add(sha)
+        else:
+            seen |= prev_attempted
+
+    free_optimal: list[dict[str, Any]] = []
+    need_teacher: list[dict[str, Any]] = []
+    for rdir in run_dirs:
+        opt_part, teach_part = _extract_stage2b_candidates_for_run_dir(
+            Path(rdir),
+            sys_prompt=sys_prompt,
+            require_graded=require_graded,
+            use_optimal_label=use_optimal_label,
+            min_delta_ev_bb=min_delta_ev_bb,
+            hud_window=hud_window,
+            extra_seed_blocklist=extra_seed_blocklist,
+            exclude_hashes=exclude_hashes,
+            allow_sealed_seeds=allow_sealed_seeds,
+            reuse_optimal_traces=reuse_optimal_traces,
+            seen=seen,
+            rejected=rejected,
+        )
+        free_optimal.extend(opt_part)
+        need_teacher.extend(teach_part)
+
+    if only_actions:
+        need_teacher = [c for c in need_teacher if c["action"] in only_actions]
+
+    if prioritize_by_ev:
+        need_teacher.sort(key=lambda c: (-c["raw_loss_bb"], -c["pot_bb"]))
+
+    def _build_2b(cand: dict[str, Any], trace: str, cot_source: str) -> dict[str, Any]:
+        return _build_canonical_sft_row(
+            system_prompt=cand["system_prompt"],
+            observation=cand["obs"],
+            action=cand["action"],
+            amount=cand["amount"],
+            thinking_trace=trace,
+            weight=cand["weight"],
+            meta={**cand["meta_base"], "cot_source": cot_source},
+        )
+
+    reused_examples: list[dict[str, Any]] = []
+    writer: _IncrementalSftWriter | None = None
+    try:
+        if out_p is not None:
+            writer = _IncrementalSftWriter(out_p, append=bool(resume))
+        for cand in free_optimal:
+            ex = _build_2b(cand, cand["recorded_trace"], "recorded_optimal")
+            reused_examples.append(ex)
+            if writer is not None:
+                writer.write_example(ex)
+        if verbose and reused_examples:
+            print(
+                f"[canonical-stage2b] harvested {len(reused_examples)} free recorded_optimal traces; "
+                f"{len(need_teacher)} teacher spots queued",
+                flush=True,
+            )
+        newly_sampled, misses, stopped_by_deadline = _run_teacher_candidates(
+            need_teacher,
+            teacher_fn=teacher_fn,
+            build_row_fn=lambda c, t: _build_2b(c, t, teacher_cot_source),
+            workers=workers,
+            deadline_epoch=deadline_epoch,
+            writer=writer,
+            max_teacher_spots=max_teacher_spots,
+            label="canonical-stage2b",
+            verbose=verbose,
+        )
+    finally:
+        if writer is not None:
+            writer.close()
+
+    examples.extend(reused_examples)
+    examples.extend(newly_sampled)
+    if misses:
+        rejected["rejection_sampled_miss"] = rejected.get("rejection_sampled_miss", 0) + misses
+
+    if examples and len(examples) >= 4 and max_class_share < 1.0:
         validate_class_imbalance(examples, max_share=max_class_share)
 
     stats: dict[str, Any] = {
         "schema": CANONICAL_SFT_SCHEMA,
         "total": len(examples),
+        "reused_optimal_this_run": len(reused_examples),
+        "rejection_sampled_this_run": len(newly_sampled),
+        "teacher_candidates_queued": len(need_teacher),
+        "stopped_by_deadline": stopped_by_deadline,
         "by_street": {},
         "by_action": {},
+        "by_cot_source": {},
         "with_hud": sum(1 for e in examples if e["meta"].get("has_hud")),
         "with_notebook": sum(1 for e in examples if e["meta"].get("has_notebook")),
         "mean_weight": (
@@ -2516,7 +3324,53 @@ def build_canonical_stage2b_from_run_dir(
         st = ex["meta"]["street"]
         stats["by_street"][st] = stats["by_street"].get(st, 0) + 1
         stats["by_action"][ex["action"]] = stats["by_action"].get(ex["action"], 0) + 1
+        src = ex["meta"].get("cot_source", "unknown")
+        stats["by_cot_source"][src] = stats["by_cot_source"].get(src, 0) + 1
     return examples, stats
+
+
+def build_canonical_stage2b_from_run_dir(
+    run_dir: str | Path,
+    *,
+    teacher_fn: Any,
+    require_graded: bool = True,
+    use_optimal_label: bool = True,
+    min_delta_ev_bb: float = 0.0,
+    hud_window: int = cs.DEFAULT_HUD_WINDOW,
+    extra_seed_blocklist: Iterable[int] = (),
+    exclude_hashes: set[str] | None = None,
+    max_class_share: float = DEFAULT_MAX_CLASS_SHARE,
+    allow_sealed_seeds: bool = False,
+    reuse_optimal_traces: bool = True,
+    prioritize_by_ev: bool = True,
+    workers: int = 1,
+    deadline_epoch: float | None = None,
+    out_path: str | Path | None = None,
+    resume: bool = False,
+    max_teacher_spots: int | None = None,
+    verbose: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Single-run-directory wrapper around :func:`build_canonical_stage2b_from_run_dirs`."""
+    return build_canonical_stage2b_from_run_dirs(
+        [run_dir],
+        teacher_fn=teacher_fn,
+        require_graded=require_graded,
+        use_optimal_label=use_optimal_label,
+        min_delta_ev_bb=min_delta_ev_bb,
+        hud_window=hud_window,
+        extra_seed_blocklist=extra_seed_blocklist,
+        exclude_hashes=exclude_hashes,
+        max_class_share=max_class_share,
+        allow_sealed_seeds=allow_sealed_seeds,
+        reuse_optimal_traces=reuse_optimal_traces,
+        prioritize_by_ev=prioritize_by_ev,
+        workers=workers,
+        deadline_epoch=deadline_epoch,
+        out_path=out_path,
+        resume=resume,
+        max_teacher_spots=max_teacher_spots,
+        verbose=verbose,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2536,15 +3390,24 @@ def build_parser() -> argparse.ArgumentParser:
     c2a.add_argument("--out", required=True, help="Output JSONL path")
     c2a.add_argument("--manifest", required=True, help="Manifest JSON path")
     c2a.add_argument("--stats", default=None, help="Stats JSON path")
-    c2a.add_argument("--teacher-endpoint", required=True, help="Local llama-server endpoint (127.0.0.1 only)")
-    c2a.add_argument("--teacher-model", required=True, help="Local model alias for STaR rejection sampling")
-    c2a.add_argument("--attempts", type=int, default=3, help="Rejection sampling attempts per spot")
+    c2a.add_argument("--teacher-backend", choices=["local", "tinker-free", "tinker-free-rationalize"], default="local")
+    c2a.add_argument("--teacher-endpoint", default=None, help="Local llama-server endpoint (127.0.0.1 only, required for --teacher-backend local)")
+    c2a.add_argument("--teacher-model", default=None, help="Model alias (defaults to thinkingmachines/Inkling-2-Mini:peft:65536:free for tinker-free)")
+    c2a.add_argument("--attempts", type=int, default=2, help="Rejection sampling attempts / num_samples per spot")
     c2a.add_argument("--temperature", type=float, default=0.35)
-    c2a.add_argument("--max-tokens", type=int, default=1024)
+    c2a.add_argument("--max-tokens", type=int, default=2048)
+    c2a.add_argument("--reasoning-effort", default="low")
+    c2a.add_argument("--tinker-effort", type=float, default=0.2, help="Tinker TmlV0Renderer effort in [0.0, 1.0) (0.2 matches local low)")
     c2a.add_argument("--sizing-rel-tol", type=float, default=0.10)
-    c2a.add_argument("--limit", type=int, default=None, help="Optional max input rows to process")
+    c2a.add_argument("--workers", type=int, default=1, help="Parallel local teacher worker threads")
+    c2a.add_argument("--resume", action="store_true", help="Resume incrementally from existing --out and .attempted.jsonl")
+    c2a.add_argument("--stop-at", default=None, help="Local wall-clock deadline HH:MM (or ISO timestamp)")
+    c2a.add_argument("--max-minutes", type=float, default=None, help="Hard runtime cap in minutes")
+    c2a.add_argument("--max-teacher-spots", type=int, default=None, help="Max candidate spots to query teacher on this run")
+    c2a.add_argument("--limit", type=int, default=None, help="Optional max input rows to read")
     c2a.add_argument("--exclude-prompts", nargs="*", default=[])
-    c2a.add_argument("--max-class-share", type=float, default=DEFAULT_MAX_CLASS_SHARE)
+    c2a.add_argument("--max-class-share", type=float, default=1.0)
+    c2a.add_argument("--verbose", action="store_true")
     c2a.set_defaults(stage_name="canonical-stage2a")
 
     c2b = subparsers.add_parser(
@@ -2555,18 +3418,32 @@ def build_parser() -> argparse.ArgumentParser:
     c2b.add_argument("--out", required=True, help="Output JSONL path")
     c2b.add_argument("--manifest", required=True, help="Manifest JSON path")
     c2b.add_argument("--stats", default=None, help="Stats JSON path")
-    c2b.add_argument("--teacher-endpoint", required=True, help="Local llama-server endpoint (127.0.0.1 only)")
-    c2b.add_argument("--teacher-model", required=True, help="Local model alias for STaR rejection sampling")
-    c2b.add_argument("--attempts", type=int, default=3)
+    c2b.add_argument("--teacher-backend", choices=["local", "tinker-free", "tinker-free-rationalize"], default="local")
+    c2b.add_argument("--only-actions", default=None, help="Optional comma-separated action filter (e.g. raise_to,fold)")
+    c2b.add_argument("--retry-misses", action="store_true", help="On --resume, skip already-accepted rows in --out but retry previous misses")
+    c2b.add_argument("--teacher-endpoint", default=None, help="Local llama-server endpoint (127.0.0.1 only, required for --teacher-backend local)")
+    c2b.add_argument("--teacher-model", default=None, help="Model alias (defaults to thinkingmachines/Inkling-2-Mini:peft:65536:free for tinker-free)")
+    c2b.add_argument("--attempts", type=int, default=2)
     c2b.add_argument("--temperature", type=float, default=0.35)
-    c2b.add_argument("--max-tokens", type=int, default=1024)
+    c2b.add_argument("--max-tokens", type=int, default=2048)
+    c2b.add_argument("--reasoning-effort", default="low")
+    c2b.add_argument("--tinker-effort", type=float, default=0.2, help="Tinker TmlV0Renderer effort in [0.0, 1.0) (0.2 matches local low)")
     c2b.add_argument("--sizing-rel-tol", type=float, default=0.15)
+    c2b.add_argument("--workers", type=int, default=1, help="Parallel local teacher worker threads")
+    c2b.add_argument("--resume", action="store_true", help="Resume incrementally from existing --out and .attempted.jsonl")
+    c2b.add_argument("--stop-at", default=None, help="Local wall-clock deadline HH:MM (or ISO timestamp)")
+    c2b.add_argument("--max-minutes", type=float, default=None, help="Hard runtime cap in minutes")
+    c2b.add_argument("--max-teacher-spots", type=int, default=None, help="Max teacher spots to attempt on this run")
+    c2b.add_argument("--no-reuse-optimal", action="store_true", help="Do not reuse recorded optimal <think> traces from model-private.jsonl")
+    c2b.add_argument("--no-prioritize-by-ev", action="store_true", help="Keep chronological order instead of sorting highest-EV-regret spots first")
+    c2b.add_argument("--allow-sealed-seeds", action="store_true", help="Allow sealed seed ranges")
     c2b.add_argument("--include-ungraded", action="store_true", help="Include preflop/flop spots without turn/river grades")
     c2b.add_argument("--min-delta-ev-bb", type=float, default=0.0)
     c2b.add_argument("--exclude-prompts", nargs="*", default=[])
     c2b.add_argument("--seed-blocklist", default="")
     c2b.add_argument("--seed-blocklist-file", default=None)
-    c2b.add_argument("--max-class-share", type=float, default=DEFAULT_MAX_CLASS_SHARE)
+    c2b.add_argument("--max-class-share", type=float, default=1.0)
+    c2b.add_argument("--verbose", action="store_true")
     c2b.set_defaults(stage_name="canonical-stage2b")
 
     stage2a = subparsers.add_parser(
@@ -2639,15 +3516,50 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.stage_name in ("canonical-stage2a", "canonical-stage2b"):
-            teacher = make_local_rejection_teacher(
-                args.teacher_endpoint,
-                args.teacher_model,
-                attempts=args.attempts,
-                temperature=args.temperature,
-                max_tokens=args.max_tokens,
-                sizing_rel_tol=args.sizing_rel_tol,
-            )
+            deadline = parse_stop_at(args.stop_at, args.max_minutes)
+            teacher_cot_source = "rejection_sampled"
+            if args.teacher_backend in ("tinker-free", "tinker-free-rationalize"):
+                tinker_model = args.teacher_model or "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+                # Never cross the 05:30 training window boundary.
+                window_cap = parse_stop_at("05:25")
+                if deadline is None or (window_cap is not None and window_cap < deadline):
+                    deadline = window_cap
+                if args.teacher_backend == "tinker-free-rationalize":
+                    teacher_cot_source = "star_rationalized"
+                    teacher = make_tinker_free_rationalization_teacher(
+                        tinker_model,
+                        attempts=args.attempts,
+                        temperature=args.temperature,
+                        max_tokens=args.max_tokens,
+                        effort=args.tinker_effort,
+                        sizing_rel_tol=args.sizing_rel_tol,
+                        deadline_epoch=deadline,
+                    )
+                else:
+                    teacher = make_tinker_free_rejection_teacher(
+                        tinker_model,
+                        attempts=args.attempts,
+                        temperature=args.temperature,
+                        max_tokens=args.max_tokens,
+                        effort=args.tinker_effort,
+                        sizing_rel_tol=args.sizing_rel_tol,
+                        deadline_epoch=deadline,
+                    )
+            else:
+                if not args.teacher_endpoint or not args.teacher_model:
+                    raise ValueError("--teacher-endpoint and --teacher-model are required for --teacher-backend local")
+                teacher = make_local_rejection_teacher(
+                    args.teacher_endpoint,
+                    args.teacher_model,
+                    attempts=args.attempts,
+                    temperature=args.temperature,
+                    max_tokens=args.max_tokens,
+                    reasoning_effort=args.reasoning_effort,
+                    sizing_rel_tol=args.sizing_rel_tol,
+                    deadline_epoch=deadline,
+                )
             exclude = collect_exclude_hashes(args.exclude_prompts) if args.exclude_prompts else None
+            out = Path(args.out)
             if args.stage_name == "canonical-stage2a":
                 raw_rows = list(load_dataset_rows(str(args.input)))
                 if args.limit is not None:
@@ -2657,6 +3569,12 @@ def main(argv: list[str] | None = None) -> int:
                     teacher_fn=teacher,
                     exclude_hashes=exclude,
                     max_class_share=args.max_class_share,
+                    workers=args.workers,
+                    deadline_epoch=deadline,
+                    out_path=out,
+                    resume=args.resume,
+                    max_teacher_spots=args.max_teacher_spots,
+                    verbose=args.verbose,
                 )
                 src_label = str(args.input)
             else:
@@ -2665,41 +3583,33 @@ def main(argv: list[str] | None = None) -> int:
                     extra_blocklist |= parse_seed_spec(args.seed_blocklist)
                 if args.seed_blocklist_file:
                     extra_blocklist |= load_seed_blocklist_file(args.seed_blocklist_file)
-                examples = []
-                merged_rejected: dict[str, int] = {}
-                for rdir in args.run_dirs:
-                    ex_part, st_part = build_canonical_stage2b_from_run_dir(
-                        rdir,
-                        teacher_fn=teacher,
-                        require_graded=not args.include_ungraded,
-                        min_delta_ev_bb=args.min_delta_ev_bb,
-                        extra_seed_blocklist=extra_blocklist,
-                        exclude_hashes=exclude,
-                        max_class_share=1.0,
-                    )
-                    examples.extend(ex_part)
-                    for k, v in st_part.get("rejected", {}).items():
-                        merged_rejected[k] = merged_rejected.get(k, 0) + v
-                if examples:
-                    validate_class_imbalance(examples, max_share=args.max_class_share)
-                stats = {
-                    "schema": CANONICAL_SFT_SCHEMA,
-                    "total": len(examples),
-                    "with_hud": sum(1 for e in examples if e["meta"].get("has_hud")),
-                    "with_notebook": sum(1 for e in examples if e["meta"].get("has_notebook")),
-                    "mean_weight": (
-                        round(sum(e["weight"] for e in examples) / len(examples), 3)
-                        if examples
-                        else 0.0
-                    ),
-                    "rejected": merged_rejected,
-                }
+                only_actions = (
+                    {a.strip().lower() for a in args.only_actions.split(",") if a.strip()}
+                    if args.only_actions
+                    else None
+                )
+                examples, stats = build_canonical_stage2b_from_run_dirs(
+                    args.run_dirs,
+                    teacher_fn=teacher,
+                    require_graded=not args.include_ungraded,
+                    min_delta_ev_bb=args.min_delta_ev_bb,
+                    extra_seed_blocklist=extra_blocklist,
+                    exclude_hashes=exclude,
+                    max_class_share=args.max_class_share,
+                    allow_sealed_seeds=args.allow_sealed_seeds,
+                    reuse_optimal_traces=not args.no_reuse_optimal,
+                    prioritize_by_ev=not args.no_prioritize_by_ev,
+                    workers=args.workers,
+                    deadline_epoch=deadline,
+                    out_path=out,
+                    resume=args.resume,
+                    retry_misses=args.retry_misses,
+                    only_actions=only_actions,
+                    teacher_cot_source=teacher_cot_source,
+                    max_teacher_spots=args.max_teacher_spots,
+                    verbose=args.verbose,
+                )
                 src_label = ",".join(args.run_dirs)
-            out = Path(args.out)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            with out.open("w", encoding="utf-8") as handle:
-                for ex in examples:
-                    handle.write(json.dumps(ex, sort_keys=True) + "\n")
             stats_out = Path(args.stats) if args.stats else Path(str(out) + ".stats.json")
             stats_out.parent.mkdir(parents=True, exist_ok=True)
             stats_out.write_text(json.dumps(stats, indent=2, sort_keys=True) + "\n", encoding="utf-8")

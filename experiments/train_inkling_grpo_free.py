@@ -1433,6 +1433,7 @@ def run_training(
     sft_run: Path | str | None = None,
     graded_only: bool = False,
     parallel_rollouts: bool | None = None,
+    enforce_window: bool = True,
 ) -> dict[str, Any]:
     """Run or resume Stage 2C GRPO training inside the 23:30-05:30 window."""
     # Resolve the clock at call time so module-level patches (and tests) take effect.
@@ -1457,10 +1458,13 @@ def run_training(
         raise ValueError("Invalid GRPO configuration (or sealed seed)")
 
     # Entry window check raises RuntimeError immediately when started out of window.
-    require_training_window(now_fn())
+    if enforce_window:
+        require_training_window(now_fn())
 
     def guard() -> None:
         require_zero_cost(estimated_usd, HARD_MAX_USD)
+        if not enforce_window:
+            return
         try:
             require_training_window(now_fn())
         except RuntimeError as exc:
@@ -1766,6 +1770,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     parser.add_argument("--graded-only", action="store_true", help="Train on graded opponent pools only (varied, switching, adaptive)")
     parser.add_argument(
+        "--allow-anytime",
+        action="store_true",
+        help="Allow cloud-only Tinker :free GRPO outside 23:30-05:30 (still enforces :free + $0 cost)",
+    )
+    parser.add_argument(
         "--max-external-checkpoints",
         type=int,
         default=DEFAULT_MAX_EXTERNAL_CHECKPOINTS,
@@ -1785,6 +1794,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_tokens=args.max_tokens,
             graded_only=args.graded_only,
             max_external_checkpoints=args.max_external_checkpoints,
+            enforce_window=not args.allow_anytime,
         )
     except (RuntimeError, ValueError) as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)

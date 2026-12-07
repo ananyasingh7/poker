@@ -280,6 +280,7 @@ def run_training(
     ev_weight_max: float = DEFAULT_EV_WEIGHT_MAX,
     datum_builder: Callable[[Dict[str, Any]], Any] = default_datum_builder,
     max_steps: Optional[int] = None,
+    enforce_window: bool = True,
 ) -> Dict[str, Any]:
     """Run (or resume) one free-tier full-table CoT SFT training session.
 
@@ -292,7 +293,8 @@ def run_training(
     require_zero_cost(0.0, HARD_MAX_USD)
     # --- Guard 3: training window BEFORE starting. ------------------------
     # Raises RuntimeError if the clock is outside 23:30-05:30 local.
-    require_training_window(clock())
+    if enforce_window:
+        require_training_window(clock())
 
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -392,7 +394,7 @@ def run_training(
         require_zero_cost(0.0, HARD_MAX_USD)
         # --- Guard 3: training window BEFORE EVERY optimizer step. --------
         now = clock()
-        if not in_training_window(now):
+        if enforce_window and not in_training_window(now):
             # The local clock reached 05:30 mid-run: save a clean resumable
             # checkpoint and exit cleanly. Training NEVER runs outside the
             # window.
@@ -556,6 +558,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--ev-weight-min", type=float, default=DEFAULT_EV_WEIGHT_MIN)
     parser.add_argument("--ev-weight-max", type=float, default=DEFAULT_EV_WEIGHT_MAX)
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument(
+        "--allow-anytime",
+        action="store_true",
+        help="Allow cloud-only Tinker :free training outside 23:30-05:30 (still enforces :free + $0 cost)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -579,6 +586,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ev_weight_min=args.ev_weight_min,
             ev_weight_max=args.ev_weight_max,
             max_steps=args.max_steps,
+            enforce_window=not args.allow_anytime,
         )
     except RuntimeError as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)

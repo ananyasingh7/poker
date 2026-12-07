@@ -145,11 +145,11 @@ def _score_pokerbench_spot(
             reask_msgs = msgs + [
                 {
                     "role": "user",
-                    "content": "Respond immediately with ONLY the legal canonical JSON action object {\"action\":...,\"amount\":...} and no other text.",
+                    "content": "Do not think. Output ONLY the single legal JSON action object {\"action\":...,\"amount\":...} right now.",
                 }
             ]
-            thinking2, text2, _ = _sample(0.0, 128, extra_msgs=reask_msgs)
-            pred = cs.parse_canonical_action(text2, legal=obs["legal"], reasoning_content=thinking or thinking2)
+            thinking2, text2, _ = _sample(0.0, 256, extra_msgs=reask_msgs)
+            pred = cs.parse_canonical_action(text2 or thinking2, legal=obs["legal"], reasoning_content=thinking or thinking2)
 
         pa, pamt = pred["action"], pred["amount"]
         ok_type = pa == gold_act
@@ -402,7 +402,7 @@ def evaluate_lab6max_models(
             temperature=0.0,
             effort=effort,
         )
-        backend.open(uri, uri, guard)
+        grpo._open_backend(backend, uri, uri, guard)
         try:
             policy = backend.policy(guard)
             traj = grpo.rust_rollout(
@@ -462,6 +462,7 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--no-resume", action="store_true")
     pb.add_argument("--no-reask", action="store_true")
     pb.add_argument("--stop-at", default="05:25")
+    pb.add_argument("--allow-anytime", action="store_true", help="Allow cloud-only Tinker :free eval outside 23:30-05:30 (still enforces :free + $0 cost)")
 
     lab = sub.add_parser("lab6max", help="Evaluate models on paired held-out 6-max poker-lab sessions.")
     lab.add_argument("--models", nargs="+", required=True, help="label=base|tinker://...|run_dir")
@@ -473,13 +474,15 @@ def build_parser() -> argparse.ArgumentParser:
     lab.add_argument("--effort", type=float, default=DEFAULT_EFFORT)
     lab.add_argument("--max-tokens", type=int, default=2048)
     lab.add_argument("--stop-at", default="05:25")
+    lab.add_argument("--allow-anytime", action="store_true", help="Allow cloud-only Tinker :free eval outside 23:30-05:30 (still enforces :free + $0 cost)")
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     specs = [resolve_model_spec(s) for s in args.models]
-    deadline = sft.parse_stop_at(args.stop_at)
+    deadline = sft.parse_stop_at(args.stop_at) if (args.stop_at and not args.allow_anytime) else None
+    enforce_window = not bool(args.allow_anytime)
     if args.cmd == "pokerbench":
         spots = list(pbe.load_dataset_rows(args.spots))
         evaluate_pokerbench_models(
@@ -492,6 +495,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume=not args.no_resume,
             reask_truncated=not args.no_reask,
             deadline_epoch=deadline,
+            enforce_window=enforce_window,
         )
     else:
         evaluate_lab6max_models(
@@ -504,6 +508,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             effort=args.effort,
             max_tokens=args.max_tokens,
             deadline_epoch=deadline,
+            enforce_window=enforce_window,
         )
     return 0
 

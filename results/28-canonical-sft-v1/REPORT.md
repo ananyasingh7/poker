@@ -83,8 +83,39 @@ Zero mode collapse (`call: 20, check: 7, raise_to: 5, fold: 2`).
 
 ---
 
-## 5. Recommended Next Steps
+## 5. Official 3-Way Held-Out Evaluation (`effort=0.2`, Tinker `:free` FP16, `$0.000000`)
 
-1. **Tinker FP16 3-way eval (next `23:30–05:30` window, ~10 min):** Run `Base` vs `Canonical SFT v1` vs `Canonical GRPO v1 (step 15)` on `/Volumes/FastSSD/projects/poker/datasets/pokerbench-test-stratified-120.jsonl` (already prepared, `30/street`) and a paired 6-max held-out Seed `3000002` `SwitchingBot` check on Tinker FP16.
-2. **Audit `IQ4_NL` LoRA conversion:** Investigate why `canonical-sft-v1` gained `+10%` exact on Tinker FP16 (`50%` vs `40%`) but degraded on local `IQ4_NL + --lora canonical-sft-v1.gguf` (check `lora_alpha` scaling vs `llama.cpp` LoRA scale, or evaluate at `--lora-scaled 0.5`).
-3. **Resume GRPO if step-15 eval beats SFT v1:** `runs/canonical-grpo-v1/` is cleanly resumable from step 15 onward in the next `23:30–05:30` window (and consider adding a small lower-LR / larger `hands=12` stabilization phase).
+Evaluated sequentially via [eval_tinker_3way.py](file:///Users/ananyasingh/poker/experiments/eval_tinker_3way.py) (`effort=0.2` matching local `low`).
+
+### A. Held-Out PokerBench (`n=120`, 30/street; `tinker-3way/pokerbench_summary.json`)
+
+| Model | Overall Type | Overall Exact (±15%) | Preflop | Flop | Turn | River | Errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Base `Inkling-2-Mini`** | **50.0%** | **38.3%** | 60.0% / **60.0%** | **63.3% / 46.7%** | **36.7% / 33.3%** | 40.0% / 13.3% | 12 |
+| `sft_v1` (step 342) | 46.7% | 35.0% | **66.7%** / 56.7% | 43.3% / 30.0% | 33.3% / 30.0% | 43.3% / 23.3% | 12 |
+| `grpo_v1` (step 15) | 47.5% | 35.0% | 60.0% / 50.0% | 53.3% / 40.0% | 30.0% / 23.3% | **46.7% / 26.7%** | **5** |
+
+### B. Held-Out 6-Max `SwitchingBot` (`Seed 9100001`, 40 paired hands; `tinker-3way/lab6max_summary.json`)
+
+| Model | River Cost (bb/100) | Turn Cost (bb/100) | Combined Cost (bb/100) | Luck-Adj bb/100 | Invalid / Decisions | `cot_share` |
+|---|---:|---:|---:|---:|---:|---:|
+| **Base `Inkling-2-Mini`** | **376.8** | **475.6** | **852.4** | **-137.5** | 7 / 111 | 93.7% |
+| `sft_v1` (step 342) | 859.1 | 490.6 | 1349.7 | -201.3 | 7 / 119 | 94.1% |
+| `grpo_v1` (step 15) | 938.7 | 866.5 | 1805.2 | -596.3 | **6 / 127** | **95.3%** |
+
+### Diagnosis — Why `sft_v1` and `grpo_v1` Regressed Overall Despite Doubling River Exact on PokerBench
+
+1. **Over-weighted `star_rationalized` river jams in SFT v1:** `235` rationalized 6-max river shove examples carried weights up to `5.8×` (effective LR `~1.74e-4` with `peak_lr=3e-5`), while Stage 2B had zero preflop/flop spots. That made `sft_v1` looser/over-aggressive (`111 → 119` decisions on the same 40 hands), doubling held-out 6-max river cost (`376.8 → 859.1`) and cutting flop accuracy `-20%` (`63.3% → 43.3%`).
+2. **GRPO v1 started from the over-aggressive `sft_v1` anchor without advantage clipping (`adv_clip=2.0`) and drifted at steps 10–14:** Anchoring KL to `sft_v1` instead of `Base` plus running `lr=1e-5` on unclipped 8-hand batches amplified aggression further (`127` decisions, `1805.2 bb/100` cost), even though it doubled PokerBench river exact (`13.3% → 26.7%`) and cut format errors from `12 → 5`.
+3. **Training vs eval effort mismatch:** Both `sft_v1` and `grpo_v1` were trained at `effort=0.3`, whereas local `low` and the 3-way eval run at `effort=0.2`.
+
+---
+
+## 6. Recommended Playbook for v2 (Fixing Every Root Cause)
+
+1. **Clean, conservative Canonical SFT v2 (or Pure GRPO-from-Base!) at `effort=0.2`:**
+   - Drop `star_rationalized` forced-shove rows (keep **only** genuine unguided `rejection_sampled` + `recorded_optimal` traces!).
+   - Cap EV weights gently (`[0.8, 2.0]` instead of `[0.5, 10.0]`) and lower LR (`peak_lr=1e-5`, 1 epoch) with equal flop/preflop/turn/river PokerBench coverage so we never break flop/preflop or induce over-aggression.
+2. **Direct GRPO-from-Base (`--sft-run` omitted, KL anchored directly to `Base Inkling`!):**
+   - Because Base Inkling ALREADY achieves `852.4 bb/100` on held-out 6-max and `50%` on PokerBench, running stabilized GRPO (`effort=0.2`, `adv_clip=2.0`, `lr=5e-6`, `kl=0.05`, `hands=12`, `--graded-only`) **directly from Base Inkling** optimizes exact Turn+River EV regret without inheriting SFT v1's over-aggression!
+3. **Gate every checkpoint on `eval_tinker_3way.py` (`Seed 9100001` + PokerBench `n=120`)** before accepting it as our new best model.

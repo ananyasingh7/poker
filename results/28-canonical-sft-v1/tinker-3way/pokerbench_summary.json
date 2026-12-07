@@ -1,0 +1,281 @@
+{
+  "base": {
+    "all": {
+      "action_type": 0.5,
+      "by_street": {
+        "flop": {
+          "action_type": 0.6333,
+          "exact": 0.4667,
+          "n": 30,
+          "ok_exact": 14,
+          "ok_type": 19
+        },
+        "preflop": {
+          "action_type": 0.6,
+          "exact": 0.6,
+          "n": 30,
+          "ok_exact": 18,
+          "ok_type": 18
+        },
+        "river": {
+          "action_type": 0.4,
+          "exact": 0.1333,
+          "n": 30,
+          "ok_exact": 4,
+          "ok_type": 12
+        },
+        "turn": {
+          "action_type": 0.3667,
+          "exact": 0.3333,
+          "n": 30,
+          "ok_exact": 10,
+          "ok_type": 11
+        }
+      },
+      "errors": 12,
+      "exact": 0.3833,
+      "n": 120,
+      "pred_dist": {
+        "None": 12,
+        "call": 58,
+        "check": 14,
+        "fold": 4,
+        "raise_to": 32
+      },
+      "reasked": 12
+    },
+    "effort": 0.2,
+    "first40": {
+      "action_type": 0.6,
+      "by_street": {
+        "flop": {
+          "action_type": 0.6,
+          "exact": 0.5,
+          "n": 10,
+          "ok_exact": 5,
+          "ok_type": 6
+        },
+        "preflop": {
+          "action_type": 0.8,
+          "exact": 0.8,
+          "n": 10,
+          "ok_exact": 8,
+          "ok_type": 8
+        },
+        "river": {
+          "action_type": 0.5,
+          "exact": 0.2,
+          "n": 10,
+          "ok_exact": 2,
+          "ok_type": 5
+        },
+        "turn": {
+          "action_type": 0.5,
+          "exact": 0.5,
+          "n": 10,
+          "ok_exact": 5,
+          "ok_type": 5
+        }
+      },
+      "errors": 3,
+      "exact": 0.5,
+      "n": 40,
+      "pred_dist": {
+        "None": 3,
+        "call": 20,
+        "check": 5,
+        "fold": 1,
+        "raise_to": 11
+      },
+      "reasked": 3
+    },
+    "max_tokens": 4096,
+    "uri": "base"
+  },
+  "grpo_v1": {
+    "all": {
+      "action_type": 0.475,
+      "by_street": {
+        "flop": {
+          "action_type": 0.5333,
+          "exact": 0.4,
+          "n": 30,
+          "ok_exact": 12,
+          "ok_type": 16
+        },
+        "preflop": {
+          "action_type": 0.6,
+          "exact": 0.5,
+          "n": 30,
+          "ok_exact": 15,
+          "ok_type": 18
+        },
+        "river": {
+          "action_type": 0.4667,
+          "exact": 0.2667,
+          "n": 30,
+          "ok_exact": 8,
+          "ok_type": 14
+        },
+        "turn": {
+          "action_type": 0.3,
+          "exact": 0.2333,
+          "n": 30,
+          "ok_exact": 7,
+          "ok_type": 9
+        }
+      },
+      "errors": 5,
+      "exact": 0.35,
+      "n": 120,
+      "pred_dist": {
+        "None": 5,
+        "call": 56,
+        "check": 15,
+        "fold": 8,
+        "raise_to": 36
+      },
+      "reasked": 5
+    },
+    "effort": 0.2,
+    "first40": {
+      "action_type": 0.55,
+      "by_street": {
+        "flop": {
+          "action_type": 0.5,
+          "exact": 0.4,
+          "n": 10,
+          "ok_exact": 4,
+          "ok_type": 5
+        },
+        "preflop": {
+          "action_type": 0.8,
+          "exact": 0.6,
+          "n": 10,
+          "ok_exact": 6,
+          "ok_type": 8
+        },
+        "river": {
+          "action_type": 0.5,
+          "exact": 0.3,
+          "n": 10,
+          "ok_exact": 3,
+          "ok_type": 5
+        },
+        "turn": {
+          "action_type": 0.4,
+          "exact": 0.4,
+          "n": 10,
+          "ok_exact": 4,
+          "ok_type": 4
+        }
+      },
+      "errors": 2,
+      "exact": 0.425,
+      "n": 40,
+      "pred_dist": {
+        "None": 2,
+        "call": 18,
+        "check": 4,
+        "fold": 4,
+        "raise_to": 12
+      },
+      "reasked": 2
+    },
+    "max_tokens": 4096,
+    "uri": "tinker://ed955558-8afb-5979-9ba2-a9743221279c:train:0/external_weights/grpo-000015"
+  },
+  "sft_v1": {
+    "all": {
+      "action_type": 0.4667,
+      "by_street": {
+        "flop": {
+          "action_type": 0.4333,
+          "exact": 0.3,
+          "n": 30,
+          "ok_exact": 9,
+          "ok_type": 13
+        },
+        "preflop": {
+          "action_type": 0.6667,
+          "exact": 0.5667,
+          "n": 30,
+          "ok_exact": 17,
+          "ok_type": 20
+        },
+        "river": {
+          "action_type": 0.4333,
+          "exact": 0.2333,
+          "n": 30,
+          "ok_exact": 7,
+          "ok_type": 13
+        },
+        "turn": {
+          "action_type": 0.3333,
+          "exact": 0.3,
+          "n": 30,
+          "ok_exact": 9,
+          "ok_type": 10
+        }
+      },
+      "errors": 12,
+      "exact": 0.35,
+      "n": 120,
+      "pred_dist": {
+        "None": 12,
+        "call": 46,
+        "check": 18,
+        "fold": 5,
+        "raise_to": 39
+      },
+      "reasked": 12
+    },
+    "effort": 0.2,
+    "first40": {
+      "action_type": 0.5,
+      "by_street": {
+        "flop": {
+          "action_type": 0.4,
+          "exact": 0.4,
+          "n": 10,
+          "ok_exact": 4,
+          "ok_type": 4
+        },
+        "preflop": {
+          "action_type": 0.9,
+          "exact": 0.8,
+          "n": 10,
+          "ok_exact": 8,
+          "ok_type": 9
+        },
+        "river": {
+          "action_type": 0.2,
+          "exact": 0.0,
+          "n": 10,
+          "ok_exact": 0,
+          "ok_type": 2
+        },
+        "turn": {
+          "action_type": 0.5,
+          "exact": 0.5,
+          "n": 10,
+          "ok_exact": 5,
+          "ok_type": 5
+        }
+      },
+      "errors": 3,
+      "exact": 0.425,
+      "n": 40,
+      "pred_dist": {
+        "None": 3,
+        "call": 17,
+        "check": 6,
+        "fold": 1,
+        "raise_to": 13
+      },
+      "reasked": 3
+    },
+    "max_tokens": 4096,
+    "uri": "tinker://3c56f049-f289-598e-9eb1-33bf52442fef:train:0/external_weights/final"
+  }
+}

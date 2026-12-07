@@ -1,0 +1,95 @@
+{
+  "sft_v2": {
+    "all": {
+      "action_type": 0.4667,
+      "by_street": {
+        "flop": {
+          "action_type": 0.5,
+          "exact": 0.4667,
+          "n": 30,
+          "ok_exact": 14,
+          "ok_type": 15
+        },
+        "preflop": {
+          "action_type": 0.7,
+          "exact": 0.6,
+          "n": 30,
+          "ok_exact": 18,
+          "ok_type": 21
+        },
+        "river": {
+          "action_type": 0.3333,
+          "exact": 0.1667,
+          "n": 30,
+          "ok_exact": 5,
+          "ok_type": 10
+        },
+        "turn": {
+          "action_type": 0.3333,
+          "exact": 0.2667,
+          "n": 30,
+          "ok_exact": 8,
+          "ok_type": 10
+        }
+      },
+      "errors": 14,
+      "exact": 0.375,
+      "n": 120,
+      "pred_dist": {
+        "None": 14,
+        "call": 57,
+        "check": 18,
+        "fold": 4,
+        "raise_to": 27
+      },
+      "reasked": 14
+    },
+    "effort": 0.2,
+    "first40": {
+      "action_type": 0.575,
+      "by_street": {
+        "flop": {
+          "action_type": 0.5,
+          "exact": 0.5,
+          "n": 10,
+          "ok_exact": 5,
+          "ok_type": 5
+        },
+        "preflop": {
+          "action_type": 0.9,
+          "exact": 0.7,
+          "n": 10,
+          "ok_exact": 7,
+          "ok_type": 9
+        },
+        "river": {
+          "action_type": 0.4,
+          "exact": 0.1,
+          "n": 10,
+          "ok_exact": 1,
+          "ok_type": 4
+        },
+        "turn": {
+          "action_type": 0.5,
+          "exact": 0.5,
+          "n": 10,
+          "ok_exact": 5,
+          "ok_type": 5
+        }
+      },
+      "errors": 3,
+      "exact": 0.45,
+      "n": 40,
+      "pred_dist": {
+        "None": 3,
+        "call": 21,
+        "check": 6,
+        "fold": 1,
+        "raise_to": 9
+      },
+      "reasked": 3
+    },
+    "max_tokens": 4096,
+    "uri": "tinker://4580bbdc-cf4f-57be-9f2e-01401dbc2000:train:0/external_weights/final"
+  }
+}

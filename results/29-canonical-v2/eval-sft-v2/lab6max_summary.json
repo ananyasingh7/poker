@@ -1,0 +1,18 @@
+{
+  "sft_v2": {
+    "adjusted_bb_per_100": 41.25,
+    "combined_cost_bb_per_100": 1650.97,
+    "cot_share": 0.8113,
+    "decisions": 106,
+    "effort": 0.2,
+    "elapsed_sec": 2567.7,
+    "hands": 40,
+    "invalid": 20,
+    "opponent": "switching",
+    "river_cost_bb_per_100": 939.35,
+    "seats": 6,
+    "seed": 9100001,
+    "turn_cost_bb_per_100": 711.62,
+    "uri": "tinker://4580bbdc-cf4f-57be-9f2e-01401dbc2000:train:0/external_weights/final"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "grpo_v2": {
+    "adjusted_bb_per_100": -32.5,
+    "combined_cost_bb_per_100": 1264.98,
+    "cot_share": 0.9187,
+    "decisions": 123,
+    "effort": 0.2,
+    "elapsed_sec": 1793.4,
+    "hands": 40,
+    "invalid": 10,
+    "opponent": "switching",
+    "river_cost_bb_per_100": 716.9,
+    "seats": 6,
+    "seed": 9100001,
+    "turn_cost_bb_per_100": 548.08,
+    "uri": "tinker://d2ea5ebc-129b-589f-b2a6-405bc8884c32:train:0/external_weights/grpo-000010"
+  }
+}

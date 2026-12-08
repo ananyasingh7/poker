@@ -93,11 +93,28 @@ def _open_sampler(
     return sampler, tc
 
 
+def _answer_only_header(renderer: Any, tokenizer: Any) -> list[int]:
+    """Return the exact ``<|message_model|><|content_text|>`` tokens for thinking-off reask."""
+    try:
+        u = [{"role": "user", "content": "hi"}]
+        ex = u + [{"role": "assistant", "content": "hi"}]
+        full = renderer.build_supervised_examples(ex)[0][0].to_ints()
+        off = renderer.build_generation_prompt(u).length
+        hdr = list(full[off : off + 2])
+        if hasattr(tokenizer, "decode") and tokenizer.decode(hdr) == "<|message_model|><|content_text|>":
+            return hdr
+    except Exception:
+        pass
+    return []
+
+
 def _score_pokerbench_spot(
     sampler: Any,
     renderer: Any,
+    tokenizer: Any,
     sdk: Any,
     stops: list[int],
+    answer_header: list[int],
     sys_prompt: str,
     row: dict[str, Any],
     idx: int,
@@ -117,9 +134,16 @@ def _score_pokerbench_spot(
         {"role": "user", "content": user_json},
     ]
 
-    def _sample(eff: float, max_tok: int, extra_msgs: list[dict[str, str]] | None = None) -> tuple[str, str, str]:
+    def _sample(
+        eff: float,
+        max_tok: int,
+        extra_msgs: list[dict[str, str]] | None = None,
+        prefill_header: bool = False,
+    ) -> tuple[str, str, str]:
         guard()
         prompt = renderer.build_generation_prompt(extra_msgs or msgs, effort=float(eff))
+        if prefill_header and answer_header and hasattr(prompt, "to_ints") and hasattr(sdk, "ModelInput"):
+            prompt = sdk.ModelInput.from_ints(list(prompt.to_ints()) + list(answer_header))
         if hasattr(sdk, "SamplingParams"):
             params = sdk.SamplingParams(max_tokens=int(max_tok), temperature=0.0, stop=stops)
         else:
@@ -129,6 +153,9 @@ def _score_pokerbench_spot(
         seq = res.sequences[0]
         tokens = list(getattr(seq, "tokens", []) or [])
         stop_reason = str(getattr(seq, "stop_reason", "stop"))
+        if prefill_header and answer_header and hasattr(tokenizer, "decode"):
+            text = tokenizer.decode(tokens).replace("<|end_message|>", "").replace("<|content_model_end_sampling|>", "").strip()
+            return "", text, stop_reason
         parsed_msg, _ = renderer.parse_response(tokens)
         thinking, text = sft._extract_tinker_thinking_and_text(parsed_msg)
         return thinking, text, stop_reason
@@ -148,7 +175,7 @@ def _score_pokerbench_spot(
                     "content": "Do not think. Output ONLY the single legal JSON action object {\"action\":...,\"amount\":...} right now.",
                 }
             ]
-            thinking2, text2, _ = _sample(0.0, 256, extra_msgs=reask_msgs)
+            thinking2, text2, _ = _sample(0.0, 128, extra_msgs=reask_msgs, prefill_header=bool(answer_header))
             pred = cs.parse_canonical_action(text2 or thinking2, legal=obs["legal"], reasoning_content=thinking or thinking2)
 
         pa, pamt = pred["action"], pred["amount"]
@@ -265,6 +292,7 @@ def evaluate_pokerbench_models(
         renderer = renderers.get_renderer("tml_v0", tokenizer)
 
     stops = list(renderer.get_stop_sequences())
+    answer_header = _answer_only_header(renderer, tokenizer)
     sys_prompt = cs.canonical_system_prompt(has_memory=False, has_aids=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -306,8 +334,10 @@ def evaluate_pokerbench_models(
                             _score_pokerbench_spot,
                             sampler,
                             renderer,
+                            tokenizer,
                             sdk,
                             stops,
+                            answer_header,
                             sys_prompt,
                             row,
                             i,
@@ -361,7 +391,7 @@ def evaluate_lab6max_models(
     out_dir: Path,
     *,
     opponent: str = "switching",
-    deal_seed: int = 3_000_002,
+    deal_seeds: Sequence[int] = (9_100_001,),
     hands: int = 40,
     seats: int = 6,
     effort: float = DEFAULT_EFFORT,
@@ -371,13 +401,14 @@ def evaluate_lab6max_models(
     enforce_window: bool = True,
     clock: Callable[[], datetime.datetime] = datetime.datetime.now,
 ) -> dict[str, Any]:
-    """Run paired held-out 6-max ``poker-lab`` sessions with exact Turn+River grading on Tinker ``:free``."""
+    """Run paired held-out 6-max ``poker-lab`` sessions across one or more seeds on Tinker ``:free``."""
     model = require_free_tinker_model(base_model)
     require_zero_cost(0.0, HARD_MAX_USD)
     if enforce_window:
         require_training_window(clock())
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    seeds_list = [int(s) for s in deal_seeds]
 
     def guard() -> None:
         require_free_tinker_model(model)
@@ -393,7 +424,7 @@ def evaluate_lab6max_models(
         t0 = time.time()
         print(
             f"[eval:lab6max] {label} (uri={uri or 'base'}) opponent={opponent} "
-            f"seed={deal_seed} hands={hands} seats={seats}...",
+            f"seeds={seeds_list} hands={hands}x{len(seeds_list)} seats={seats}...",
             flush=True,
         )
         backend = grpo.TinkerBackend(
@@ -403,31 +434,49 @@ def evaluate_lab6max_models(
             effort=effort,
         )
         grpo._open_backend(backend, uri, uri, guard)
+        all_traj: list[grpo.Hand] = []
+        per_seed: dict[str, Any] = {}
         try:
             policy = backend.policy(guard)
-            traj = grpo.rust_rollout(
-                policy,
-                opponent,
-                deal_seed,
-                hands,
-                random.Random(deal_seed),
-                guard,
-                seats=seats,
-            )
+            for s in seeds_list:
+                guard()
+                traj = grpo.rust_rollout(
+                    policy,
+                    opponent,
+                    s,
+                    hands,
+                    random.Random(s),
+                    guard,
+                    seats=seats,
+                )
+                all_traj.extend(traj)
+                sn = max(1, len(traj))
+                sr = (sum(h.river_regret for h in traj) / sn) * 100.0
+                st = (sum(h.turn_regret for h in traj) / sn) * 100.0
+                sa = (sum(h.adjusted_bb for h in traj) / sn) * 100.0
+                per_seed[str(s)] = {
+                    "hands": len(traj),
+                    "river_cost_bb_per_100": round(sr, 2),
+                    "turn_cost_bb_per_100": round(st, 2),
+                    "combined_cost_bb_per_100": round(sr + st, 2),
+                    "adjusted_bb_per_100": round(sa, 2),
+                    "invalid": sum(h.invalid for h in traj),
+                }
+                print(f"[eval:lab6max]   {label} seed={s}: {json.dumps(per_seed[str(s)])}", flush=True)
         finally:
             backend.close()
 
-        n = len(traj)
-        river_bb100 = (sum(h.river_regret for h in traj) / max(1, n)) * 100.0
-        turn_bb100 = (sum(h.turn_regret for h in traj) / max(1, n)) * 100.0
-        adj_bb100 = (sum(h.adjusted_bb for h in traj) / max(1, n)) * 100.0
-        all_decs = [d for h in traj for d in h.decisions]
-        invalid = sum(h.invalid for h in traj)
+        n = len(all_traj)
+        river_bb100 = (sum(h.river_regret for h in all_traj) / max(1, n)) * 100.0
+        turn_bb100 = (sum(h.turn_regret for h in all_traj) / max(1, n)) * 100.0
+        adj_bb100 = (sum(h.adjusted_bb for h in all_traj) / max(1, n)) * 100.0
+        all_decs = [d for h in all_traj for d in h.decisions]
+        invalid = sum(h.invalid for h in all_traj)
         cot_share = (sum(bool(d.cot) for d in all_decs) / len(all_decs)) if all_decs else 0.0
         rec = {
             "uri": uri or "base",
             "opponent": opponent,
-            "seed": deal_seed,
+            "seeds": seeds_list,
             "hands": n,
             "seats": seats,
             "effort": effort,
@@ -438,6 +487,7 @@ def evaluate_lab6max_models(
             "turn_cost_bb_per_100": round(turn_bb100, 2),
             "combined_cost_bb_per_100": round(river_bb100 + turn_bb100, 2),
             "adjusted_bb_per_100": round(adj_bb100, 2),
+            "per_seed": per_seed,
             "elapsed_sec": round(time.time() - t0, 1),
         }
         summary[label] = rec
@@ -468,7 +518,7 @@ def build_parser() -> argparse.ArgumentParser:
     lab.add_argument("--models", nargs="+", required=True, help="label=base|tinker://...|run_dir")
     lab.add_argument("--out-dir", required=True, type=Path)
     lab.add_argument("--opponent", choices=["varied", "switching", "adaptive"], default="switching")
-    lab.add_argument("--seed", type=int, default=3_000_002)
+    lab.add_argument("--seeds", nargs="+", type=int, default=[9_100_001, 9_100_002, 9_100_003])
     lab.add_argument("--hands", type=int, default=40)
     lab.add_argument("--seats", type=int, default=6)
     lab.add_argument("--effort", type=float, default=DEFAULT_EFFORT)
@@ -502,7 +552,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             specs,
             args.out_dir,
             opponent=args.opponent,
-            deal_seed=args.seed,
+            deal_seeds=args.seeds,
             hands=args.hands,
             seats=args.seats,
             effort=args.effort,

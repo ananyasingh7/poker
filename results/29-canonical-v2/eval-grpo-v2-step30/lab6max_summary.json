@@ -1,0 +1,94 @@
+{
+  "base": {
+    "adjusted_bb_per_100": -322.23,
+    "combined_cost_bb_per_100": 1784.86,
+    "cot_share": 0.9523,
+    "decisions": 398,
+    "effort": 0.2,
+    "elapsed_sec": 8467.2,
+    "hands": 120,
+    "invalid": 19,
+    "opponent": "switching",
+    "per_seed": {
+      "9100001": {
+        "adjusted_bb_per_100": -157.5,
+        "combined_cost_bb_per_100": 1326.29,
+        "hands": 40,
+        "invalid": 3,
+        "river_cost_bb_per_100": 732.51,
+        "turn_cost_bb_per_100": 593.78
+      },
+      "9100002": {
+        "adjusted_bb_per_100": -271.68,
+        "combined_cost_bb_per_100": 1614.65,
+        "hands": 40,
+        "invalid": 5,
+        "river_cost_bb_per_100": 1229.32,
+        "turn_cost_bb_per_100": 385.33
+      },
+      "9100003": {
+        "adjusted_bb_per_100": -537.5,
+        "combined_cost_bb_per_100": 2413.64,
+        "hands": 40,
+        "invalid": 11,
+        "river_cost_bb_per_100": 1761.73,
+        "turn_cost_bb_per_100": 651.91
+      }
+    },
+    "river_cost_bb_per_100": 1241.19,
+    "seats": 6,
+    "seeds": [
+      9100001,
+      9100002,
+      9100003
+    ],
+    "turn_cost_bb_per_100": 543.68,
+    "uri": "base"
+  },
+  "grpo_v2_step30": {
+    "adjusted_bb_per_100": -229.31,
+    "combined_cost_bb_per_100": 1821.42,
+    "cot_share": 0.9485,
+    "decisions": 388,
+    "effort": 0.2,
+    "elapsed_sec": 8065.8,
+    "hands": 120,
+    "invalid": 20,
+    "opponent": "switching",
+    "per_seed": {
+      "9100001": {
+        "adjusted_bb_per_100": -150.0,
+        "combined_cost_bb_per_100": 1754.39,
+        "hands": 40,
+        "invalid": 6,
+        "river_cost_bb_per_100": 742.64,
+        "turn_cost_bb_per_100": 1011.75
+      },
+      "9100002": {
+        "adjusted_bb_per_100": -72.94,
+        "combined_cost_bb_per_100": 1271.03,
+        "hands": 40,
+        "invalid": 7,
+        "river_cost_bb_per_100": 1003.73,
+        "turn_cost_bb_per_100": 267.3
+      },
+      "9100003": {
+        "adjusted_bb_per_100": -465.0,
+        "combined_cost_bb_per_100": 2438.84,
+        "hands": 40,
+        "invalid": 7,
+        "river_cost_bb_per_100": 2137.45,
+        "turn_cost_bb_per_100": 301.39
+      }
+    },
+    "river_cost_bb_per_100": 1294.61,
+    "seats": 6,
+    "seeds": [
+      9100001,
+      9100002,
+      9100003
+    ],
+    "turn_cost_bb_per_100": 526.81,
+    "uri": "tinker://0cdb0977-3993-5b3d-b410-0dddce7708f8:train:0/external_weights/grpo-000030"
+  }
+}

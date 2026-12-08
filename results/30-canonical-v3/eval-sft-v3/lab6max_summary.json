@@ -1,0 +1,48 @@
+{
+  "sft_v3": {
+    "adjusted_bb_per_100": -131.25,
+    "combined_cost_bb_per_100": 1161.32,
+    "cot_share": 0.7327,
+    "decisions": 318,
+    "effort": 0.2,
+    "elapsed_sec": 5023.5,
+    "hands": 120,
+    "invalid": 85,
+    "opponent": "switching",
+    "per_seed": {
+      "9100001": {
+        "adjusted_bb_per_100": -70.0,
+        "combined_cost_bb_per_100": 1250.57,
+        "hands": 40,
+        "invalid": 36,
+        "river_cost_bb_per_100": 835.09,
+        "turn_cost_bb_per_100": 415.48
+      },
+      "9100002": {
+        "adjusted_bb_per_100": -48.75,
+        "combined_cost_bb_per_100": 486.91,
+        "hands": 40,
+        "invalid": 16,
+        "river_cost_bb_per_100": 168.42,
+        "turn_cost_bb_per_100": 318.49
+      },
+      "9100003": {
+        "adjusted_bb_per_100": -275.0,
+        "combined_cost_bb_per_100": 1746.47,
+        "hands": 40,
+        "invalid": 33,
+        "river_cost_bb_per_100": 1308.09,
+        "turn_cost_bb_per_100": 438.38
+      }
+    },
+    "river_cost_bb_per_100": 770.53,
+    "seats": 6,
+    "seeds": [
+      9100001,
+      9100002,
+      9100003
+    ],
+    "turn_cost_bb_per_100": 390.78,
+    "uri": "tinker://383ddbb6-1588-5551-9abe-7da28e4f307e:train:0/external_weights/final"
+  }
+}

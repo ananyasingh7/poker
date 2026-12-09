@@ -248,6 +248,7 @@ def group_decision_datums(
     *,
     invalid_adv_penalty: float = DEFAULT_INVALID_DECISION_ADV_PENALTY,
     adv_clip: float | None = DEFAULT_ADV_CLIP,
+    target_max_tokens: int | None = None,
 ) -> tuple[list[dict[str, list[int] | list[float]]], list[float]]:
     """Street-level credit assignment across identical-deal GRPO peers.
 
@@ -287,6 +288,13 @@ def group_decision_datums(
                 eff_adv = graded_adv_map[(p_idx, d_idx)]
             else:
                 eff_adv = early_advs[p_idx]
+            if (
+                dec.valid
+                and target_max_tokens is not None
+                and target_max_tokens > 0
+                and len(dec.tokens) > target_max_tokens
+            ):
+                eff_adv -= 0.25
             if adv_clip is not None and adv_clip > 0.0:
                 eff_adv = max(-float(adv_clip), min(float(adv_clip), eff_adv))
             payloads.append(
@@ -1004,6 +1012,7 @@ class TinkerBackend:
         max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = DEFAULT_TEMPERATURE,
         effort: float = DEFAULT_EFFORT,
+        reask_on_truncation: bool = False,
     ):
         require_free_tinker_model(model)
         if model != BASE_MODEL:
@@ -1022,11 +1031,13 @@ class TinkerBackend:
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.effort = float(effort)
+        self.reask_on_truncation = bool(reask_on_truncation)
         self.client: Any = None
         self.reference: Any = None
         self.tokenizer: Any = None
         self.renderer: Any = None
         self.header: list[int] = []
+        self.answer_header: list[int] = []
         self.stops: list[int] = []
         self._snapshot_samplers: dict[str, Any] = {}
 
@@ -1115,6 +1126,16 @@ class TinkerBackend:
         if self._native_thinking:
             self.header = []
             self.stops = list(self.renderer.get_stop_sequences())
+            try:
+                u = [{"role": "user", "content": "hello"}]
+                ex = u + [{"role": "assistant", "content": "hello"}]
+                full = self.renderer.build_supervised_examples(ex)[0][0].to_ints()
+                off = self.renderer.build_generation_prompt(u).length
+                hdr = list(full[off : off + 2])
+                if self.tokenizer.decode(hdr) == "<|message_model|><|content_text|>":
+                    self.answer_header = hdr
+            except Exception:
+                self.answer_header = []
         else:
             user = [{"role": "user", "content": "hello"}]
             example = user + [{"role": "assistant", "content": "hello"}]
@@ -1174,6 +1195,55 @@ class TinkerBackend:
                 )
                 ref = [float(x) for x in probs[len(prompt) :]]
             if seq.stop_reason != "stop":
+                if self.reask_on_truncation and not compute_ref and self.answer_header:
+                    reask_msgs = messages + [
+                        {
+                            "role": "user",
+                            "content": 'Do not think. Output ONLY the single legal JSON action object {"action":...,"amount":...} right now.',
+                        }
+                    ]
+                    reask_prompt = (
+                        self.renderer.build_generation_prompt(reask_msgs, effort=0.0).to_ints()
+                        + self.answer_header
+                    )
+                    if self.sdk is not None and hasattr(self.sdk, "SamplingParams"):
+                        rparams = self.sdk.SamplingParams(
+                            max_tokens=128,
+                            temperature=0.0,
+                            seed=seed,
+                            stop=self.stops,
+                        )
+                    else:
+                        rparams = {
+                            "max_tokens": 128,
+                            "temperature": 0.0,
+                            "seed": seed,
+                            "stop": list(self.stops),
+                        }
+                    guard()
+                    rseq = _resolved(
+                        sampler.sample(
+                            prompt=self._model_input(reask_prompt),
+                            num_samples=1,
+                            sampling_params=rparams,
+                        )
+                    ).sequences[0]
+                    rtoks = list(rseq.tokens)
+                    rvis = rtoks[:-1] if rtoks and rtoks[-1] in self.stops else rtoks
+                    rtext = (
+                        self.tokenizer.decode(rvis)
+                        .replace("<|end_message|>", "")
+                        .replace("<|content_model_end_sampling|>", "")
+                        .strip()
+                    )
+                    return Decision(
+                        text=rtext,
+                        prompt=list(reask_prompt),
+                        tokens=rtoks,
+                        logprobs=[float(x) for x in rseq.logprobs],
+                        reference=[],
+                        valid=True,
+                    )
                 text = ""
             elif self._native_thinking:
                 parsed_msg, _term = self.renderer.parse_response(tokens)
@@ -1411,6 +1481,96 @@ def _invoke_rollout(
     return rollout_runner(policy, opponent, deal, hands, rng, guard, **kwargs)
 
 
+def _pokerbench_grpo_datums(
+    policy: Callable[[str, int, bool], Decision],
+    spots: Sequence[dict[str, Any]],
+    group_size: int,
+    kl: float,
+    rng: random.Random,
+    guard: Callable[[], None],
+    *,
+    target_max_tokens: int | None = None,
+    adv_clip: float | None = DEFAULT_ADV_CLIP,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """Run G=group_size verifiable PokerBench GTO rollouts per spot and return GRPO datums."""
+    payloads: list[dict[str, Any]] = []
+    n_exact = 0
+    n_type = 0
+    n_inv = 0
+    n_total = 0
+
+    for row in spots:
+        tr = cs.pokerbench_to_canonical(row, chip_scale=10, include_aids=True)
+        obs = tr["observation"]
+        user_json = cs.serialize_observation(obs)
+        gold_act, gold_amt = tr["gold_canonical"]
+        legal = obs["legal"]
+        seeds = [rng.getrandbits(64) for _ in range(group_size)]
+
+        def _one(s: int) -> Decision:
+            guard()
+            return policy(user_json, s, True)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=group_size) as pool:
+            decs = list(pool.map(_one, seeds))
+
+        pb_rewards: list[float] = []
+        for dec in decs:
+            n_total += 1
+            if not dec.valid or not dec.text.strip():
+                dec.valid = False
+                n_inv += 1
+                pb_rewards.append(-1.5)
+                continue
+            try:
+                pred = cs.parse_canonical_action(dec.text, legal=legal)
+            except ValueError:
+                dec.valid = False
+                n_inv += 1
+                pb_rewards.append(-1.5)
+                continue
+            pact = pred["action"]
+            pamt = pred.get("amount")
+            if pact == gold_act:
+                n_type += 1
+                exact = False
+                if gold_act != "raise_to":
+                    exact = True
+                elif pamt is not None and gold_amt is not None:
+                    exact = (pamt == gold_amt) or (
+                        gold_amt > 0 and abs(pamt - gold_amt) / float(gold_amt) <= 0.12
+                    )
+                if exact:
+                    n_exact += 1
+                    rew = 1.0
+                else:
+                    rew = 0.35
+            else:
+                rew = -0.5
+            if (
+                target_max_tokens is not None
+                and target_max_tokens > 0
+                and len(dec.tokens) > target_max_tokens
+            ):
+                rew -= 0.2
+            pb_rewards.append(rew)
+
+        advs = advantages(pb_rewards)
+        for dec, adv in zip(decs, advs):
+            eff_adv = -float(DEFAULT_INVALID_DECISION_ADV_PENALTY) if not dec.valid else adv
+            if adv_clip is not None and adv_clip > 0.0:
+                eff_adv = max(-float(adv_clip), min(float(adv_clip), eff_adv))
+            payloads.append(datum(dec, eff_adv, kl))
+
+    stats = {
+        "pb_exact_rate": (n_exact / n_total) if n_total else 0.0,
+        "pb_type_rate": (n_type / n_total) if n_total else 0.0,
+        "pb_invalid": float(n_inv),
+        "pb_rollouts": float(n_total),
+    }
+    return payloads, stats
+
+
 def run_training(
     run_dir: Path | str,
     *,
@@ -1434,6 +1594,9 @@ def run_training(
     graded_only: bool = False,
     parallel_rollouts: bool | None = None,
     enforce_window: bool = True,
+    pokerbench_spots: Path | str | None = None,
+    pokerbench_batch: int = 2,
+    target_max_tokens: int = 0,
 ) -> dict[str, Any]:
     """Run or resume Stage 2C GRPO training inside the 23:30-05:30 window."""
     # Resolve the clock at call time so module-level patches (and tests) take effect.
@@ -1588,6 +1751,15 @@ def run_training(
             _open_backend(service, state["weights"] or parent, parent, guard)
 
             active_pool = ("varied", "switching", "adaptive") if graded_only else POOL
+            pb_pool: list[dict[str, Any]] = []
+            if pokerbench_spots is not None:
+                pb_path = Path(pokerbench_spots)
+                pb_pool = [
+                    json.loads(line)
+                    for line in pb_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+            t_max = int(target_max_tokens) if target_max_tokens and target_max_tokens > 0 else None
             use_parallel = (
                 (rollout_runner is rust_rollout and group_size > 1)
                 if parallel_rollouts is None
@@ -1656,13 +1828,28 @@ def run_training(
                 rewards: list[float] = []
                 scores: list[float] = []
                 for peers in zip(*group):
-                    peer_payloads, returns = group_decision_datums(peers, kl)
+                    peer_payloads, returns = group_decision_datums(
+                        peers, kl, target_max_tokens=t_max
+                    )
                     rewards.extend(returns)
                     payloads.extend(peer_payloads)
                     for h in peers:
                         scores.append(
                             1.0 if h.adjusted_bb > 0.0 else (0.5 if h.adjusted_bb == 0.0 else 0.0)
                         )
+                pb_stats: dict[str, float] = {}
+                if pb_pool and pokerbench_batch > 0:
+                    chosen = [pb_pool[rng.randrange(len(pb_pool))] for _ in range(pokerbench_batch)]
+                    pb_payloads, pb_stats = _pokerbench_grpo_datums(
+                        policy,
+                        chosen,
+                        group_size,
+                        kl,
+                        rng,
+                        guard,
+                        target_max_tokens=t_max,
+                    )
+                    payloads.extend(pb_payloads)
                 if not payloads:
                     raise ValueError("No policy decisions recorded in group rollout")
 
@@ -1722,6 +1909,7 @@ def run_training(
                     "mean_turn_regret": fmean(h.turn_regret for h in all_hands),
                     "graded_opponent": opponent in ("varied", "switching", "adaptive"),
                     "checkpoint": weights,
+                    **pb_stats,
                 }
                 state["metrics"].append(metric_row)
                 atomic(state_file, state)
@@ -1769,6 +1957,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--learning-rate", type=float, default=DEFAULT_LEARNING_RATE)
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     parser.add_argument("--graded-only", action="store_true", help="Train on graded opponent pools only (varied, switching, adaptive)")
+    parser.add_argument("--pokerbench-spots", type=Path, default=None, help="Optional PokerBench train JSONL to mix verifiable GTO rollouts every step")
+    parser.add_argument("--pokerbench-batch", type=int, default=2, help="PokerBench spots per GRPO step when --pokerbench-spots is set")
+    parser.add_argument("--target-max-tokens", type=int, default=0, help="Soft token budget penalty above this length (0 disables)")
     parser.add_argument(
         "--allow-anytime",
         action="store_true",
@@ -1795,6 +1986,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             graded_only=args.graded_only,
             max_external_checkpoints=args.max_external_checkpoints,
             enforce_window=not args.allow_anytime,
+            pokerbench_spots=args.pokerbench_spots,
+            pokerbench_batch=args.pokerbench_batch,
+            target_max_tokens=args.target_max_tokens,
         )
     except (RuntimeError, ValueError) as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)

@@ -309,6 +309,29 @@
   .plate:not(.hero) .plate-stack { color: var(--ink); }
   .plate-sub { font-size: 12px; opacity: 0.72; }
 
+  /* Color-coded Last-Action Badge attached right to each player plate (PokerStars / GGPoker style) */
+  .action-badge {
+    position: absolute;
+    top: -13px;
+    right: 10px;
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 900;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    box-shadow: 0 3px 0 rgba(0, 0, 0, 0.55);
+    border: 2px solid var(--card-edge);
+    white-space: nowrap;
+    z-index: 16;
+  }
+  .action-badge.act-check { background: var(--blue); color: #fff; border-color: #8aa0ff; }
+  .action-badge.act-call  { background: var(--felt-dark); color: #fff; border-color: var(--good); }
+  .action-badge.act-raise { background: var(--chip); color: var(--card-ink); border-color: var(--chip-edge); }
+  .action-badge.act-allin { background: var(--red); color: #fff; border-color: #ff9c94; }
+  .action-badge.act-fold  { background: #3b2323; color: #f2b4b0; border-color: var(--bad); }
+  .action-badge.act-blind { background: var(--panel-row); color: var(--dim); border-color: var(--plate-edge); }
+
   /* Turn indicator right beside hero plate */
   .turn-pill {
     position: absolute;
@@ -352,6 +375,8 @@
     user-select: none;
   }
   .card.red { color: var(--red); }
+  .card.suit-d { color: #2d6cdf; }
+  .card.suit-c { color: #1f8a4c; }
   .card.back {
     background: repeating-linear-gradient(45deg, var(--back), var(--back) 6px, var(--back-dark) 6px, var(--back-dark) 12px);
     color: transparent;
@@ -386,6 +411,17 @@
     box-shadow: 0 4px 0 var(--shadow);
   }
   .raise-tray button { font-size: 13px; padding: 6px 11px; }
+  .raise-tray button.preset-active { background: var(--felt-dark); border-color: var(--good); color: #fff; font-weight: 800; }
+  .raise-tray button.confirm-raise {
+    background: var(--felt);
+    border: 2px solid var(--good);
+    color: #fff;
+    font-weight: 900;
+    font-size: 14px;
+    padding: 7px 16px;
+    box-shadow: 0 0 12px rgba(116, 211, 145, 0.45);
+  }
+  .raise-tray button.confirm-raise:hover { background: var(--felt-light); }
   .raise-tray input[type="range"] { flex: 1; min-width: 140px; accent-color: var(--good); padding: 0; }
   .raise-tray input[type="number"] { width: 82px; text-align: center; font-weight: 800; font-size: 14px; }
 
@@ -410,6 +446,13 @@
     box-shadow: 0 4px 0 var(--shadow);
   }
   .act-tile:hover:not(:disabled) { background: #142219; border-color: #9be8b2; color: #9be8b2; }
+  .act-tile.raise-armed {
+    background: var(--felt);
+    border-color: var(--chip);
+    color: #fff;
+    box-shadow: 0 0 0 3px rgba(240, 216, 74, 0.4), 0 4px 0 var(--shadow);
+  }
+  .act-tile.raise-armed:hover:not(:disabled) { background: var(--felt-light); color: #fff; border-color: var(--chip); }
   .act-tile.fold-tile { border-color: var(--bad); color: var(--bad); }
   .act-tile.fold-tile:hover:not(:disabled) { background: #261414; border-color: #ff8e86; color: #ff8e86; }
   .act-tile:disabled {
@@ -550,6 +593,7 @@
       <span id="phaseBadge" class="badge live">LIVE</span>
     </div>
     <div class="top-actions">
+      <button id="deckBtn" title="Toggle 4-color deck">4-COLOR DECK</button>
       <button id="copySpecBtn" title="Copy read-only live spectator link">COPY SPECTATOR LINK</button>
       <button id="pauseBtn" title="Pause / Resume (Space)">PAUSE</button>
       <button id="restartTopBtn" title="Restart 200 BB match">RESTART</button>
@@ -563,7 +607,8 @@
         <!-- AI Seat centered on top rail -->
         <div class="seat-anchor ai-pos">
           <div id="aiCards" class="hand-fan"></div>
-          <div id="aiPlate" class="plate">
+          <div id="aiPlate" class="plate" style="position:relative;">
+            <div id="aiActionBadge" class="action-badge hidden"></div>
             <div id="aiName" class="plate-name">AI · grpo_v3</div>
             <div id="aiStack" class="plate-stack">400</div>
             <div id="aiSub" class="plate-sub">200.0 BB</div>
@@ -597,7 +642,8 @@
         <!-- Human Seat centered on bottom rail -->
         <div class="seat-anchor human-pos">
           <div id="humanCards" class="hand-fan"></div>
-          <div id="humanPlate" class="plate hero">
+          <div id="humanPlate" class="plate hero" style="position:relative;">
+            <div id="humanActionBadge" class="action-badge hidden"></div>
             <div id="humanName" class="plate-name">You</div>
             <div id="humanStack" class="plate-stack">400</div>
             <div id="humanSub" class="plate-sub">200.0 BB</div>
@@ -640,6 +686,7 @@ let activeTab = "mind";
 let reviewHandIndex = null;
 let raiseTrayOpen = false;
 let raiseValCache = null;
+let fourColorDeck = localStorage.getItem("hu_4color") === "1";
 let pollTimer = null;
 let modelsMap = {};
 
@@ -649,8 +696,47 @@ function cardHtml(code, extraClass = "") {
   if (!code || code === "??") return `<div class="card back ${extraClass}">??</div>`;
   const rank = code[0];
   const suit = code[1];
-  const cls = RED_SUITS.has(suit) ? "red" : "";
+  let cls = "";
+  if (fourColorDeck) {
+    if (suit === "h") cls = "red";
+    else if (suit === "d") cls = "suit-d";
+    else if (suit === "c") cls = "suit-c";
+  } else if (RED_SUITS.has(suit)) {
+    cls = "red";
+  }
   return `<div class="card ${cls} ${extraClass}"><span>${rank}</span><span>${SUIT_SYM[suit] || suit}</span></div>`;
+}
+
+function lastActionForSeat(actions, seat, currentStreet, isHandDone) {
+  if (!actions || !actions.length) return null;
+  // Prefer most recent voluntary action on current street; if hand is done or street just changed, show most recent action of that seat
+  const voluntary = actions.filter((a) => a.seat === seat && !a.action.startsWith("post_"));
+  if (!voluntary.length) {
+    const blind = actions.filter((a) => a.seat === seat);
+    return blind.length ? blind[blind.length - 1] : null;
+  }
+  const onStreet = voluntary.filter((a) => a.street === currentStreet);
+  if (onStreet.length) return onStreet[onStreet.length - 1];
+  if (isHandDone) return voluntary[voluntary.length - 1];
+  return null;
+}
+
+function renderActionBadge(el, actObj, seatStack) {
+  if (!actObj) {
+    el.classList.add("hidden");
+    return;
+  }
+  const a = actObj.action;
+  let label = a.toUpperCase();
+  let cls = "act-blind";
+  if (a === "post_sb") { label = `SB ${actObj.amount}`; cls = "act-blind"; }
+  else if (a === "post_bb") { label = `BB ${actObj.amount}`; cls = "act-blind"; }
+  else if (a === "check") { label = "CHECK"; cls = "act-check"; }
+  else if (a === "call") { label = seatStack === 0 ? `ALL-IN CALL ${actObj.amount}` : `CALL ${actObj.amount}`; cls = seatStack === 0 ? "act-allin" : "act-call"; }
+  else if (a === "raise_to") { label = seatStack === 0 ? `ALL-IN ${actObj.amount}` : `RAISE TO ${actObj.amount}`; cls = seatStack === 0 ? "act-allin" : "act-raise"; }
+  else if (a === "fold") { label = "FOLD"; cls = "act-fold"; }
+  el.textContent = label;
+  el.className = `action-badge ${cls}`;
 }
 
 function fmtAction(a, state) {
@@ -800,7 +886,15 @@ function getViewedData() {
   } else if (st.ai_busy || st.to_act === 1) {
     status = `AI (${st.model_id}) thinking on ${st.street.toUpperCase()}...`;
   } else {
-    status = `Hand #${st.hand_number} · ${st.street.toUpperCase()}`;
+    const vol = (st.actions || []).filter((a) => !a.action.startsWith("post_"));
+    const last = vol.length ? vol[vol.length - 1] : null;
+    if (last && last.seat === 1) {
+      status = `${fmtAction(last, st)} · Your turn (${st.street.toUpperCase()})`;
+    } else if (last) {
+      status = `${fmtAction(last, st)} · ${st.street.toUpperCase()}`;
+    } else {
+      status = `Hand #${st.hand_number} · ${st.street.toUpperCase()} · Your turn`;
+    }
   }
   return {
     isReview: false,
@@ -848,6 +942,13 @@ function render() {
   $("pauseBtn").classList.toggle("hidden", isSpectator);
   $("pauseBtn").textContent = st.paused ? "RESUME" : "PAUSE";
   $("restartTopBtn").classList.toggle("hidden", isSpectator);
+  $("deckBtn").textContent = fourColorDeck ? "4-COLOR: ON" : "4-COLOR: OFF";
+
+  // Seats on rail + clear color-coded last-action badges
+  const curStreet = v.isReview ? (v.board.length === 5 ? "river" : v.board.length === 4 ? "turn" : v.board.length === 3 ? "flop" : "preflop") : st.street;
+  const handDone = v.isReview || st.phase === "hand_complete" || st.phase === "match_over";
+  renderActionBadge($("aiActionBadge"), lastActionForSeat(v.actions, 1, curStreet, handDone), v.stacks[1]);
+  renderActionBadge($("humanActionBadge"), lastActionForSeat(v.actions, 0, curStreet, handDone), v.stacks[0]);
 
   // Seats on rail
   $("aiName").textContent = `AI · ${st.model_id}`;
@@ -964,29 +1065,44 @@ function renderActionDock(st, v) {
   const rHi = maxR !== null ? maxR : shortAi;
 
   let trayHtml = "";
+  let curRaiseVal = rLo;
   if (canRaise && raiseTrayOpen) {
-    const curVal = raiseValCache !== null ? Math.min(rHi, Math.max(rLo, raiseValCache)) : rLo;
-    raiseValCache = curVal;
-    const halfPot = Math.min(rHi, Math.max(rLo, st.committed_street[0] + Math.round(st.pot * 0.5)));
-    const threeQPot = Math.min(rHi, Math.max(rLo, st.committed_street[0] + Math.round(st.pot * 0.75)));
-    const fullPot = Math.min(rHi, Math.max(rLo, st.committed_street[0] + st.pot));
+    curRaiseVal = raiseValCache !== null ? Math.min(rHi, Math.max(rLo, raiseValCache)) : rLo;
+    raiseValCache = curRaiseVal;
+    const isPreflop = st.street === "preflop";
+    const presets = isPreflop
+      ? [
+          { lbl: "MIN", val: rLo },
+          { lbl: "2.5x", val: Math.min(rHi, Math.max(rLo, 5)) },
+          { lbl: "3x", val: Math.min(rHi, Math.max(rLo, 6)) },
+          { lbl: "POT", val: Math.min(rHi, Math.max(rLo, st.committed_street[0] + st.pot)) },
+          { lbl: "ALL-IN", val: rHi },
+        ]
+      : [
+          { lbl: "MIN", val: rLo },
+          { lbl: "33%", val: Math.min(rHi, Math.max(rLo, st.committed_street[0] + Math.round(st.pot * 0.33))) },
+          { lbl: "50%", val: Math.min(rHi, Math.max(rLo, st.committed_street[0] + Math.round(st.pot * 0.5))) },
+          { lbl: "75%", val: Math.min(rHi, Math.max(rLo, st.committed_street[0] + Math.round(st.pot * 0.75))) },
+          { lbl: "POT", val: Math.min(rHi, Math.max(rLo, st.committed_street[0] + st.pot)) },
+          { lbl: "ALL-IN", val: rHi },
+        ];
+    const presetBtns = presets.map((p) =>
+      `<button class="${curRaiseVal === p.val ? "preset-active" : ""}" onclick="setRaise(${p.val})">${p.lbl}</button>`
+    ).join("");
     trayHtml = `
       <div class="raise-tray">
-        <div class="row-inline">
-          <button onclick="setRaise(${rLo})">MIN</button>
-          <button onclick="setRaise(${halfPot})">½P</button>
-          <button onclick="setRaise(${threeQPot})">¾P</button>
-          <button onclick="setRaise(${fullPot})">POT</button>
-          <button onclick="setRaise(${rHi})">ALL-IN</button>
-        </div>
-        <input id="raiseSlider" type="range" min="${rLo}" max="${rHi}" value="${curVal}" oninput="syncRaiseVal(this.value)" />
-        <input id="raiseNum" type="number" min="${rLo}" max="${rHi}" value="${curVal}" oninput="syncRaiseVal(this.value)" />
-        <button id="raiseGoBtn" class="good" onclick="submitRaise()">RAISE TO ${curVal}</button>
-        <button onclick="toggleRaiseTray(false)">✕</button>
+        <div class="row-inline">${presetBtns}</div>
+        <input id="raiseSlider" type="range" min="${rLo}" max="${rHi}" value="${curRaiseVal}" oninput="syncRaiseVal(this.value)" onwheel="nudgeRaise(event, ${rLo}, ${rHi})" />
+        <input id="raiseNum" type="number" min="${rLo}" max="${rHi}" value="${curRaiseVal}" oninput="syncRaiseVal(this.value)" onwheel="nudgeRaise(event, ${rLo}, ${rHi})" />
+        <button id="raiseGoBtn" class="confirm-raise" onclick="submitRaise()">CONFIRM ${curRaiseVal} (ENTER)</button>
+        <button onclick="toggleRaiseTray(false)" title="Cancel (Esc)">✕</button>
       </div>`;
   }
 
-  const raiseLabel = st.committed_street[0] === 0 && !canCall ? "BET" : "RAISE";
+  const baseRaiseLabel = st.committed_street[0] === 0 && !canCall ? "BET" : "RAISE";
+  const raiseTileArmed = canRaise && raiseTrayOpen;
+  const raiseTileText = raiseTileArmed ? `CONFIRM ${baseRaiseLabel} ${curRaiseVal}` : baseRaiseLabel;
+  const raiseTileClick = raiseTileArmed ? "submitRaise()" : "toggleRaiseTray(true)";
   dock.innerHTML = `
     ${trayHtml}
     <div class="action-grid">
@@ -994,9 +1110,9 @@ function renderActionDock(st, v) {
         <span class="hotkey">C</span>
         ${canCall ? `CALL ${legal.call}` : "CALL"}
       </button>
-      <button class="act-tile" ${canRaise ? "" : "disabled"} onclick="toggleRaiseTray()">
+      <button id="raiseTileBtn" class="act-tile ${raiseTileArmed ? "raise-armed" : ""}" ${canRaise ? "" : "disabled"} onclick="${raiseTileClick}">
         <span class="hotkey">R</span>
-        ${raiseLabel}
+        ${raiseTileText}
       </button>
       <button class="act-tile" ${canCheck ? "" : "disabled"} onclick="doAction('check', null)">
         <span class="hotkey">K</span>
@@ -1104,6 +1220,13 @@ window.toggleRaiseTray = (force) => {
 };
 window.setRaise = (val) => {
   raiseValCache = parseInt(val, 10);
+  render();
+};
+window.nudgeRaise = (e, lo, hi) => {
+  e.preventDefault();
+  const delta = e.deltaY < 0 ? 2 : -2;
+  const base = raiseValCache !== null ? raiseValCache : lo;
+  raiseValCache = Math.min(hi, Math.max(lo, base + delta));
   syncRaiseVal(raiseValCache);
 };
 window.syncRaiseVal = (val) => {
@@ -1112,9 +1235,14 @@ window.syncRaiseVal = (val) => {
   const sl = $("raiseSlider");
   const num = $("raiseNum");
   const btn = $("raiseGoBtn");
+  const tile = $("raiseTileBtn");
   if (sl) sl.value = raiseValCache;
   if (num) num.value = raiseValCache;
-  if (btn) btn.textContent = `RAISE TO ${raiseValCache}`;
+  if (btn) btn.textContent = `CONFIRM ${raiseValCache} (ENTER)`;
+  if (tile && raiseTrayOpen) {
+    const base = appState && appState.committed_street[0] === 0 && !(appState.legal && appState.legal.call !== null) ? "BET" : "RAISE";
+    tile.innerHTML = `<span class="hotkey">R</span>CONFIRM ${base} ${raiseValCache}`;
+  }
 };
 window.submitRaise = () => {
   if (raiseValCache !== null) {
@@ -1226,6 +1354,11 @@ $("createBtn").addEventListener("click", async () => {
 });
 
 $("refreshRoomsBtn").addEventListener("click", loadRooms);
+$("deckBtn").addEventListener("click", () => {
+  fourColorDeck = !fourColorDeck;
+  localStorage.setItem("hu_4color", fourColorDeck ? "1" : "0");
+  render();
+});
 $("pauseBtn").addEventListener("click", () => doPause());
 $("restartTopBtn").addEventListener("click", () => {
   if (confirm("Restart a fresh 200 BB freezeout match?")) doRestart();
@@ -1270,7 +1403,9 @@ document.addEventListener("keydown", (e) => {
     else if (k === "k" && appState.legal.check) { e.preventDefault(); doAction("check", null); }
     else if (k === "f" && appState.legal.fold) { e.preventDefault(); doAction("fold", null); }
     else if (k === "r" && (appState.legal.min_raise_to !== null || appState.legal.short_all_in_to !== null)) {
-      e.preventDefault(); toggleRaiseTray();
+      e.preventDefault();
+      if (raiseTrayOpen) submitRaise();
+      else toggleRaiseTray(true);
     }
   }
 });

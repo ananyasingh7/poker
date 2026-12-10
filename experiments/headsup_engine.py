@@ -202,6 +202,7 @@ class HeadsUpMatch:
         self.last_raise_size = BIG_BLIND
         self.to_act: int | None = None
         self.actions: list[dict[str, Any]] = []
+        self.canonical_history: list[dict[str, Any]] = []
         self.current_thoughts: list[ThoughtRecord] = []
         self.last_result_text = ""
 
@@ -263,6 +264,7 @@ class HeadsUpMatch:
         self.all_in = [False, False]
         self.acted_this_street = [False, False]
         self.actions = []
+        self.canonical_history = []
         self.current_thoughts = []
         self.last_result_text = ""
         self._human_vpip_this_hand = False
@@ -277,6 +279,8 @@ class HeadsUpMatch:
         self.last_raise_size = BIG_BLIND
         self.actions.append({"street": "preflop", "seat": sb, "action": "post_sb", "amount": sb_amt})
         self.actions.append({"street": "preflop", "seat": bb, "action": "post_bb", "amount": bb_amt})
+        self.canonical_history.append({"event": "blind", "seat": sb, "amount": sb_amt})
+        self.canonical_history.append({"event": "blind", "seat": bb, "amount": bb_amt})
 
         # If either player was forced all-in by blinds, run out board immediately
         if self.all_in[0] or self.all_in[1]:
@@ -374,6 +378,7 @@ class HeadsUpMatch:
                 raise ValueError("Fold is not legal when nothing to call")
             self.folded[seat] = True
             self.actions.append({"street": self.street, "seat": seat, "action": "fold", "amount": None})
+            self.canonical_history.append({"event": "act", "seat": seat, "action": {"type": "fold"}})
             self._finish_by_fold(winner=1 - seat)
             return self.actions[-1]
 
@@ -382,6 +387,7 @@ class HeadsUpMatch:
                 raise ValueError("Check is not legal when facing a bet")
             self.acted_this_street[seat] = True
             self.actions.append({"street": self.street, "seat": seat, "action": "check", "amount": None})
+            self.canonical_history.append({"event": "act", "seat": seat, "action": {"type": "check"}})
         elif act == "call":
             if legal["call"] is None:
                 raise ValueError("Call is not legal")
@@ -390,6 +396,7 @@ class HeadsUpMatch:
                 self._human_vpip_this_hand = True
             self.acted_this_street[seat] = True
             self.actions.append({"street": self.street, "seat": seat, "action": "call", "amount": paid})
+            self.canonical_history.append({"event": "act", "seat": seat, "action": {"type": "call"}})
         else:
             # raise_to
             if amount is None or isinstance(amount, bool) or not isinstance(amount, int):
@@ -418,6 +425,9 @@ class HeadsUpMatch:
                 self._human_vpip_this_hand = True
                 self._human_pfr_this_hand = True
             self.actions.append({"street": self.street, "seat": seat, "action": "raise_to", "amount": new_bet})
+            self.canonical_history.append(
+                {"event": "act", "seat": seat, "action": {"type": "raise_to", "amount": new_bet}}
+            )
 
         # Advance turn, street, or showdown
         opp = 1 - seat
@@ -448,6 +458,9 @@ class HeadsUpMatch:
             self.board.extend([self.deck.pop(), self.deck.pop(), self.deck.pop()])
         else:
             self.board.append(self.deck.pop())
+        self.canonical_history.append(
+            {"event": "board", "street": self.street.capitalize(), "cards": list(self.board)}
+        )
         self.committed_street = [0, 0]
         self.current_bet = 0
         self.last_raise_size = BIG_BLIND
@@ -529,62 +542,36 @@ class HeadsUpMatch:
             self.phase = "hand_complete"
 
     def build_ai_observation(self) -> dict[str, Any]:
-        """Construct the exact canonical ``poker_action_v2`` PlayerView for Seat 1 (AI)."""
+        """Construct the exact canonical Rust ``PlayerView`` + full ``decision_aids`` for Seat 1 (AI)."""
         legal = self.legal_actions(1)
-        to_call = legal["call"] or 0
-        pot_odds = round(to_call / (self.pot + to_call), 4) if to_call > 0 else 0.0
-        eff_stack = min(self.stacks[0], self.stacks[1])
-        spr = round(eff_stack / max(1, self.pot), 2)
-        played = max(1, len(self.history))
-        vpip = round(self.human_vpip_hands / played, 3) if self.history else None
-        pfr = round(self.human_pfr_hands / played, 3) if self.history else None
-
-        obs: dict[str, Any] = {
-            "protocol": 2,
+        view: dict[str, Any] = {
+            "protocol": 1,
             "seat": 1,
             "button": self.button,
-            "hand": self.hand_number,
-            "street": self.street,
-            "blinds": [SMALL_BLIND, BIG_BLIND],
-            "pot": self.pot,
+            "street": self.street.capitalize(),
             "hole": list(self.holes[1]),
             "board": list(self.board),
+            "pot": self.pot,
             "players": [
                 {
                     "seat": 0,
                     "stack": self.stacks[0],
-                    "committed": self.committed_street[0],
-                    "total_committed": self.committed_total[0],
+                    "committed": self.committed_total[0],
+                    "street_committed": self.committed_street[0],
                     "folded": self.folded[0],
-                    "all_in": self.all_in[0],
                 },
                 {
                     "seat": 1,
                     "stack": self.stacks[1],
-                    "committed": self.committed_street[1],
-                    "total_committed": self.committed_total[1],
+                    "committed": self.committed_total[1],
+                    "street_committed": self.committed_street[1],
                     "folded": self.folded[1],
-                    "all_in": self.all_in[1],
                 },
             ],
-            "history": list(self.actions),
+            "history": list(self.canonical_history),
             "legal": legal,
-            "decision_aids": {
-                "to_call": to_call,
-                "pot_odds": pot_odds,
-                "effective_stack": eff_stack,
-                "spr": spr,
-            },
-            "hud_stats": [
-                {
-                    "seat": 0,
-                    "hands_played": len(self.history),
-                    "vpip": vpip,
-                    "pfr": pfr,
-                }
-            ],
         }
-        return obs
+        return cs.build_canonical_observation(view, include_aids=True)
 
     def serialize_ai_prompt(self) -> str:
         return cs.serialize_observation(self.build_ai_observation())

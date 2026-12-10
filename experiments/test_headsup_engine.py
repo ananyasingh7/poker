@@ -178,3 +178,52 @@ def test_server_auth_rooms_spectator_and_mock_play():
                 await asyncio.sleep(0.05)
 
     asyncio.run(_run())
+
+
+def test_canonical_decision_aids_river_parity():
+    """Verify build_ai_observation emits the full canonical Rust PlayerView + 21-field decision_aids."""
+    m = hu.HeadsUpMatch(model_id="grpo_v3", starting_stack=400, seed=123, player_name="Ananya")
+    # Advance to hand 2 so Seat 1 (AI) is button/SB, then set up the exact Hand #2 river spot
+    m.apply_action(0, "fold")
+    m.start_next_hand()
+    assert m.button == 1
+    m.holes = [["Jd", "Ac"], ["7c", "Ah"]]
+    # Preflop: AI raises to 4, Human 3-bets to 10, AI calls
+    m.apply_action(1, "raise_to", 4)
+    m.apply_action(0, "raise_to", 10)
+    m.apply_action(1, "call")
+    assert m.street == "flop"
+    m.board = ["7d", "Ts", "Kc"]
+    m.canonical_history[-1]["cards"] = list(m.board)
+    # Flop: Human bets 7, AI calls
+    m.apply_action(0, "raise_to", 7)
+    m.apply_action(1, "call")
+    assert m.street == "turn"
+    m.board = ["7d", "Ts", "Kc", "Qc"]
+    m.canonical_history[-1]["cards"] = list(m.board)
+    # Turn: check, check
+    m.apply_action(0, "check")
+    m.apply_action(1, "check")
+    assert m.street == "river"
+    m.board = ["7d", "Ts", "Kc", "Qc", "6h"]
+    m.canonical_history[-1]["cards"] = list(m.board)
+    # River: Human bets 34
+    m.apply_action(0, "raise_to", 34)
+    assert m.to_act == 1
+
+    obs = m.build_ai_observation()
+    assert obs["street"] == "River"
+    aids = obs["decision_aids"]
+    assert aids["big_blind"] == 2
+    assert aids["hand"] == "A7o"
+    assert aids["made_hand"] == "pair"
+    assert aids["best_five"]["category"] == "pair"
+    assert aids["best_five"]["description"] == "pair, Sevens, A/K/Q kickers"
+    assert aids["raises_this_street"] == 1
+    assert aids["last_raiser_this_street"] == 0
+    windows = [w["window"] for w in aids["board_texture"]["straight_windows"]]
+    assert "T-J-Q-K-A" in windows
+    assert "9-T-J-Q-K" in windows
+    assert aids["blocker_cards"]["blocks_top_straight"] is True
+    assert aids["blocker_cards"]["top_straight_window"] == "T-J-Q-K-A"
+

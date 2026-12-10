@@ -322,7 +322,11 @@ class ArenaApp:
     # --- HTTP handlers ---
     async def index(self, req: web.Request) -> web.Response:
         html = HTML_PATH.read_text(encoding="utf-8")
-        return web.Response(text=html, content_type="text/html")
+        return web.Response(
+            text=html,
+            content_type="text/html",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
 
     async def api_auth(self, req: web.Request) -> web.Response:
         data = await req.json()

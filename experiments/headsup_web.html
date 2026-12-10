@@ -686,6 +686,7 @@ let activeTab = "mind";
 let reviewHandIndex = null;
 let raiseTrayOpen = false;
 let raiseValCache = null;
+let lastDockKey = "";
 let fourColorDeck = localStorage.getItem("hu_4color") === "1";
 let pollTimer = null;
 let modelsMap = {};
@@ -995,8 +996,15 @@ function render() {
   renderSide(st, v);
 }
 
-function renderActionDock(st, v) {
+function renderActionDock(st, v, force = false) {
   const dock = $("actionDock");
+  const dockKey = JSON.stringify([
+    v.isReview, reviewHandIndex, isSpectator, st.phase, st.paused,
+    st.hand_number, st.street, st.pot, st.to_act, st.ai_busy,
+    (st.actions || []).length, raiseTrayOpen, raiseValCache,
+  ]);
+  if (!force && dockKey === lastDockKey) return;
+  lastDockKey = dockKey;
   if (v.isReview) {
     const prevDis = reviewHandIndex <= 0 ? "disabled" : "";
     const nextDis = reviewHandIndex >= st.history.length - 1 ? "disabled" : "";
@@ -1070,11 +1078,12 @@ function renderActionDock(st, v) {
     curRaiseVal = raiseValCache !== null ? Math.min(rHi, Math.max(rLo, raiseValCache)) : rLo;
     raiseValCache = curRaiseVal;
     const isPreflop = st.street === "preflop";
+    const curBet = Math.max(2, st.committed_street[0], st.committed_street[1]);
     const presets = isPreflop
       ? [
           { lbl: "MIN", val: rLo },
-          { lbl: "2.5x", val: Math.min(rHi, Math.max(rLo, 5)) },
-          { lbl: "3x", val: Math.min(rHi, Math.max(rLo, 6)) },
+          { lbl: "2.5x", val: Math.min(rHi, Math.max(rLo, Math.round(curBet * 2.5))) },
+          { lbl: "3x", val: Math.min(rHi, Math.max(rLo, Math.round(curBet * 3))) },
           { lbl: "POT", val: Math.min(rHi, Math.max(rLo, st.committed_street[0] + st.pot)) },
           { lbl: "ALL-IN", val: rHi },
         ]

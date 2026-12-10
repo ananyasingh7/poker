@@ -1,0 +1,1149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>poker-table · Heads-Up Arena</title>
+<style>
+  /* Exact palette from table/src/theme.rs */
+  :root {
+    --room: #16171b;
+    --room-dot: #1b1d22;
+    --felt: #2b8a4f;
+    --felt-light: #329b59;
+    --felt-dark: #1f6c3c;
+    --felt-mark: #247a45;
+    --rail: #12281b;
+    --rail-side: #08110c;
+    --shadow: #0d0e11;
+    --ink: #f2efe2;
+    --dim: #a3a294;
+    --faint: #63655f;
+    --plate: #0c0d0f;
+    --plate-edge: #3a3d44;
+    --panel: #0f1013;
+    --panel-edge: #2b2d33;
+    --panel-row: #17191d;
+    --chip: #f0d84a;
+    --chip-edge: #8d7412;
+    --red: #db4a40;
+    --card: #f4f1e4;
+    --card-edge: #25262a;
+    --card-ink: #1b1c20;
+    --back: #c8655b;
+    --back-dark: #a54b43;
+    --blue: #4d6bfe;
+    --good: #74d391;
+    --bad: #ec6a60;
+    --mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background-color: var(--room);
+    background-image: radial-gradient(var(--room-dot) 1.5px, transparent 1.5px);
+    background-size: 14px 14px;
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+
+  button, input, select {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink);
+  }
+  button {
+    background: var(--panel-row);
+    border: 1px solid var(--plate-edge);
+    padding: 6px 11px;
+    cursor: pointer;
+    border-radius: 3px;
+    transition: background 0.1s, border-color 0.1s;
+  }
+  button:hover:not(:disabled) {
+    background: #23262d;
+    border-color: var(--dim);
+  }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.primary { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 700; }
+  button.primary:hover:not(:disabled) { background: #3b58e8; }
+  button.good { background: var(--felt-dark); border-color: var(--good); color: var(--ink); font-weight: 700; }
+  button.good:hover:not(:disabled) { background: var(--felt); }
+  button.danger { background: #381818; border-color: var(--bad); color: var(--ink); }
+  button.danger:hover:not(:disabled) { background: #4f2020; }
+  button.chip-btn { background: #2c2610; border-color: var(--chip); color: var(--chip); font-weight: 700; }
+
+  input, select {
+    background: var(--plate);
+    border: 1px solid var(--plate-edge);
+    padding: 7px 10px;
+    border-radius: 3px;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--blue); }
+
+  .hidden { display: none !important; }
+
+  /* Auth & Lobby screens */
+  .center-wrap {
+    min-height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .box {
+    background: var(--panel);
+    border: 2px solid var(--panel-edge);
+    box-shadow: 0 8px 0 var(--shadow);
+    padding: 22px 24px;
+    width: 100%;
+    max-width: 560px;
+  }
+  .box h1 {
+    margin: 0 0 6px;
+    font-size: 16px;
+    letter-spacing: 0.06em;
+    color: var(--ink);
+  }
+  .sub { color: var(--dim); font-size: 12px; margin-bottom: 16px; }
+  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+  .field label { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .row-inline { display: flex; gap: 8px; align-items: center; }
+  .err { color: var(--bad); font-size: 12px; margin-top: 6px; min-height: 16px; }
+
+  .rooms-list {
+    margin-top: 18px;
+    border-top: 1px solid var(--panel-edge);
+    padding-top: 14px;
+  }
+  .room-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: var(--panel-row);
+    border: 1px solid var(--panel-edge);
+    padding: 8px 10px;
+    margin-bottom: 6px;
+    gap: 8px;
+  }
+
+  /* Main Table App (exact 2-column layout matching poker-table) */
+  .shell {
+    display: grid;
+    grid-template-columns: 1fr 390px;
+    grid-template-rows: 44px 1fr;
+    height: 100vh;
+    width: 100vw;
+    overflow: hidden;
+  }
+  @media (max-width: 960px) {
+    .shell {
+      grid-template-columns: 1fr;
+      grid-template-rows: auto auto 1fr;
+      height: auto;
+      min-height: 100vh;
+      overflow: auto;
+    }
+  }
+
+  .topbar {
+    grid-column: 1 / -1;
+    background: var(--plate);
+    border-bottom: 2px solid var(--panel-edge);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+  }
+  .badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border: 1px solid var(--plate-edge);
+    background: var(--panel-row);
+    color: var(--dim);
+  }
+  .badge.live { border-color: var(--good); color: var(--good); }
+  .badge.paused { border-color: var(--chip); color: var(--chip); }
+  .badge.spec { border-color: var(--blue); color: #9db0ff; }
+  .badge.review { border-color: var(--chip); color: var(--chip); }
+  .top-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+
+  /* Left: Table + Controls */
+  .stage {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 16px 20px;
+    gap: 12px;
+    min-height: 0;
+  }
+
+  .table-wrap {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 360px;
+  }
+
+  .rail {
+    position: relative;
+    width: 100%;
+    max-width: 760px;
+    aspect-ratio: 16 / 10;
+    background: var(--rail);
+    border: 4px solid var(--rail-side);
+    border-radius: 170px;
+    box-shadow: 0 12px 0 var(--shadow), inset 0 0 0 3px #1c3a28;
+    padding: 22px;
+    display: flex;
+    align-items: stretch;
+    justify-content: stretch;
+  }
+  .felt {
+    flex: 1;
+    background: radial-gradient(ellipse at center, var(--felt-light) 0%, var(--felt) 55%, var(--felt-dark) 100%);
+    border: 2px solid var(--felt-mark);
+    border-radius: 148px;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    align-items: center;
+    padding: 18px 26px;
+  }
+
+  .seat {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: var(--plate);
+    border: 2px solid var(--plate-edge);
+    padding: 8px 12px;
+    min-width: 260px;
+    box-shadow: 0 4px 0 var(--shadow);
+    position: relative;
+  }
+  .seat.active { border-color: var(--chip); }
+  .seat-meta { flex: 1; }
+  .seat-name { font-weight: 700; font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  .seat-stack { color: var(--chip); font-weight: 700; font-size: 12px; }
+  .seat-bet { color: var(--dim); font-size: 11px; }
+
+  .dealer-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--chip);
+    color: var(--card-ink);
+    border: 1px solid var(--chip-edge);
+    font-weight: 900;
+    font-size: 10px;
+  }
+
+  .cards { display: flex; gap: 5px; }
+  .card {
+    width: 40px;
+    height: 56px;
+    background: var(--card);
+    border: 2px solid var(--card-edge);
+    border-radius: 4px;
+    color: var(--card-ink);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-weight: 800;
+    font-size: 15px;
+    line-height: 1.05;
+    box-shadow: 0 3px 0 rgba(0,0,0,0.45);
+    user-select: none;
+  }
+  .card.red { color: var(--red); }
+  .card.back {
+    background: repeating-linear-gradient(45deg, var(--back), var(--back) 5px, var(--back-dark) 5px, var(--back-dark) 10px);
+    color: transparent;
+  }
+  .card.board-card { width: 48px; height: 66px; font-size: 17px; }
+  .card.empty {
+    background: rgba(12, 13, 15, 0.22);
+    border: 2px dashed rgba(242, 239, 226, 0.2);
+    box-shadow: none;
+    color: transparent;
+  }
+
+  .center-felt {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+  .pot-pill {
+    background: var(--plate);
+    border: 2px solid var(--chip-edge);
+    padding: 4px 14px;
+    color: var(--chip);
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    box-shadow: 0 3px 0 var(--shadow);
+  }
+  .status-line {
+    background: rgba(12, 13, 15, 0.85);
+    border: 1px solid var(--plate-edge);
+    padding: 4px 12px;
+    font-size: 12px;
+    color: var(--ink);
+    text-align: center;
+    max-width: 90%;
+  }
+
+  /* Bottom Controls */
+  .controls {
+    background: var(--panel);
+    border: 2px solid var(--panel-edge);
+    padding: 12px 14px;
+    box-shadow: 0 5px 0 var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ctrl-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .btn-group { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .raise-box { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .raise-box input[type="range"] { width: 150px; padding: 0; accent-color: var(--chip); }
+
+  /* Right Side Panel (exact poker-table 4-tab inspector) */
+  .side {
+    background: var(--panel);
+    border-left: 2px solid var(--panel-edge);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    border-bottom: 2px solid var(--panel-edge);
+    background: var(--plate);
+  }
+  .tab {
+    border: none;
+    border-right: 1px solid var(--panel-edge);
+    border-radius: 0;
+    padding: 10px 4px;
+    background: transparent;
+    color: var(--dim);
+    font-weight: 700;
+    letter-spacing: 0.06em;
+  }
+  .tab:last-child { border-right: none; }
+  .tab.active {
+    background: var(--panel);
+    color: var(--ink);
+    box-shadow: inset 0 -2px 0 var(--chip);
+  }
+  .side-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .thought-card {
+    background: var(--panel-row);
+    border: 1px solid var(--panel-edge);
+    padding: 10px;
+  }
+  .thought-head {
+    display: flex;
+    justify-content: space-between;
+    color: var(--chip);
+    font-weight: 700;
+    font-size: 11px;
+    margin-bottom: 6px;
+    text-transform: uppercase;
+  }
+  .thought-text {
+    color: var(--ink);
+    white-space: pre-wrap;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .thought-meta { color: var(--dim); font-size: 11px; margin-top: 6px; }
+
+  .log-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 5px 8px;
+    background: var(--panel-row);
+    border-left: 3px solid var(--plate-edge);
+    font-size: 12px;
+  }
+  .log-row.ai { border-left-color: var(--blue); }
+  .log-row.human { border-left-color: var(--good); }
+
+  .hand-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 8px 10px;
+    background: var(--panel-row);
+    border: 1px solid var(--panel-edge);
+    cursor: pointer;
+    gap: 8px;
+  }
+  .hand-item:hover { border-color: var(--dim); }
+  .hand-item.selected { border-color: var(--chip); background: #212015; }
+  .pos { color: var(--good); font-weight: 700; }
+  .neg { color: var(--bad); font-weight: 700; }
+  .muted { color: var(--dim); }
+
+  .stat-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .stat-box {
+    background: var(--panel-row);
+    border: 1px solid var(--panel-edge);
+    padding: 10px;
+  }
+  .stat-label { color: var(--dim); font-size: 11px; text-transform: uppercase; }
+  .stat-val { color: var(--ink); font-size: 15px; font-weight: 700; margin-top: 3px; }
+</style>
+</head>
+<body>
+
+<!-- AUTH VIEW -->
+<div id="authView" class="center-wrap hidden">
+  <div class="box">
+    <h1>POKER-TABLE · HEADS-UP ARENA</h1>
+    <div class="sub">Enter the table passcode to play or spectate live Heads-Up against Inkling-2-Mini.</div>
+    <div class="field">
+      <label>Passcode</label>
+      <input id="passInput" type="password" placeholder="Enter passcode..." autocomplete="off" />
+    </div>
+    <button id="authBtn" class="primary" style="width:100%">ENTER ARENA</button>
+    <div id="authErr" class="err"></div>
+  </div>
+</div>
+
+<!-- LOBBY VIEW -->
+<div id="lobbyView" class="center-wrap hidden">
+  <div class="box">
+    <h1>POKER-TABLE · HEADS-UP ARENA</h1>
+    <div class="sub">200 BB Freezeout (1/2 blinds · no auto-top-up) · Cloud Tinker :free ($0) · Live Spectatable</div>
+
+    <div class="field">
+      <label>Your Display Name</label>
+      <input id="nameInput" type="text" value="Player" maxlength="24" />
+    </div>
+    <div class="field">
+      <label>Opponent Model</label>
+      <select id="modelSelect"></select>
+    </div>
+    <button id="createBtn" class="good" style="width:100%">START NEW 200 BB HEADS-UP MATCH</button>
+    <div id="lobbyErr" class="err"></div>
+
+    <div class="rooms-list">
+      <div class="row-inline" style="justify-content:space-between; margin-bottom:8px;">
+        <span style="color:var(--dim); font-size:11px; text-transform:uppercase; letter-spacing:0.06em;">Live &amp; Recent Matches (Spectate)</span>
+        <button id="refreshRoomsBtn" style="padding:3px 8px; font-size:11px;">REFRESH</button>
+      </div>
+      <div id="roomsContainer" class="muted">No active matches yet.</div>
+    </div>
+  </div>
+</div>
+
+<!-- MAIN TABLE VIEW -->
+<div id="tableView" class="shell hidden">
+  <div class="topbar">
+    <div class="brand">
+      <span>POKER-TABLE</span>
+      <span id="roomBadge" class="badge">ROOM ----</span>
+      <span id="roleBadge" class="badge">PLAYER</span>
+      <span id="phaseBadge" class="badge live">LIVE</span>
+    </div>
+    <div class="top-actions">
+      <button id="copySpecBtn" title="Copy read-only live spectator link">COPY SPECTATOR LINK</button>
+      <button id="pauseBtn" title="Pause / Resume (Space)">PAUSE</button>
+      <button id="restartTopBtn" title="Restart 200 BB match">RESTART</button>
+      <button id="lobbyBtn">LOBBY</button>
+    </div>
+  </div>
+
+  <div class="stage">
+    <div class="table-wrap">
+      <div class="rail">
+        <div class="felt">
+          <!-- AI Seat (Top) -->
+          <div id="aiSeat" class="seat">
+            <div id="aiCards" class="cards"></div>
+            <div class="seat-meta">
+              <div class="seat-name">
+                <span id="aiName">AI (grpo_v3)</span>
+                <span id="aiDealer" class="dealer-btn hidden">D</span>
+              </div>
+              <div id="aiStack" class="seat-stack">400 (200.0 BB)</div>
+              <div id="aiBet" class="seat-bet">Street: 0</div>
+            </div>
+          </div>
+
+          <!-- Center Board + Pot -->
+          <div class="center-felt">
+            <div id="potPill" class="pot-pill">POT: 0 (0.0 BB)</div>
+            <div id="boardCards" class="cards"></div>
+            <div id="statusLine" class="status-line">Ready</div>
+          </div>
+
+          <!-- Human Seat (Bottom) -->
+          <div id="humanSeat" class="seat">
+            <div id="humanCards" class="cards"></div>
+            <div class="seat-meta">
+              <div class="seat-name">
+                <span id="humanName">You</span>
+                <span id="humanDealer" class="dealer-btn hidden">D</span>
+              </div>
+              <div id="humanStack" class="seat-stack">400 (200.0 BB)</div>
+              <div id="humanBet" class="seat-bet">Street: 0</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Controls -->
+    <div id="controlsBox" class="controls"></div>
+  </div>
+
+  <!-- Right Inspector Panel -->
+  <div class="side">
+    <div class="tabs">
+      <button class="tab active" data-tab="mind">MIND</button>
+      <button class="tab" data-tab="hand">HAND</button>
+      <button class="tab" data-tab="session">SESSION</button>
+      <button class="tab" data-tab="hands">HANDS</button>
+    </div>
+    <div id="sideBody" class="side-body"></div>
+  </div>
+</div>
+
+<script>
+const SUIT_SYM = { s: "♠", h: "♥", d: "♦", c: "♣" };
+const RED_SUITS = new Set(["h", "d"]);
+
+let appState = null;
+let roomId = null;
+let playerToken = null;
+let isSpectator = false;
+let activeTab = "mind";
+let reviewHandIndex = null; // null = live / latest hand; int = index into history[]
+let pollTimer = null;
+let modelsMap = {};
+
+const $ = (id) => document.getElementById(id);
+
+function cardHtml(code, extraClass = "") {
+  if (!code || code === "??") return `<div class="card back ${extraClass}">??</div>`;
+  const rank = code[0];
+  const suit = code[1];
+  const cls = RED_SUITS.has(suit) ? "red" : "";
+  return `<div class="card ${cls} ${extraClass}"><span>${rank}</span><span>${SUIT_SYM[suit] || suit}</span></div>`;
+}
+
+function fmtBB(chips) {
+  return `${chips} (${(chips / 2).toFixed(1)} BB)`;
+}
+
+function fmtAction(a, state) {
+  const who = a.seat === 0 ? (state.player_name || "Player") : `AI (${state.model_id})`;
+  if (a.action === "post_sb") return `${who} posts SB ${a.amount}`;
+  if (a.action === "post_bb") return `${who} posts BB ${a.amount}`;
+  if (a.action === "raise_to") return `${who} raises to ${a.amount}`;
+  if (a.action === "call") return `${who} calls ${a.amount}`;
+  return `${who} ${a.action}`;
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+  if (playerToken) headers["X-Player-Token"] = playerToken;
+  const res = await fetch(path, { ...opts, headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function showView(id) {
+  ["authView", "lobbyView", "tableView"].forEach((v) => $(v).classList.toggle("hidden", v !== id));
+}
+
+async function init() {
+  const params = new URLSearchParams(location.search);
+  const qRoom = params.get("room");
+  const qSpec = params.get("spectate") === "1";
+
+  const info = await api("/api/session");
+  modelsMap = info.models || {};
+  populateModels(info.default_model || "grpo_v3");
+
+  if (!info.authenticated) {
+    showView("authView");
+    $("passInput").focus();
+    return;
+  }
+
+  if (qRoom) {
+    roomId = qRoom.toUpperCase();
+    playerToken = qSpec ? null : localStorage.getItem(`hu_tok_${roomId}`);
+    isSpectator = qSpec || !playerToken;
+    await enterRoom();
+  } else {
+    showView("lobbyView");
+    await loadRooms();
+  }
+}
+
+function populateModels(defaultId) {
+  const sel = $("modelSelect");
+  sel.innerHTML = "";
+  for (const [k, label] of Object.entries(modelsMap)) {
+    const opt = document.createElement("option");
+    opt.value = k;
+    opt.textContent = label;
+    if (k === defaultId) opt.selected = true;
+    sel.appendChild(opt);
+  }
+}
+
+async function loadRooms() {
+  try {
+    const data = await api("/api/rooms");
+    const box = $("roomsContainer");
+    if (!data.rooms || !data.rooms.length) {
+      box.innerHTML = `<div class="muted">No active matches yet. Start one above!</div>`;
+      return;
+    }
+    box.innerHTML = data.rooms.map((r) => `
+      <div class="room-item">
+        <div>
+          <strong>${r.room_id}</strong> · ${r.player_name} vs <strong>${r.model_id}</strong>
+          <div class="muted" style="font-size:11px;">Hand #${r.hand_number} · Stacks ${r.stacks[0]} / ${r.stacks[1]} · ${r.phase}${r.paused ? " (PAUSED)" : ""}</div>
+        </div>
+        <button onclick="spectateRoom('${r.room_id}')">SPECTATE</button>
+      </div>
+    `).join("");
+  } catch (e) {
+    $("roomsContainer").textContent = e.message;
+  }
+}
+
+window.spectateRoom = async (id) => {
+  roomId = id;
+  playerToken = null;
+  isSpectator = true;
+  history.replaceState(null, "", `/?room=${roomId}&spectate=1`);
+  await enterRoom();
+};
+
+async function enterRoom() {
+  showView("tableView");
+  reviewHandIndex = null;
+  await fetchRoomState();
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(fetchRoomState, 1200);
+}
+
+async function fetchRoomState() {
+  if (!roomId) return;
+  try {
+    const qs = playerToken ? `?token=${encodeURIComponent(playerToken)}` : "";
+    const st = await api(`/api/rooms/${roomId}${qs}`);
+    appState = st;
+    isSpectator = st.role !== "player";
+    render();
+  } catch (e) {
+    $("statusLine").textContent = `Sync error: ${e.message}`;
+  }
+}
+
+function getViewedData() {
+  const st = appState;
+  if (reviewHandIndex !== null && st.history[reviewHandIndex]) {
+    const h = st.history[reviewHandIndex];
+    return {
+      isReview: true,
+      hand_number: h.hand_number,
+      button: h.button,
+      stacks: h.ending_stacks,
+      committed: [0, 0],
+      human_hole: h.human_hole,
+      ai_hole: h.ai_hole,
+      board: h.board,
+      pot: h.pot,
+      actions: h.actions,
+      thoughts: h.thoughts,
+      revealThoughts: true,
+      statusText: `REVIEW HAND #${h.hand_number} · ${h.result_text}`,
+    };
+  }
+  const reveal = st.phase === "hand_complete" || st.phase === "match_over";
+  let status = "";
+  if (st.phase === "match_over") {
+    const champ = st.match_winner === 0 ? st.player_name : `AI (${st.model_id})`;
+    status = `MATCH OVER · ${champ} wins the 200 BB freezeout! (${st.last_result_text})`;
+  } else if (st.phase === "hand_complete") {
+    status = `HAND #${st.hand_number} COMPLETE · ${st.last_result_text} — Inspect MIND tab, then click Next Hand`;
+  } else if (st.paused) {
+    status = `PAUSED · Hand #${st.hand_number} (${st.street.toUpperCase()})`;
+  } else if (st.ai_error) {
+    status = st.ai_error;
+  } else if (st.ai_busy || st.to_act === 1) {
+    status = `AI (${st.model_id}) is thinking on ${st.street.toUpperCase()}...`;
+  } else {
+    status = `${st.player_name}'s turn on ${st.street.toUpperCase()}`;
+  }
+  return {
+    isReview: false,
+    hand_number: st.hand_number,
+    button: st.button,
+    stacks: st.stacks,
+    committed: st.committed_street,
+    human_hole: st.human_hole,
+    ai_hole: st.ai_hole,
+    board: st.board,
+    pot: st.pot,
+    actions: st.actions,
+    thoughts: st.current_thoughts,
+    revealThoughts: reveal,
+    statusText: status,
+  };
+}
+
+function render() {
+  if (!appState) return;
+  const st = appState;
+  const v = getViewedData();
+
+  $("roomBadge").textContent = `ROOM ${st.room_id}`;
+  $("roleBadge").textContent = isSpectator ? "SPECTATOR" : "PLAYER";
+  $("roleBadge").className = `badge ${isSpectator ? "spec" : ""}`;
+
+  if (v.isReview) {
+    $("phaseBadge").textContent = `REVIEW #${v.hand_number}`;
+    $("phaseBadge").className = "badge review";
+  } else if (st.paused) {
+    $("phaseBadge").textContent = "PAUSED";
+    $("phaseBadge").className = "badge paused";
+  } else if (st.phase === "match_over") {
+    $("phaseBadge").textContent = "MATCH OVER";
+    $("phaseBadge").className = "badge review";
+  } else if (st.phase === "hand_complete") {
+    $("phaseBadge").textContent = "HAND DONE";
+    $("phaseBadge").className = "badge paused";
+  } else {
+    $("phaseBadge").textContent = `LIVE · H#${st.hand_number}`;
+    $("phaseBadge").className = "badge live";
+  }
+
+  $("pauseBtn").classList.toggle("hidden", isSpectator);
+  $("pauseBtn").textContent = st.paused ? "RESUME (SPACE)" : "PAUSE (SPACE)";
+  $("restartTopBtn").classList.toggle("hidden", isSpectator);
+
+  // Seats
+  $("aiName").textContent = `AI (${st.model_id})`;
+  $("aiDealer").classList.toggle("hidden", v.button !== 1);
+  $("aiStack").textContent = fmtBB(v.stacks[1]);
+  $("aiBet").textContent = v.isReview ? `Hand #${v.hand_number}` : `Street: ${v.committed[1]}`;
+  $("aiCards").innerHTML = v.ai_hole.map((c) => cardHtml(c)).join("");
+  $("aiSeat").classList.toggle("active", !v.isReview && st.phase === "playing" && st.to_act === 1);
+
+  $("humanName").textContent = st.player_name;
+  $("humanDealer").classList.toggle("hidden", v.button !== 0);
+  $("humanStack").textContent = fmtBB(v.stacks[0]);
+  $("humanBet").textContent = v.isReview ? `Hand #${v.hand_number}` : `Street: ${v.committed[0]}`;
+  $("humanCards").innerHTML = v.human_hole.map((c) => cardHtml(c)).join("");
+  $("humanSeat").classList.toggle("active", !v.isReview && st.phase === "playing" && st.to_act === 0);
+
+  // Center
+  $("potPill").textContent = `POT: ${fmtBB(v.pot)}`;
+  const boardSlots = [];
+  for (let i = 0; i < 5; i++) {
+    boardSlots.push(v.board[i] ? cardHtml(v.board[i], "board-card") : `<div class="card empty board-card"></div>`);
+  }
+  $("boardCards").innerHTML = boardSlots.join("");
+  $("statusLine").textContent = v.statusText;
+
+  renderControls(st, v);
+  renderSide(st, v);
+}
+
+function renderControls(st, v) {
+  const box = $("controlsBox");
+  if (v.isReview) {
+    const prevDis = reviewHandIndex <= 0 ? "disabled" : "";
+    const nextDis = reviewHandIndex >= st.history.length - 1 ? "disabled" : "";
+    box.innerHTML = `
+      <div class="ctrl-row">
+        <div class="btn-group">
+          <button onclick="stepReview(-1)" ${prevDis}>← PREV HAND</button>
+          <button onclick="stepReview(1)" ${nextDis}>NEXT HAND →</button>
+        </div>
+        <button class="primary" onclick="exitReview()">BACK TO LIVE TABLE</button>
+      </div>`;
+    return;
+  }
+
+  if (isSpectator) {
+    box.innerHTML = `
+      <div class="ctrl-row">
+        <span class="muted">Spectator mode (read-only) · Live updates every 1.2s · Click any completed hand in HANDS tab to inspect AI thinking.</span>
+      </div>`;
+    return;
+  }
+
+  if (st.phase === "match_over") {
+    const opts = Object.entries(st.models || {}).map(([k, lbl]) =>
+      `<option value="${k}" ${k === st.model_id ? "selected" : ""}>${lbl}</option>`
+    ).join("");
+    box.innerHTML = `
+      <div class="ctrl-row">
+        <span style="color:var(--chip); font-weight:700;">MATCH COMPLETE · Browse all ${st.history.length} hands in the HANDS &amp; MIND tabs, or start a fresh 200 BB match:</span>
+      </div>
+      <div class="ctrl-row">
+        <select id="restartModelSel">${opts}</select>
+        <button class="good" onclick="doRestart()">START NEW 200 BB MATCH</button>
+      </div>`;
+    return;
+  }
+
+  if (st.phase === "hand_complete") {
+    box.innerHTML = `
+      <div class="ctrl-row">
+        <span style="color:var(--good); font-weight:700;">Hand #${st.hand_number} finished — AI &lt;think&gt; is now unlocked in the MIND tab.</span>
+        <button class="good" onclick="doNextHand()">DEAL NEXT HAND →</button>
+      </div>`;
+    return;
+  }
+
+  if (st.paused) {
+    box.innerHTML = `
+      <div class="ctrl-row">
+        <span style="color:var(--chip); font-weight:700;">Match paused. Press Space or click Resume to continue.</span>
+        <button class="chip-btn" onclick="doPause(false)">RESUME MATCH</button>
+      </div>`;
+    return;
+  }
+
+  const legal = st.legal;
+  if (!legal || st.to_act !== 0) {
+    box.innerHTML = `
+      <div class="ctrl-row">
+        <span class="muted">Waiting for AI (${st.model_id}) on Tinker :free...</span>
+      </div>`;
+    return;
+  }
+
+  const minR = legal.min_raise_to;
+  const maxR = legal.max_raise_to;
+  const shortAi = legal.short_all_in_to;
+  const canRaise = (minR !== null && maxR !== null) || shortAi !== null;
+  const rLo = minR !== null ? minR : shortAi;
+  const rHi = maxR !== null ? maxR : shortAi;
+  const halfPot = canRaise ? Math.min(rHi, Math.max(rLo, st.committed_street[0] + Math.round(st.pot * 0.5))) : 0;
+  const threeQPot = canRaise ? Math.min(rHi, Math.max(rLo, st.committed_street[0] + Math.round(st.pot * 0.75))) : 0;
+  const fullPot = canRaise ? Math.min(rHi, Math.max(rLo, st.committed_street[0] + st.pot)) : 0;
+
+  // Preserve slider value if user is dragging
+  const existingSlider = $("raiseSlider");
+  const curVal = existingSlider ? Math.min(rHi, Math.max(rLo, parseInt(existingSlider.value, 10) || rLo)) : rLo;
+
+  box.innerHTML = `
+    <div class="ctrl-row">
+      <div class="btn-group">
+        ${legal.fold ? `<button class="danger" onclick="doAction('fold', null)">FOLD</button>` : ""}
+        ${legal.check ? `<button class="good" onclick="doAction('check', null)">CHECK</button>` : ""}
+        ${legal.call !== null ? `<button class="good" onclick="doAction('call', null)">CALL ${legal.call}</button>` : ""}
+      </div>
+      ${canRaise ? `
+        <div class="raise-box">
+          <button onclick="setRaise(${rLo})">MIN ${rLo}</button>
+          <button onclick="setRaise(${halfPot})">½P</button>
+          <button onclick="setRaise(${threeQPot})">¾P</button>
+          <button onclick="setRaise(${fullPot})">POT</button>
+          <button onclick="setRaise(${rHi})">ALL-IN</button>
+          <input id="raiseSlider" type="range" min="${rLo}" max="${rHi}" value="${curVal}" oninput="syncRaiseVal(this.value)" />
+          <button id="raiseGoBtn" class="chip-btn" onclick="submitRaise()">RAISE TO ${curVal}</button>
+        </div>` : ""}
+    </div>`;
+}
+
+function renderSide(st, v) {
+  const body = $("sideBody");
+  if (activeTab === "mind") {
+    if (!v.revealThoughts) {
+      body.innerHTML = `
+        <div class="thought-card">
+          <div class="thought-head"><span>AI THOUGHT PROCESS</span><span>LOCKED</span></div>
+          <div class="muted">AI &lt;think&gt; traces (${st.current_thoughts_count} recorded this hand) stay hidden while the hand is live so hole cards aren't spoiled. They unlock automatically as soon as the hand finishes!</div>
+        </div>`;
+      return;
+    }
+    if (!v.thoughts || !v.thoughts.length) {
+      body.innerHTML = `<div class="muted">No AI decisions recorded in Hand #${v.hand_number}.</div>`;
+      return;
+    }
+    body.innerHTML = v.thoughts.map((t, i) => `
+      <div class="thought-card">
+        <div class="thought-head">
+          <span>#${i + 1} · ${t.street} · ${t.action}${t.amount !== null ? " " + t.amount : ""}</span>
+          <span>${(t.latency_ms / 1000).toFixed(1)}s${t.reasked ? " · reask" : ""}</span>
+        </div>
+        <div class="thought-text">${escapeHtml(t.thinking)}</div>
+        <div class="thought-meta">Pot before: ${t.pot_before} · Board: ${t.board.length ? t.board.join(" ") : "(preflop)"}</div>
+      </div>
+    `).join("");
+    return;
+  }
+
+  if (activeTab === "hand") {
+    if (!v.actions || !v.actions.length) {
+      body.innerHTML = `<div class="muted">No actions yet.</div>`;
+      return;
+    }
+    body.innerHTML = v.actions.map((a) => `
+      <div class="log-row ${a.seat === 0 ? "human" : "ai"}">
+        <span>${escapeHtml(fmtAction(a, st))}</span>
+        <span class="muted">${a.street}</span>
+      </div>
+    `).join("");
+    return;
+  }
+
+  if (activeTab === "session") {
+    const hCls = st.human_net_bb >= 0 ? "pos" : "neg";
+    const aCls = st.ai_net_bb >= 0 ? "pos" : "neg";
+    body.innerHTML = `
+      <div class="stat-grid">
+        <div class="stat-box"><div class="stat-label">${escapeHtml(st.player_name)} Stack</div><div class="stat-val">${fmtBB(st.stacks[0])}</div></div>
+        <div class="stat-box"><div class="stat-label">AI Stack</div><div class="stat-val">${fmtBB(st.stacks[1])}</div></div>
+        <div class="stat-box"><div class="stat-label">${escapeHtml(st.player_name)} Net</div><div class="stat-val ${hCls}">${st.human_net_bb >= 0 ? "+" : ""}${st.human_net_bb} BB</div></div>
+        <div class="stat-box"><div class="stat-label">AI Net</div><div class="stat-val ${aCls}">${st.ai_net_bb >= 0 ? "+" : ""}${st.ai_net_bb} BB</div></div>
+        <div class="stat-box"><div class="stat-label">Hands Completed</div><div class="stat-val">${st.hands_completed}</div></div>
+        <div class="stat-box"><div class="stat-label">Format</div><div class="stat-val">200 BB Freezeout</div></div>
+      </div>
+      <div class="thought-card" style="margin-top:6px;">
+        <div class="thought-head"><span>MATCH INFO</span><span>${st.room_id}</span></div>
+        <div class="muted">Model: ${st.model_id}<br/>Blinds: 1/2 (no auto-top-up)<br/>Backend: Tinker :free ($0.00, effort=0.2)<br/>Keys: Space = Pause/Resume · ←/→ = Review hands</div>
+      </div>`;
+    return;
+  }
+
+  if (activeTab === "hands") {
+    if (!st.history || !st.history.length) {
+      body.innerHTML = `<div class="muted">Completed hands will appear here with full AI &lt;think&gt; replay.</div>`;
+      return;
+    }
+    body.innerHTML = [...st.history].reverse().map((h, revIdx) => {
+      const idx = st.history.length - 1 - revIdx;
+      const sel = reviewHandIndex === idx ? "selected" : "";
+      const net = (h.net_human / 2).toFixed(1);
+      const cls = h.net_human >= 0 ? "pos" : "neg";
+      return `
+        <div class="hand-item ${sel}" onclick="openReview(${idx})">
+          <div>
+            <strong>Hand #${h.hand_number}</strong> · ${h.human_hole.join(" ")} vs ${h.ai_hole.join(" ")}
+            <div class="muted" style="font-size:11px;">Board: ${h.board.length ? h.board.join(" ") : "(preflop)"} · ${h.thoughts.length} AI thoughts</div>
+          </div>
+          <div class="${cls}">${h.net_human >= 0 ? "+" : ""}${net} BB</div>
+        </div>`;
+    }).join("");
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+window.setRaise = (val) => {
+  const sl = $("raiseSlider");
+  if (sl) { sl.value = val; syncRaiseVal(val); }
+};
+window.syncRaiseVal = (val) => {
+  const btn = $("raiseGoBtn");
+  if (btn) btn.textContent = `RAISE TO ${val}`;
+};
+window.submitRaise = () => {
+  const sl = $("raiseSlider");
+  if (sl) doAction("raise_to", parseInt(sl.value, 10));
+};
+
+window.doAction = async (action, amount) => {
+  try {
+    appState = await api(`/api/rooms/${roomId}/action`, {
+      method: "POST",
+      body: JSON.stringify({ action, amount }),
+    });
+    render();
+  } catch (e) {
+    $("statusLine").textContent = e.message;
+  }
+};
+
+window.doPause = async (paused) => {
+  try {
+    appState = await api(`/api/rooms/${roomId}/pause`, {
+      method: "POST",
+      body: JSON.stringify(paused === undefined ? {} : { paused }),
+    });
+    render();
+  } catch (e) {
+    $("statusLine").textContent = e.message;
+  }
+};
+
+window.doNextHand = async () => {
+  try {
+    reviewHandIndex = null;
+    appState = await api(`/api/rooms/${roomId}/next_hand`, { method: "POST", body: "{}" });
+    render();
+  } catch (e) {
+    $("statusLine").textContent = e.message;
+  }
+};
+
+window.doRestart = async (modelOverride) => {
+  const sel = $("restartModelSel");
+  const model_id = modelOverride || (sel ? sel.value : appState.model_id);
+  try {
+    reviewHandIndex = null;
+    appState = await api(`/api/rooms/${roomId}/restart`, {
+      method: "POST",
+      body: JSON.stringify({ model_id }),
+    });
+    render();
+  } catch (e) {
+    $("statusLine").textContent = e.message;
+  }
+};
+
+window.openReview = (idx) => {
+  reviewHandIndex = idx;
+  setTab("mind");
+  render();
+};
+window.stepReview = (delta) => {
+  if (!appState || !appState.history.length) return;
+  if (reviewHandIndex === null) reviewHandIndex = appState.history.length - 1;
+  else reviewHandIndex = Math.max(0, Math.min(appState.history.length - 1, reviewHandIndex + delta));
+  render();
+};
+window.exitReview = () => {
+  reviewHandIndex = null;
+  render();
+};
+
+function setTab(t) {
+  activeTab = t;
+  document.querySelectorAll(".tab").forEach((el) => el.classList.toggle("active", el.dataset.tab === t));
+  if (appState) render();
+}
+
+// Event bindings
+document.querySelectorAll(".tab").forEach((el) => el.addEventListener("click", () => setTab(el.dataset.tab)));
+
+$("authBtn").addEventListener("click", async () => {
+  $("authErr").textContent = "";
+  try {
+    await api("/api/auth", { method: "POST", body: JSON.stringify({ passcode: $("passInput").value }) });
+    await init();
+  } catch (e) {
+    $("authErr").textContent = e.message;
+  }
+});
+$("passInput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("authBtn").click(); });
+
+$("createBtn").addEventListener("click", async () => {
+  $("lobbyErr").textContent = "";
+  try {
+    const st = await api("/api/rooms", {
+      method: "POST",
+      body: JSON.stringify({
+        player_name: $("nameInput").value.trim() || "Player",
+        model_id: $("modelSelect").value,
+      }),
+    });
+    roomId = st.room_id;
+    playerToken = st.player_token;
+    localStorage.setItem(`hu_tok_${roomId}`, playerToken);
+    isSpectator = false;
+    history.replaceState(null, "", `/?room=${roomId}`);
+    await enterRoom();
+  } catch (e) {
+    $("lobbyErr").textContent = e.message;
+  }
+});
+
+$("refreshRoomsBtn").addEventListener("click", loadRooms);
+$("pauseBtn").addEventListener("click", () => doPause());
+$("restartTopBtn").addEventListener("click", () => {
+  if (confirm("Restart a fresh 200 BB freezeout match?")) doRestart();
+});
+$("lobbyBtn").addEventListener("click", async () => {
+  if (pollTimer) clearInterval(pollTimer);
+  roomId = null;
+  history.replaceState(null, "", "/");
+  showView("lobbyView");
+  await loadRooms();
+});
+$("copySpecBtn").addEventListener("click", async () => {
+  const url = `${location.origin}/?room=${roomId}&spectate=1`;
+  await navigator.clipboard.writeText(url).catch(() => {});
+  $("copySpecBtn").textContent = "COPIED!";
+  setTimeout(() => { $("copySpecBtn").textContent = "COPY SPECTATOR LINK"; }, 1600);
+});
+
+// Keyboard shortcuts matching poker-table (Space = pause, Left/Right = hand review, Esc = back to live)
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  if (!appState || $("tableView").classList.contains("hidden")) return;
+  if (e.code === "Space" && !isSpectator && reviewHandIndex === null) {
+    e.preventDefault();
+    doPause();
+  } else if (e.key === "ArrowLeft") {
+    stepReview(-1);
+  } else if (e.key === "ArrowRight") {
+    stepReview(1);
+  } else if (e.key === "Escape" && reviewHandIndex !== null) {
+    exitReview();
+  }
+});
+
+init();
+</script>
+</body>
+</html>

@@ -47,8 +47,8 @@
     background-size: 14px 14px;
     color: var(--ink);
     font-family: var(--mono);
-    font-size: 12px;
-    line-height: 1.4;
+    font-size: 14px;
+    line-height: 1.45;
   }
 
   button, input, select {
@@ -114,8 +114,8 @@
   /* Main 2-column shell matching poker-table */
   .shell {
     display: grid;
-    grid-template-columns: 1fr 350px;
-    grid-template-rows: 40px 1fr;
+    grid-template-columns: 1fr 390px;
+    grid-template-rows: 46px 1fr;
     height: 100vh;
     width: 100vw;
     overflow: hidden;
@@ -158,91 +158,103 @@
 
   .arena-stack {
     width: 100%;
-    max-width: 680px;
+    max-width: 880px;
     display: flex;
     flex-direction: column;
     align-items: stretch;
   }
 
-  /* Table with seats anchored right on the rail edges (PokerNow layout) */
+  /* Table with BOTH seats centered on the rail edges */
   .table-scene {
     position: relative;
     width: 100%;
-    padding: 40px 10px 44px;
+    padding: 58px 12px 62px;
   }
 
   .rail {
     position: relative;
     width: 100%;
-    height: 290px;
+    height: 400px;
     background: var(--rail);
-    border: 4px solid var(--rail-side);
-    border-radius: 150px;
-    box-shadow: 0 10px 0 var(--shadow), inset 0 0 0 3px #1c3a28;
-    padding: 16px;
+    border: 5px solid var(--rail-side);
+    border-radius: 205px;
+    box-shadow: 0 12px 0 var(--shadow), inset 0 0 0 3px #1c3a28;
+    padding: 18px;
     display: flex;
   }
   .felt {
     flex: 1;
     background: radial-gradient(ellipse at center, var(--felt-light) 0%, var(--felt) 55%, var(--felt-dark) 100%);
     border: 2px solid var(--felt-mark);
-    border-radius: 134px;
+    border-radius: 186px;
     position: relative;
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
-    gap: 10px;
+    justify-content: space-between;
+    padding: 46px 28px 46px;
+  }
+
+  .felt-center {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
   }
 
   /* Floating pot pill + board centered inside felt */
   .pot-pill {
-    background: rgba(12, 13, 15, 0.72);
-    border: 1px solid rgba(242, 239, 226, 0.16);
-    border-radius: 14px;
-    padding: 3px 14px;
+    background: rgba(12, 13, 15, 0.78);
+    border: 1px solid rgba(242, 239, 226, 0.2);
+    border-radius: 16px;
+    padding: 5px 18px;
     color: var(--ink);
-    font-weight: 700;
-    font-size: 13px;
+    font-weight: 800;
+    font-size: 16px;
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
   }
-  .pot-pill .tot { color: var(--chip); font-size: 11px; }
+  .pot-pill .tot { color: var(--chip); font-size: 14px; }
 
-  .board-row { display: flex; gap: 6px; min-height: 62px; align-items: center; }
+  .board-row { display: flex; gap: 10px; min-height: 92px; align-items: center; }
 
   .felt-status {
-    background: rgba(12, 13, 15, 0.78);
+    background: rgba(12, 13, 15, 0.82);
     border: 1px solid var(--plate-edge);
-    padding: 3px 10px;
-    border-radius: 3px;
-    font-size: 11px;
+    padding: 5px 14px;
+    border-radius: 4px;
+    font-size: 13px;
+    font-weight: 600;
     color: var(--ink);
-    max-width: 85%;
+    max-width: 88%;
     text-align: center;
   }
 
-  /* Street bet chip bubbles sitting right on the felt near each player */
+  /* Dedicated chip + dealer rows cleanly INSIDE the felt so they are NEVER cut off */
+  .felt-chips-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    min-height: 32px;
+    z-index: 8;
+  }
+
   .bet-chip {
-    position: absolute;
     background: var(--chip);
     color: var(--card-ink);
     border: 2px solid var(--chip-edge);
     border-radius: 999px;
-    padding: 2px 9px;
+    padding: 3px 13px;
     font-weight: 900;
-    font-size: 12px;
-    box-shadow: 0 2px 0 rgba(0,0,0,0.45);
-    z-index: 6;
+    font-size: 15px;
+    box-shadow: 0 3px 0 rgba(0,0,0,0.45);
   }
-  .bet-chip.ai-bet { top: 58px; left: 27%; }
-  .bet-chip.human-bet { bottom: 60px; left: 50%; transform: translateX(-20%); }
 
   .dealer-puck {
-    position: absolute;
-    width: 24px;
-    height: 24px;
+    width: 30px;
+    height: 30px;
     border-radius: 50%;
     background: var(--card);
     color: var(--blue);
@@ -251,151 +263,151 @@
     align-items: center;
     justify-content: center;
     font-weight: 900;
-    font-size: 11px;
-    box-shadow: 0 2px 0 rgba(0,0,0,0.45);
-    z-index: 7;
+    font-size: 14px;
+    box-shadow: 0 3px 0 rgba(0,0,0,0.45);
   }
-  .dealer-puck.ai-d { top: 58px; left: 21%; }
-  .dealer-puck.human-d { bottom: 60px; left: 42%; }
 
-  /* Straddling Player Plates (PokerNow style + retro palette) */
+  /* Both seats dead-center horizontally on the top & bottom rails */
   .seat-anchor {
     position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
     display: flex;
     align-items: flex-end;
-    z-index: 10;
+    z-index: 12;
   }
-  .seat-anchor.ai-pos { top: 6px; left: 10%; }
-  .seat-anchor.human-pos { bottom: 4px; left: 12%; }
+  .seat-anchor.ai-pos { top: 4px; }
+  .seat-anchor.human-pos { bottom: 6px; }
 
   .hand-fan {
     display: flex;
     position: relative;
-    z-index: 12;
-    margin-right: -12px;
+    z-index: 14;
+    margin-right: -14px;
     margin-bottom: -4px;
   }
   .hand-fan .card:first-child { transform: rotate(-5deg); }
-  .hand-fan .card:last-child { transform: rotate(4deg); margin-left: -10px; }
+  .hand-fan .card:last-child { transform: rotate(4deg); margin-left: -12px; }
 
   .plate {
     background: var(--plate);
     border: 2px solid var(--plate-edge);
-    border-radius: 6px;
-    padding: 7px 14px 7px 20px;
-    min-width: 155px;
-    box-shadow: 0 4px 0 var(--shadow);
+    border-radius: 8px;
+    padding: 10px 18px 10px 24px;
+    min-width: 210px;
+    box-shadow: 0 5px 0 var(--shadow);
   }
   .plate.hero {
     background: var(--card);
     color: var(--card-ink);
     border-color: var(--card-edge);
   }
-  .plate.active-turn { border-color: var(--chip); box-shadow: 0 0 0 2px rgba(240, 216, 74, 0.35), 0 4px 0 var(--shadow); }
-  .plate-name { font-size: 11px; font-weight: 700; opacity: 0.85; white-space: nowrap; }
-  .plate-stack { font-size: 15px; font-weight: 900; letter-spacing: 0.02em; }
+  .plate.active-turn { border-color: var(--chip); box-shadow: 0 0 0 3px rgba(240, 216, 74, 0.4), 0 5px 0 var(--shadow); }
+  .plate-name { font-size: 14px; font-weight: 800; opacity: 0.9; white-space: nowrap; }
+  .plate-stack { font-size: 22px; font-weight: 900; letter-spacing: 0.02em; line-height: 1.15; }
   .plate.hero .plate-stack { color: var(--card-ink); }
   .plate:not(.hero) .plate-stack { color: var(--ink); }
-  .plate-sub { font-size: 10px; opacity: 0.65; }
+  .plate-sub { font-size: 12px; opacity: 0.72; }
 
-  /* Turn indicator right beside hero plate (just like PokerNow "YOUR TURN") */
+  /* Turn indicator right beside hero plate */
   .turn-pill {
     position: absolute;
-    bottom: 14px;
-    right: 10%;
+    bottom: 22px;
+    right: 4%;
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
     font-weight: 900;
-    font-size: 12px;
+    font-size: 15px;
     letter-spacing: 0.05em;
     color: var(--chip);
-    z-index: 10;
+    z-index: 12;
   }
   .turn-dot {
-    width: 11px;
-    height: 11px;
+    width: 14px;
+    height: 14px;
     border-radius: 50%;
     background: var(--chip);
-    box-shadow: 0 0 8px rgba(240, 216, 74, 0.65);
+    box-shadow: 0 0 10px rgba(240, 216, 74, 0.7);
   }
   .turn-pill.ai-turn { color: #9db0ff; }
-  .turn-pill.ai-turn .turn-dot { background: var(--blue); box-shadow: 0 0 8px rgba(77, 107, 254, 0.65); }
+  .turn-pill.ai-turn .turn-dot { background: var(--blue); box-shadow: 0 0 10px rgba(77, 107, 254, 0.7); }
 
-  /* Cards */
+  /* Big, crisp cards */
   .card {
-    width: 44px;
-    height: 60px;
+    width: 60px;
+    height: 84px;
     background: var(--card);
     border: 2px solid var(--card-edge);
-    border-radius: 5px;
+    border-radius: 6px;
     color: var(--card-ink);
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     font-weight: 900;
-    font-size: 16px;
+    font-size: 24px;
     line-height: 1.05;
-    box-shadow: 0 3px 0 rgba(0,0,0,0.45);
+    box-shadow: 0 4px 0 rgba(0,0,0,0.45);
     user-select: none;
   }
   .card.red { color: var(--red); }
   .card.back {
-    background: repeating-linear-gradient(45deg, var(--back), var(--back) 5px, var(--back-dark) 5px, var(--back-dark) 10px);
+    background: repeating-linear-gradient(45deg, var(--back), var(--back) 6px, var(--back-dark) 6px, var(--back-dark) 12px);
     color: transparent;
   }
-  .card.board-card { width: 46px; height: 64px; font-size: 17px; }
+  .card.board-card { width: 66px; height: 92px; font-size: 26px; }
   .card.empty {
     background: rgba(12, 13, 15, 0.18);
-    border: 2px dashed rgba(242, 239, 226, 0.18);
+    border: 2px dashed rgba(242, 239, 226, 0.2);
     box-shadow: none;
     color: transparent;
   }
 
-  /* PokerNow-style Action Dock anchored IMMEDIATELY under your hand! */
+  /* PokerNow-style Action Dock anchored tightly under your hand */
   .action-dock {
-    margin-top: 4px;
+    margin-top: 8px;
     width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
   }
 
   .raise-tray {
     background: var(--panel);
     border: 2px solid var(--good);
     border-radius: 6px;
-    padding: 8px 12px;
+    padding: 10px 14px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
     flex-wrap: wrap;
     box-shadow: 0 4px 0 var(--shadow);
   }
-  .raise-tray input[type="range"] { flex: 1; min-width: 120px; accent-color: var(--good); padding: 0; }
-  .raise-tray input[type="number"] { width: 72px; text-align: center; font-weight: 700; }
+  .raise-tray button { font-size: 13px; padding: 6px 11px; }
+  .raise-tray input[type="range"] { flex: 1; min-width: 140px; accent-color: var(--good); padding: 0; }
+  .raise-tray input[type="number"] { width: 82px; text-align: center; font-weight: 800; font-size: 14px; }
 
   .action-grid {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
-    gap: 10px;
+    gap: 12px;
   }
   .act-tile {
     position: relative;
-    height: 62px;
+    height: 74px;
     background: var(--plate);
     border: 2px solid var(--good);
-    border-radius: 6px;
+    border-radius: 8px;
     color: var(--good);
-    font-size: 14px;
+    font-size: 17px;
     font-weight: 800;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.05em;
     display: flex;
     align-items: center;
     justify-content: center;
-    box-shadow: 0 3px 0 var(--shadow);
+    box-shadow: 0 4px 0 var(--shadow);
   }
   .act-tile:hover:not(:disabled) { background: #142219; border-color: #9be8b2; color: #9be8b2; }
   .act-tile.fold-tile { border-color: var(--bad); color: var(--bad); }
@@ -409,13 +421,13 @@
   .act-tile .hotkey {
     position: absolute;
     top: -1px;
-    right: 6px;
+    right: 8px;
     background: var(--room);
     color: var(--dim);
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 700;
-    padding: 0 4px;
-    line-height: 14px;
+    padding: 0 5px;
+    line-height: 16px;
   }
   .act-tile:disabled .hotkey { color: var(--faint); }
 
@@ -450,23 +462,23 @@
     border: none;
     border-right: 1px solid var(--panel-edge);
     border-radius: 0;
-    padding: 9px 4px;
+    padding: 11px 4px;
     background: transparent;
     color: var(--dim);
     font-weight: 700;
-    font-size: 11px;
+    font-size: 12px;
     letter-spacing: 0.06em;
   }
   .tab:last-child { border-right: none; }
   .tab.active { background: var(--panel); color: var(--ink); box-shadow: inset 0 -2px 0 var(--chip); }
-  .side-body { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .side-body { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
 
-  .thought-card { background: var(--panel-row); border: 1px solid var(--panel-edge); padding: 9px; border-radius: 3px; }
-  .thought-head { display: flex; justify-content: space-between; color: var(--chip); font-weight: 700; font-size: 11px; margin-bottom: 5px; text-transform: uppercase; }
-  .thought-text { color: var(--ink); white-space: pre-wrap; font-size: 11.5px; line-height: 1.48; }
-  .thought-meta { color: var(--dim); font-size: 10px; margin-top: 5px; }
+  .thought-card { background: var(--panel-row); border: 1px solid var(--panel-edge); padding: 11px; border-radius: 4px; }
+  .thought-head { display: flex; justify-content: space-between; color: var(--chip); font-weight: 700; font-size: 12px; margin-bottom: 6px; text-transform: uppercase; }
+  .thought-text { color: var(--ink); white-space: pre-wrap; font-size: 13px; line-height: 1.52; }
+  .thought-meta { color: var(--dim); font-size: 11px; margin-top: 6px; }
 
-  .log-row { display: flex; justify-content: space-between; padding: 4px 8px; background: var(--panel-row); border-left: 3px solid var(--plate-edge); font-size: 11.5px; }
+  .log-row { display: flex; justify-content: space-between; padding: 6px 10px; background: var(--panel-row); border-left: 3px solid var(--plate-edge); font-size: 13px; }
   .log-row.ai { border-left-color: var(--blue); }
   .log-row.human { border-left-color: var(--good); }
 
@@ -548,7 +560,7 @@
   <div class="stage">
     <div class="arena-stack">
       <div class="table-scene">
-        <!-- AI Seat straddling top-left rail -->
+        <!-- AI Seat centered on top rail -->
         <div class="seat-anchor ai-pos">
           <div id="aiCards" class="hand-fan"></div>
           <div id="aiPlate" class="plate">
@@ -557,24 +569,32 @@
             <div id="aiSub" class="plate-sub">200.0 BB</div>
           </div>
         </div>
-        <div id="aiDealer" class="dealer-puck ai-d hidden">D</div>
-        <div id="aiBetChip" class="bet-chip ai-bet hidden">0</div>
 
-        <!-- Compact Felt Oval -->
+        <!-- Big Felt Oval with dedicated chip rows cleanly inside the felt -->
         <div class="rail">
           <div class="felt">
-            <div id="potPill" class="pot-pill">
-              <span id="potMain">0</span>
-              <span id="potTotal" class="tot">total 0</span>
+            <div class="felt-chips-row">
+              <div id="aiDealer" class="dealer-puck hidden">D</div>
+              <div id="aiBetChip" class="bet-chip hidden">0</div>
             </div>
-            <div id="boardCards" class="board-row"></div>
-            <div id="statusLine" class="felt-status">Ready</div>
+
+            <div class="felt-center">
+              <div id="potPill" class="pot-pill">
+                <span id="potMain">0</span>
+                <span id="potTotal" class="tot">total 0</span>
+              </div>
+              <div id="boardCards" class="board-row"></div>
+              <div id="statusLine" class="felt-status">Ready</div>
+            </div>
+
+            <div class="felt-chips-row">
+              <div id="humanDealer" class="dealer-puck hidden">D</div>
+              <div id="humanBetChip" class="bet-chip hidden">0</div>
+            </div>
           </div>
         </div>
 
-        <!-- Human Seat straddling bottom-left rail -->
-        <div id="humanDealer" class="dealer-puck human-d hidden">D</div>
-        <div id="humanBetChip" class="bet-chip human-bet hidden">0</div>
+        <!-- Human Seat centered on bottom rail -->
         <div class="seat-anchor human-pos">
           <div id="humanCards" class="hand-fan"></div>
           <div id="humanPlate" class="plate hero">
@@ -584,7 +604,7 @@
           </div>
         </div>
 
-        <!-- Right-side turn pill right beside your hand -->
+        <!-- Turn pill right beside hero plate -->
         <div id="turnPill" class="turn-pill hidden">
           <span class="turn-dot"></span>
           <span id="turnLabel">YOUR TURN</span>

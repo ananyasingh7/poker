@@ -31,7 +31,7 @@ from training_guard import (  # noqa: E402
 
 BASE_MODEL = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 DEFAULT_EFFORT = 0.2
-DEFAULT_MAX_TOKENS = 3072
+DEFAULT_MAX_TOKENS = 4096
 HTML_PATH = Path(__file__).resolve().parent / "headsup_web.html"
 
 MODEL_REGISTRY: dict[str, dict[str, str | None]] = {
@@ -188,7 +188,21 @@ class TinkerFreeAgent:
                 )
                 return "", txt
             parsed_msg, _ = self._renderer.parse_response(toks)
-            return sft._extract_tinker_thinking_and_text(parsed_msg)
+            th_out, txt_out = sft._extract_tinker_thinking_and_text(parsed_msg)
+            if not th_out.strip() and toks:
+                # Truncated <|content_thinking|> blocks don't close cleanly in parse_response;
+                # decode raw tokens and strip control markers so the user still sees the thought process.
+                raw_dec = self._tokenizer.decode(toks)
+                for marker in (
+                    "<|message_model|>",
+                    "<|content_thinking|>",
+                    "<|content_text|>",
+                    "<|end_message|>",
+                    "<|content_model_end_sampling|>",
+                ):
+                    raw_dec = raw_dec.replace(marker, "")
+                th_out = raw_dec.strip()
+            return th_out, txt_out
 
         reasked = False
         thinking, text = _sample(self.effort, self.max_tokens)

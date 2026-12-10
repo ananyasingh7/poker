@@ -32,6 +32,8 @@ from training_guard import (  # noqa: E402
 BASE_MODEL = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 DEFAULT_EFFORT = 0.2
 DEFAULT_MAX_TOKENS = 4096
+DEFAULT_TEMPERATURE = 0.3
+DEFAULT_TOP_P = 0.9
 HTML_PATH = Path(__file__).resolve().parent / "headsup_web.html"
 
 MODEL_REGISTRY: dict[str, dict[str, str | None]] = {
@@ -81,11 +83,15 @@ class TinkerFreeAgent:
         *,
         effort: float = DEFAULT_EFFORT,
         max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = DEFAULT_TEMPERATURE,
+        top_p: float = DEFAULT_TOP_P,
         mock: bool = False,
     ) -> None:
         self.repo_root = repo_root
         self.effort = float(effort)
         self.max_tokens = int(max_tokens)
+        self.temperature = float(temperature)
+        self.top_p = float(top_p)
         self.mock = bool(mock)
         self._svc: Any = None
         self._sdk: Any = None
@@ -175,7 +181,14 @@ class TinkerFreeAgent:
             prompt = self._renderer.build_generation_prompt(extra_msgs or msgs, effort=float(eff))
             if prefill and self._answer_header:
                 prompt = self._sdk.ModelInput.from_ints(list(prompt.to_ints()) + list(self._answer_header))
-            params = self._sdk.SamplingParams(max_tokens=int(max_tok), temperature=0.0, stop=self._stops)
+            temp = 0.0 if prefill else self.temperature
+            top_p = 1.0 if prefill else self.top_p
+            params = self._sdk.SamplingParams(
+                max_tokens=int(max_tok),
+                temperature=float(temp),
+                top_p=float(top_p),
+                stop=self._stops,
+            )
             fut = sampler.sample(prompt=prompt, num_samples=1, sampling_params=params)
             res = fut.result() if hasattr(fut, "result") else fut
             toks = list(getattr(res.sequences[0], "tokens", []) or [])

@@ -43,7 +43,7 @@ runs/inkling-training-env/bin/python experiments/headsup_server.py \
   --port "$PORT" \
   --passcode "$PASSCODE" \
   --default-model "$MODEL" \
-  "${EXTRA_ARGS[@]}" &
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} &
 SRV_PID=$!
 
 for _ in $(seq 1 30); do

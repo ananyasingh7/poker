@@ -250,7 +250,7 @@ PRIMARY = "decision:fresh_obs_notes_minus_frozen_notes_h40:post_river_turn_cost"
 # ---------------------------------------------------------------------------
 
 def atomic(path: Path, text: str) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(path)
 
@@ -687,6 +687,10 @@ def wait_healthy(port: int, timeout: float) -> None:
                     raise RuntimeError(
                         f"Local server on {port} needs {required} tokens per slot; found {context}"
                     )
+                if props.get("backend") == "tinker_free":
+                    from training_guard import require_free_tinker_model
+                    require_free_tinker_model(str(props.get("base_model") or ""))
+                    return
                 model_path = props.get("model_path")
                 if not isinstance(model_path, str) or Path(model_path).name != LOCAL_GGUF:
                     raise RuntimeError(f"Local server on {port} must serve {LOCAL_GGUF}")

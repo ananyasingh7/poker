@@ -29,6 +29,14 @@ Small, readable outputs of the runs in `runs/` (which is git-ignored and private
 | `12-inkling-own-choice/hand.json.gz`, `baseline_game.json.gz` | Losslessly compressed decisions and code-only trajectories, with sizes and SHA-256 hashes in `data-manifest.json` |
 | `12-inkling-own-choice/{note,episode,memory_hand,memory_note,memory_episode,exam,training-candidates}.json` | Notebooks, finished games, cross-session decisions and skill questions; only exam development groups enter training candidates |
 | [12-inkling-own-choice/audit.json](12-inkling-own-choice/audit.json) | Independent grading and matching checks, failure accounting and the exam split caveat |
+| [14-inkling-finetuning/](14-inkling-finetuning/), [15-inkling-audit/report.md](15-inkling-audit/report.md) | Session 001 river fine-tune (Step 140) and transfer/leakage audit |
+| [16-inkling-session-002/report.md](16-inkling-session-002/report.md) – [22-inkling-session-005/report.md](22-inkling-session-005/report.md) | Sessions 002–005 zero-CoT river drills, best-five straight test (`0/20`), and verified showdown value (`+1.70 bb/decision`) |
+| [24-switching-learning-v3/REPORT.md](24-switching-learning-v3/REPORT.md) | Single-seed (`3000001`) local GGUF `SwitchingBot` 5-arm pilot on Base Inkling |
+| [26-phase2-cot-sft-v1/REPORT.md](26-phase2-cot-sft-v1/REPORT.md) – [29-canonical-v2/REPORT.md](29-canonical-v2/REPORT.md) | Phase 2 CoT SFT, canonical `poker_action_v2` baselines, `SFT v1`/`v2`, and `GRPO v1`/`v2` self-distillation ceiling |
+| [30-canonical-v3/REPORT.md](30-canonical-v3/REPORT.md) | `Qwen3-32B` distilled `SFT v3` (`46.7%` PB120) and `GRPO v3` (`-55.8%` 6-max EV cost, `+257.7 bb/100` luck-adjusted) |
+| [31-canonical-v4/REPORT.md](31-canonical-v4/REPORT.md) | Mixed PokerBench + 6-max `GRPO v4` (`45.8%` PB120, sweeps `3/3` 6-max seeds vs Base) |
+| [32-raw-hand-reading-sft/REPORT.md](32-raw-hand-reading-sft/REPORT.md), [summary.json](32-raw-hand-reading-sft/summary.json) | Stage 1 raw-card hand-reading without `decision_aids`: `raw-scan-sft-v2` hits `137/140` (`97.9%`), `50/50` (`100%`) straights, `15/15` flushes, `0/40` near-miss FPs at `-42%` tokens |
+| [33-switching-learning-tinker/REPORT.md](33-switching-learning-tinker/REPORT.md) | Step 2 multi-seed (`3000001..3000003`) `SwitchingBot` learning study: `60` paired 120-hand sessions (`Base` vs `GRPO v3` on Tinker `:free`), stale-note penalty, `sliding_tracker` sweep, and `AF = 0.22` passivity diagnosis |
 
 Full table histories and private model traces stay under `runs/`.
 

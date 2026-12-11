@@ -1,14 +1,37 @@
 # Roadmap
 
-**Protocol update.** The historical exam is now a regression check. All 48 pricing cases occurred in training. Current release criteria and development results are in the [pre-Session 002 audit](results/15-inkling-audit/report.md).
+*Updated: 2026-12-11.* Full current architecture and experimental results: [v5 HF Release & Learning Architecture](docs/v5-hf-release-and-learning-architecture.md) · [Results Index](results/README.md).
 
-Current direction as of 2026-11-23. The full experiment history and numbers are in [results](docs/results.md).
+## Current Goals
 
-## Next experiment
+1. **Understand in-game learning:** Prove whether and how `Inkling-2-Mini` adapts across hands during a live poker session (recent HUD stats vs self-written notes vs stale notes vs no memory).
+2. **Release a standalone Hugging Face poker model (`v5`):** Fine-tune `Inkling-2-Mini` to play tight-aggressive, leak-resistant poker from **raw cards** (no `decision_aids` crutch required) while adapting cleanly to opponent tendencies.
+3. **Test live against elite human poker players:** Deploy the released `v5` checkpoint in our 200bb Heads-Up Arena (`experiments/headsup_server.py`) and evaluate both win rate and real-time adaptation.
 
-[Session 002 plan](docs/inkling-session-002.md). Session 001 trained and exported a poker adapter. Step 140 improved local river decisions and got both sides of 6/12 fresh cards-only bet-size pairs correct. The next experiment targets this gap. [Session 001 report](results/14-inkling-finetuning/session-001.md)
+## Completed Milestones (Nov–Dec 2026)
 
-## Research plan before Session 001
+- [x] **Canonical `poker_action_v2` neuro-symbolic contract & Rust/Python parity** (`experiments/canonical_schema.py`, `src/scaffold.rs`).
+- [x] **Canonical `SFT v3` / `GRPO v3` / `GRPO v4` (`$0` Tinker `:free` + Colab Pro `Qwen3-32B`):** Cut 6-max EV cost by `-55.8%` (`GRPO v3`) and beat Base on both PokerBench (`45.8%`) and 3/3 6-max seeds (`GRPO v4`). [v3](results/30-canonical-v3/REPORT.md) · [v4](results/31-canonical-v4/REPORT.md)
+- [x] **Cloud-backed 200bb Heads-Up Arena Web UI** (`experiments/headsup_server.py`, `experiments/headsup_web.html`, live spectating + `<think>` replay).
+- [x] **Stage 1 — Raw-Card 7-Card Hand Reading Without `decision_aids`:** Built card-carrying fixed-order `A..2..A` scan (`raw-scan-sft-v2`) achieving **`50/50` (`100%`)** straights, **`15/15` (`100%`)** flushes, **`0/40`** near-miss false positives, and **`137/140` (`97.9%`)** overall on direct prompts at `-42%` tokens (`$0` Tinker). Patched `v2.1` (`groups:` + balanced `trips`). [Report](results/32-raw-hand-reading-sft/REPORT.md)
+- [x] **Step 2 — Multi-Seed `SwitchingBot` In-Game Learning Study (`60` paired sessions, `Base` vs `GRPO v3` on Tinker `:free`):** Proved statistically significant in-game adaptation (`-273` to `-283 bb/100` vs stale frozen notes; `+214.5 bb/100` `3/3`-seed sweep from `sliding_tracker` on `GRPO v3`), and diagnosed `GRPO v3`'s `AF = 0.22` passivity leak (`6.5%` `raise_to` share in `SFT v3`). [Report](results/33-switching-learning-tinker/REPORT.md)
+
+## Active Milestone: Step 3 (`v5` Hugging Face Release Candidate)
+
+- [x] Build leak-free 3,830-candidate `v5` distillation corpus (`57.4%` `raise_to`, 50% raw-card / 50% canonical, `0%` test overlap) + `v2.1` raw-card scan module (`1,836` examples).
+- [ ] **In progress (Colab Pro A100):** Two-pass `Qwen3-32B` distillation (`experiments/colab_distill_v5.py`) fixing `v3`'s `91.4%` `raise_to` drop bug with concise `<= 1,900`-char `<think>` traces.
+- [ ] Assemble & tokenize unified `SFT v5` (`experiments/assemble_sft_v5.py`: balanced TAG poker + `v2.1` raw-card scan + HUD belief calibration) and train **`SFT v5`** on Tinker `:free` (`$0`).
+- [ ] Train **`GRPO v5`** on Tinker `:free` (`$0`) mixing raw-card PokerBench GTO + 6-max/200bb Heads-Up EV + switching-opponent adaptation.
+- [ ] Run full release gates: **Raw-Card 140**, **PokerBench `n=120` (raw + canonical)**, **6-Max EV & style (`AF >= 1.2`)**, **Slumbot Heads-Up**, and **3-seed `SwitchingBot`**.
+- [ ] Package & release `v5` checkpoint + model card on **Hugging Face** (`experiments/package_hf_release.py`) and launch live match against elite human players.
+
+---
+
+## Historical Archive (Nov 2026)
+
+**Protocol update.** The historical exam is now a regression check. All 48 pricing cases occurred in training. Earlier Session 001/002 audit context is in [results/15-inkling-audit/report.md](results/15-inkling-audit/report.md).
+
+## Earlier Research Plan (Nov 2026)
 
 - **Current model:** Inkling 2 Mini IQ4_NL, running locally on port 9932. Qwen/Pi, GLM and DeepSeek remain historical comparisons.
 - **Built:** a verified six-seat poker engine, scripted opponents, model players, notes and action counts, resumable experiments, decision grading and a spectator table.

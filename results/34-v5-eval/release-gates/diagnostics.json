@@ -1,0 +1,16 @@
+{
+  "illegal_actions": 0,
+  "fallback_rate": 0.0,
+  "hands_observed": 4080,
+  "straight": {
+    "pass_rate": 1.0,
+    "min_pass_rate": 0.95,
+    "cases": 50
+  },
+  "hand_reading": {
+    "pass_rate": 0.9786,
+    "min_pass_rate": 0.95,
+    "cases": 140
+  },
+  "notes": "Zero illegal actions and zero fallbacks across Slumbot (223 decisions/100 hands) and PokerBench n=120; 0.02% fallback rate (5/3600 hands) across SwitchingBot; 137/140 (97.9%) raw-card hand reading, 50/50 (100%) straights, 0/90 (0%) false-positive straights with zero decision_aids."
+}

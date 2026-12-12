@@ -1435,6 +1435,11 @@ def _adapt_service(
 ) -> Any:
     """Accept either a high-level backend mock or a raw ``tinker.ServiceClient``."""
     if hasattr(raw, "open") and hasattr(raw, "backward"):
+        if isinstance(raw, TinkerBackend):
+            raw.lora_rank = lora_rank
+            raw.learning_rate = learning_rate
+            raw.max_tokens = max_tokens
+            raw.temperature = temperature
         return raw
     return TinkerBackend(
         base_model,
@@ -1949,6 +1954,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--iterations", required=True, type=int)
     parser.add_argument("--sft-run", type=Path, default=None)
+    parser.add_argument("--lora-rank", type=int, default=DEFAULT_LORA_RANK)
     parser.add_argument("--group-size", type=int, default=DEFAULT_GROUP_SIZE)
     parser.add_argument("--hands", type=int, default=DEFAULT_HANDS)
     parser.add_argument("--seats", type=int, default=DEFAULT_SEATS)
@@ -1976,6 +1982,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.run_dir,
             iterations=args.iterations,
             sft_run=args.sft_run,
+            lora_rank=args.lora_rank,
             group_size=args.group_size,
             hands=args.hands,
             seats=args.seats,

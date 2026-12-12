@@ -1,0 +1,45 @@
+{
+  "release": "Inkling-2-Mini-Poker-v5",
+  "base_model": "thinkingmachines/Inkling-2-Mini",
+  "lora_rank": 32,
+  "stages": [
+    {
+      "stage": "1_raw_scan_sft_v2",
+      "examples": 9094,
+      "steps": 285,
+      "purpose": "Fixed-order card-carrying A..2..A scan for 100% raw-card straight/flush perception without decision_aids",
+      "tinker_uri": "tinker://7e053137-b9f7-5ecc-8f8c-39fe973cc5ec:train:0/external_weights/final"
+    },
+    {
+      "stage": "2_sft_v5_1",
+      "examples": 2104,
+      "steps": 263,
+      "tokens_sha256": "5a7baf27ecf8dd70e44af6e57c81ba7917d53c51e37a54cfaa63ed1cb6180d07",
+      "composition": {
+        "unguided_qwen3_32b_poker": 1354,
+        "raw_scan_v21_replay": 600,
+        "belief_calibration": 150
+      },
+      "tinker_uri": "tinker://31aa5128-43a3-594c-9e7d-54e1df72320c:train:0/external_weights/final"
+    },
+    {
+      "stage": "3_grpo_v5",
+      "iterations": 24,
+      "group_size": 4,
+      "kl": 0.08,
+      "learning_rate": 5e-6,
+      "mix": "4-hand 6-max graded rollouts (varied/adaptive/switching) + 3 PokerBench GTO spots per step",
+      "tinker_uri": "tinker://98bffa0e-5c32-58b7-8a37-e97029af29d0:train:0/external_weights/grpo-000024"
+    }
+  ],
+  "leakage_check": {
+    "disjoint_from_benchmarks": true,
+    "pokerbench_leaked_skipped": 52,
+    "raw_card_board_overlap": 0,
+    "excluded_test_seeds": [
+      "9100001..9100003",
+      "3000001..3000003",
+      "41..80"
+    ]
+  }
+}

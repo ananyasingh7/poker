@@ -1,0 +1,17 @@
+{
+  "benchmark": "switching-adaptation",
+  "status": "complete",
+  "metric": "luck_adjusted_bb_per_100",
+  "direction": "maximize",
+  "primary_condition": "tracker_assisted",
+  "luck_adjusted": true,
+  "base": {
+    "tracker_assisted": 11.05
+  },
+  "tuned": {
+    "tracker_assisted": 181.0
+  },
+  "samples": 3600,
+  "source": "results/33-switching-learning-tinker/grpo_v5/analysis.json",
+  "notes": "30 paired 120-hand SwitchingBot sessions (Seeds 3000001..3000003). Cured GRPO v3 passivity (AF 0.22 -> 1.09, PFR 17.1% -> 26.9%), cut combined EV cost to 955.0 bb/100, achieved +181.0 bb/100 luck-adjusted (+200.2 raw) across 20 graded sessions with 1.00 [1.00, 1.00] sham-stationary belief calibration on sliding_tracker and 0.02% action fallback rate."
+}

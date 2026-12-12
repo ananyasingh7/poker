@@ -1,0 +1,12 @@
+{
+  "checks": 289,
+  "largest_relative_error": 0.0007567537249997258,
+  "worst_matrix": "blk.17.attn_v/None",
+  "seed": 14001,
+  "experts_per_layer": [
+    0,
+    63,
+    127
+  ],
+  "layers": 24
+}

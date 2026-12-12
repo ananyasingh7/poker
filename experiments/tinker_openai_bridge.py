@@ -44,6 +44,8 @@ MODEL_REGISTRY: dict[str, str | None] = {
     "grpo_v3": "tinker://dab84770-6f26-55ce-bbeb-5b00cb9c386d:train:0/external_weights/grpo-000020",
     "grpo_v4": "tinker://c82dd024-c5a0-53ab-9988-692e0c85ebde:train:0/external_weights/grpo-000024",
     "raw_scan_sft_v2": "tinker://7e053137-b9f7-5ecc-8f8c-39fe973cc5ec:train:0/external_weights/final",
+    "sft_v5_1": "tinker://31aa5128-43a3-594c-9e7d-54e1df72320c:train:0/external_weights/final",
+    "grpo_v5": "tinker://98bffa0e-5c32-58b7-8a37-e97029af29d0:train:0/external_weights/grpo-000024",
 }
 
 EFFORT_MAP: dict[str, float] = {

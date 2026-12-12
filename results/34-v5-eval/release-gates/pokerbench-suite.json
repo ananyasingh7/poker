@@ -1,0 +1,16 @@
+{
+  "benchmark": "pokerbench-suite",
+  "status": "complete",
+  "metric": "exact_accuracy",
+  "direction": "maximize",
+  "primary_condition": "scaffolded",
+  "base": {
+    "scaffolded": 0.4417
+  },
+  "tuned": {
+    "scaffolded": 0.4167
+  },
+  "samples": 120,
+  "source": "results/34-v5-eval/grpo-v5/pokerbench_summary.json",
+  "notes": "Zero-error stratified PokerBench n=120 (effort=0.2). GRPO v5 gained +2.5% exact and +2.5% action-type (51.7%) over SFT v5.1 and beat GRPO v3 (40.0% exact / 44.2% type), while trailing Base (44.2%) by 2.5 pts due to capacity allocated to 97.9% raw-card perception and live 6-max/HUNL play."
+}

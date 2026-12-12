@@ -396,6 +396,7 @@ def evaluate_lab6max_models(
     seats: int = 6,
     effort: float = DEFAULT_EFFORT,
     max_tokens: int = 2048,
+    lora_rank: int = 16,
     reask_on_truncation: bool = False,
     base_model: str = BASE_MODEL,
     deadline_epoch: float | None = None,
@@ -430,6 +431,7 @@ def evaluate_lab6max_models(
         )
         backend = grpo.TinkerBackend(
             model,
+            lora_rank=lora_rank,
             max_tokens=max_tokens,
             temperature=0.0,
             effort=effort,
@@ -525,6 +527,7 @@ def build_parser() -> argparse.ArgumentParser:
     lab.add_argument("--seats", type=int, default=6)
     lab.add_argument("--effort", type=float, default=DEFAULT_EFFORT)
     lab.add_argument("--max-tokens", type=int, default=2048)
+    lab.add_argument("--lora-rank", type=int, default=16)
     lab.add_argument("--reask-on-truncation", action="store_true", help="Issue answer-only reask if thinking hits max_tokens")
     lab.add_argument("--stop-at", default="05:25")
     lab.add_argument("--allow-anytime", action="store_true", help="Allow cloud-only Tinker :free eval outside 23:30-05:30 (still enforces :free + $0 cost)")
@@ -560,6 +563,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             seats=args.seats,
             effort=args.effort,
             max_tokens=args.max_tokens,
+            lora_rank=args.lora_rank,
             reask_on_truncation=args.reask_on_truncation,
             deadline_epoch=deadline,
             enforce_window=enforce_window,

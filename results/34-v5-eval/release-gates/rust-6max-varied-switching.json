@@ -1,0 +1,18 @@
+{
+  "benchmark": "rust-6max-varied-switching",
+  "status": "complete",
+  "metric": "luck_adjusted_bb_per_100",
+  "direction": "maximize",
+  "primary_condition": "scaffolded",
+  "luck_adjusted": true,
+  "pass_threshold": 100.0,
+  "base": {
+    "scaffolded": -322.23
+  },
+  "tuned": {
+    "scaffolded": -25.56
+  },
+  "samples": 120,
+  "source": "results/34-v5-eval/grpo-v5/lab6max_summary.json",
+  "notes": "Paired 3-seed held-out 6-max (Seeds 9100001..9100003, 40 hands/seed vs SwitchingBot, effort=0.2). Combined EV cost fell -66.5% from 1784.86 to 597.67 bb/100 (all-time lab record); turn EV cost fell -59.4% to 220.68 bb/100."
+}

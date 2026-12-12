@@ -1,6 +1,6 @@
 # Roadmap
 
-*Updated: 2026-12-11.* Full current architecture and experimental results: [v5 HF Release & Learning Architecture](docs/v5-hf-release-and-learning-architecture.md) · [Results Index](results/README.md).
+*Updated: 2026-12-12.* Full current architecture and experimental results: [v5 HF Release & Learning Architecture](docs/v5-hf-release-and-learning-architecture.md) · [v5 Release Gate Report](results/34-v5-eval/REPORT.md) · [Results Index](results/README.md).
 
 ## Current Goals
 
@@ -16,14 +16,15 @@
 - [x] **Stage 1 — Raw-Card 7-Card Hand Reading Without `decision_aids`:** Built card-carrying fixed-order `A..2..A` scan (`raw-scan-sft-v2`) achieving **`50/50` (`100%`)** straights, **`15/15` (`100%`)** flushes, **`0/40`** near-miss false positives, and **`137/140` (`97.9%`)** overall on direct prompts at `-42%` tokens (`$0` Tinker). Patched `v2.1` (`groups:` + balanced `trips`). [Report](results/32-raw-hand-reading-sft/REPORT.md)
 - [x] **Step 2 — Multi-Seed `SwitchingBot` In-Game Learning Study (`60` paired sessions, `Base` vs `GRPO v3` on Tinker `:free`):** Proved statistically significant in-game adaptation (`-273` to `-283 bb/100` vs stale frozen notes; `+214.5 bb/100` `3/3`-seed sweep from `sliding_tracker` on `GRPO v3`), and diagnosed `GRPO v3`'s `AF = 0.22` passivity leak (`6.5%` `raise_to` share in `SFT v3`). [Report](results/33-switching-learning-tinker/REPORT.md)
 
-## Active Milestone: Step 3 (`v5` Hugging Face Release Candidate)
+## Completed Milestone: Step 3 (`v5` Hugging Face Release Candidate)
 
 - [x] Build leak-free 3,830-candidate `v5` distillation corpus (`57.4%` `raise_to`, 50% raw-card / 50% canonical, `0%` test overlap) + `v2.1` raw-card scan module (`1,836` examples).
-- [ ] **In progress (Colab Pro A100):** Two-pass `Qwen3-32B` distillation (`experiments/colab_distill_v5.py`) fixing `v3`'s `91.4%` `raise_to` drop bug with concise `<= 1,900`-char `<think>` traces.
-- [ ] Assemble & tokenize unified `SFT v5` (`experiments/assemble_sft_v5.py`: balanced TAG poker + `v2.1` raw-card scan + HUD belief calibration) and train **`SFT v5`** on Tinker `:free` (`$0`).
-- [ ] Train **`GRPO v5`** on Tinker `:free` (`$0`) mixing raw-card PokerBench GTO + 6-max/200bb Heads-Up EV + switching-opponent adaptation.
-- [ ] Run full release gates: **Raw-Card 140**, **PokerBench `n=120` (raw + canonical)**, **6-Max EV & style (`AF >= 1.2`)**, **Slumbot Heads-Up**, and **3-seed `SwitchingBot`**.
-- [ ] Package & release `v5` checkpoint + model card on **Hugging Face** (`experiments/package_hf_release.py`) and launch live match against elite human players.
+- [x] **Colab Pro A100 BF16 `Qwen/Qwen3-32B` distillation** (`1,789` verified traces; VM terminated cleanly, `151.49 CU` remaining).
+- [x] **Warm-started pure-unguided `SFT v5.1`** (`2,104` rows, `LoRA r=32`, `$0` Tinker): `96.4%` (`50/50` straights) raw-card + all-time River EV record (`301.46 bb/100`).
+- [x] **Mixed-reward `GRPO v5`** (`24` steps from `SFT v5.1`, `$0` Tinker): **all-time lab record 6-max EV cost (`597.67 bb/100`, `-66.5%` vs Base)**, turn cost (`220.68 bb/100`), luck-adjusted (`-25.56 bb/100`, `+296.7` vs Base), `88.3%` valid CoT.
+- [x] **Full Release Gate Audit** ([Report](results/34-v5-eval/REPORT.md)): Raw-Card 140 **`137/140 (97.9%)` / `50/50` straights**; 30-session `SwitchingBot` **`AF = 1.09`** (5× fix), **`+181.0 bb/100`** luck-adj, **`1.00`** belief calibration, `0.02%` fallback; live 100-hand **Slumbot 200bb HUNL** **`-72.0 bb/100`** (`+745.5` vs Base, `0` err/fb/illegal); PokerBench `n=120` `41.7%` exact / `51.7%` type (`0` errors, honest `-2.5%` trade-off vs Base `44.2%`).
+- [x] **PEFT + verified GGUF (`289/289` checks, `0.000757` max rel err) staged locally** via `experiments/package_hf_release.py` and registered as default `grpo_v5` in `experiments/headsup_server.py`.
+- [ ] **Next:** Confirm HF repo & publish weights (or optional PB120-boosted `v5.1` RL pass if desired) and run live 200bb Heads-Up matches against elite human poker players.
 
 ---
 

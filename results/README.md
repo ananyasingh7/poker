@@ -36,7 +36,8 @@ Small, readable outputs of the runs in `runs/` (which is git-ignored and private
 | [30-canonical-v3/REPORT.md](30-canonical-v3/REPORT.md) | `Qwen3-32B` distilled `SFT v3` (`46.7%` PB120) and `GRPO v3` (`-55.8%` 6-max EV cost, `+257.7 bb/100` luck-adjusted) |
 | [31-canonical-v4/REPORT.md](31-canonical-v4/REPORT.md) | Mixed PokerBench + 6-max `GRPO v4` (`45.8%` PB120, sweeps `3/3` 6-max seeds vs Base) |
 | [32-raw-hand-reading-sft/REPORT.md](32-raw-hand-reading-sft/REPORT.md), [summary.json](32-raw-hand-reading-sft/summary.json) | Stage 1 raw-card hand-reading without `decision_aids`: `raw-scan-sft-v2` hits `137/140` (`97.9%`), `50/50` (`100%`) straights, `15/15` flushes, `0/40` near-miss FPs at `-42%` tokens |
-| [33-switching-learning-tinker/REPORT.md](33-switching-learning-tinker/REPORT.md) | Step 2 multi-seed (`3000001..3000003`) `SwitchingBot` learning study: `60` paired 120-hand sessions (`Base` vs `GRPO v3` on Tinker `:free`), stale-note penalty, `sliding_tracker` sweep, and `AF = 0.22` passivity diagnosis |
+| [33-switching-learning-tinker/REPORT.md](33-switching-learning-tinker/REPORT.md) | Step 2 + `v5` follow-up multi-seed (`3000001..3000003`) `SwitchingBot` learning study: `90` paired 120-hand sessions (`Base` vs `GRPO v3` vs `GRPO v5` on Tinker `:free`), stale-note penalty, `GRPO v3` passivity diagnosis (`AF = 0.22`), and `GRPO v5` 5× aggression & `100%` belief calibration fix (`AF = 1.09`, `+181.0 bb/100`) |
+| [34-v5-eval/REPORT.md](34-v5-eval/REPORT.md), [release-gates/](34-v5-eval/release-gates/) | Canonical `v5` (`SFT v5.1` + `GRPO v5`, `LoRA r=32`, `$0` Tinker): all-time record 6-max EV (`597.67 bb/100`, `-66.5%`), `137/140 (97.9%)` / `50/50` raw-card straights, `-72.0 bb/100` 100-hand Slumbot HUNL (`0` err/fb), verified GGUF (`0.000757`), and staged HF release gates |
 
 Full table histories and private model traces stay under `runs/`.
 

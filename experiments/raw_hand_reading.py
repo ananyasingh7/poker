@@ -790,7 +790,16 @@ def eval_models_on_tinker(
                     ]
                     prompt = renderer.build_generation_prompt(msgs, effort=float(effort))
                     params = tinker.SamplingParams(max_tokens=int(max_tokens), temperature=0.0, stop=stops)
-                    res = sampler.sample(prompt=prompt, num_samples=1, sampling_params=params).result()
+                    last_exc = None
+                    res = None
+                    for _attempt in range(3):
+                        try:
+                            res = sampler.sample(prompt=prompt, num_samples=1, sampling_params=params).result(timeout=90)
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                    if res is None:
+                        raise RuntimeError(f"Tinker sample failed after 3 attempts: {last_exc}")
                     seq = res.sequences[0]
                     tokens = list(getattr(seq, "tokens", []) or [])
                     stop_reason = str(getattr(seq, "stop_reason", "stop"))
@@ -814,7 +823,9 @@ def eval_models_on_tinker(
 
                 with jsonl_path.open("a", encoding="utf-8") as handle:
                     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-                        for rec in pool.map(_eval_one, todo):
+                        futs = [pool.submit(_eval_one, d) for d in todo]
+                        for fut in concurrent.futures.as_completed(futs):
+                            rec = fut.result()
                             handle.write(json.dumps(rec, ensure_ascii=False) + "\n")
                             handle.flush()
                             records.append(rec)

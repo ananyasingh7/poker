@@ -1,0 +1,16 @@
+{
+  "benchmark": "slumbot-hunl",
+  "status": "complete",
+  "metric": "mbb_per_hand",
+  "direction": "maximize",
+  "primary_condition": "scaffolded",
+  "base": {
+    "scaffolded": -8175.0
+  },
+  "tuned": {
+    "scaffolded": -720.0
+  },
+  "samples": 100,
+  "source": "results/34-v5-eval/grpo-v5/slumbot_summary.json",
+  "notes": "100 live 200bb HUNL hands vs public Slumbot CFR API (https://slumbot.com/api), 223 decisions, 0 errors, 0 fallbacks, 0 illegal actions. Mean -72.0 bb/100 (95% CI [-2185, +460] mbb/hand, straddling zero) vs Base -817.5 bb/100 (+745.5 bb/100 gain)."
+}

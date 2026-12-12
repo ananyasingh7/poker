@@ -37,8 +37,18 @@ DEFAULT_TOP_P = 0.9
 HTML_PATH = Path(__file__).resolve().parent / "headsup_web.html"
 
 MODEL_REGISTRY: dict[str, dict[str, str | None]] = {
+    "grpo_v5": {
+        "label": "GRPO v5 (All-Time Champion · -66.5% EV cost · 97.9% Raw Cards)",
+        "run_dir": "runs/grpo-v5",
+        "fallback_uri": "tinker://98bffa0e-5c32-58b7-8a37-e97029af29d0:train:0/external_weights/grpo-000024",
+    },
+    "sft_v5_1": {
+        "label": "SFT v5.1 (Raw-Card + Unguided Qwen3-32B · 301.5 River EV)",
+        "run_dir": "runs/sft-v5.1",
+        "fallback_uri": "tinker://31aa5128-43a3-594c-9e7d-54e1df72320c:train:0/external_weights/final",
+    },
     "grpo_v3": {
-        "label": "GRPO v3 (6-Max Champion · -55.8% EV cost)",
+        "label": "GRPO v3 (Prior 6-Max Champion · -55.8% EV cost)",
         "run_dir": "runs/canonical-grpo-v3",
         "fallback_uri": "tinker://dab84770-6f26-55ce-bbeb-5b00cb9c386d:train:0/external_weights/grpo-000020",
     },
@@ -280,7 +290,7 @@ class ArenaApp:
         passcode: str,
         agent: TinkerFreeAgent,
         log_dir: Path,
-        default_model: str = "grpo_v3",
+        default_model: str = "grpo_v5",
     ) -> None:
         self.passcode = passcode
         self.agent = agent
@@ -516,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--passcode", default=None, help="Shared access passcode (random 8-char code if omitted)")
-    p.add_argument("--default-model", default="grpo_v3", choices=list(MODEL_REGISTRY))
+    p.add_argument("--default-model", default="grpo_v5", choices=list(MODEL_REGISTRY))
     p.add_argument("--effort", type=float, default=DEFAULT_EFFORT)
     p.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     p.add_argument("--log-dir", type=Path, default=Path("runs/headsup-sessions"))

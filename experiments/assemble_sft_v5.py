@@ -173,7 +173,9 @@ def generate_belief_calibration_examples(count: int = 300, seed: int = 20261216)
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Assemble and tokenize unified SFT v5 dataset.")
-    parser.add_argument("--distilled", type=Path, required=True, help="Colab Qwen3-32B distilled JSONL")
+    parser.add_argument("--distilled", type=Path, required=True, help="Primary Colab Qwen3-32B distilled JSONL")
+    parser.add_argument("--extra-distilled", type=Path, default=None, help="Optional extra unguided distilled JSONL")
+    parser.add_argument("--unguided-only", action="store_true", help="Drop guided_raise_star rows (100% pure unguided STaR)")
     parser.add_argument("--raw-scan", type=Path, required=True, help="v2.1 raw-scan JSONL")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--belief-count", type=int, default=300)
@@ -187,53 +189,84 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # 1. Load distilled poker spots and attach deterministic v2.1 raw-card scan prefix where include_aids=False
     poker_by_act: dict[str, list[dict[str, Any]]] = {"raise_to": [], "call": [], "check": [], "fold": []}
-    for line in args.distilled.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        r = json.loads(line)
-        act = str(r.get("action") or "")
-        if act not in poker_by_act:
-            continue
-        think, text = _extract_think_and_text(r["assistant"])
-        meta = r.get("meta") or {}
-        raw_prefix = meta.get("raw_scan_prefix")
-        if meta.get("include_aids") is False and isinstance(raw_prefix, str) and raw_prefix.strip():
-            think = raw_prefix.strip() + "\n" + think
-        poker_by_act[act].append(
-            {
-                "source": meta.get("source") or "distilled_v5",
-                "cot_source": meta.get("cot_source") or "unknown",
-                "street": meta.get("street") or "unknown",
-                "include_aids": bool(meta.get("include_aids", True)),
-                "action": act,
-                "amount": r.get("amount"),
-                "weight": float(r.get("weight", 1.0)),
-                "messages": [
-                    {"role": "system", "content": r["system"]},
-                    {"role": "user", "content": r["user"]},
-                    {
-                        "role": "assistant",
-                        "content": [
-                            {"type": "thinking", "thinking": think},
-                            {"type": "text", "text": text},
-                        ],
-                    },
-                ],
-            }
-        )
+    seen_prompt_shas: set[str] = set()
+    forbidden_substrings = ("3000001", "3000002", "3000003", "9100001", "9100002", "9100003")
 
-    # Balance action classes so raise_to is ~38-42% (never starved like v3's 6.5%!)
-    raises = poker_by_act["raise_to"]
-    rng.shuffle(raises)
-    n_raise = len(raises)
-    # Target: keep ALL verified raises, and cap each discrete class at ~0.55 * n_raise so raise_to >= 37%
-    cap_disc = max(350, int(round(0.55 * n_raise)))
-    poker_selected: list[dict[str, Any]] = list(raises)
-    for act in ("call", "check", "fold"):
-        pool = poker_by_act[act]
-        # Prefer higher-weight and raw-card examples equally via shuffle
-        rng.shuffle(pool)
-        poker_selected.extend(pool[:cap_disc])
+    distill_paths = [args.distilled] + ([args.extra_distilled] if args.extra_distilled else [])
+    for dpath in distill_paths:
+        for line in dpath.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            act = str(r.get("action") or "")
+            if act not in poker_by_act:
+                continue
+            meta = r.get("meta") or {}
+            cot_src = str(meta.get("cot_source") or "unknown")
+            if args.unguided_only and "guided_raise" in cot_src:
+                continue
+            run_dir_str = str(meta.get("run_dir") or meta.get("session_rel") or "")
+            if any(bad in run_dir_str for bad in forbidden_substrings):
+                continue
+            psha = str(meta.get("prompt_sha256") or hashlib.sha256(str(r["user"]).encode("utf-8")).hexdigest())
+            if psha in seen_prompt_shas:
+                continue
+            seen_prompt_shas.add(psha)
+            think, text = _extract_think_and_text(r["assistant"])
+            raw_prefix = meta.get("raw_scan_prefix")
+            if meta.get("include_aids") is False and isinstance(raw_prefix, str) and raw_prefix.strip():
+                think = raw_prefix.strip() + "\n" + think
+            poker_by_act[act].append(
+                {
+                    "source": meta.get("source") or "distilled_v5",
+                    "cot_source": cot_src,
+                    "street": meta.get("street") or "unknown",
+                    "include_aids": bool(meta.get("include_aids", True)),
+                    "action": act,
+                    "amount": r.get("amount"),
+                    "weight": float(r.get("weight", 1.0)),
+                    "messages": [
+                        {"role": "system", "content": r["system"]},
+                        {"role": "user", "content": r["user"]},
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "thinking", "thinking": think},
+                                {"type": "text", "text": text},
+                            ],
+                        },
+                    ],
+                }
+            )
+
+    if args.unguided_only:
+        # Keep ALL pure unguided raises, and balance fold/check/call cleanly around raise count
+        # so raise_to is ~27-30% and fold is ~27% (tight-aggressive, zero over-calling!).
+        raises_selected = list(poker_by_act["raise_to"])
+        rng.shuffle(raises_selected)
+        n_r = len(raises_selected)
+        poker_selected: list[dict[str, Any]] = list(raises_selected)
+        caps = {"fold": int(round(1.10 * n_r)), "check": int(round(0.95 * n_r)), "call": int(round(0.85 * n_r))}
+        for act in ("fold", "check", "call"):
+            pool = list(poker_by_act[act])
+            # Prefer newer v5 / raw-card spots first, then shuffle within tier
+            rng.shuffle(pool)
+            pool.sort(key=lambda x: (0 if "v5" in str(x["source"]) else 1, 0 if not x["include_aids"] else 1))
+            poker_selected.extend(pool[: caps[act]])
+    else:
+        # Balance action classes so raise_to is ~40-41% (TAG sweet spot: neither 6.5% passive nor 50% spewy).
+        raises_unguided = [r for r in poker_by_act["raise_to"] if str(r.get("cot_source", "")).startswith("unguided")]
+        raises_guided = [r for r in poker_by_act["raise_to"] if not str(r.get("cot_source", "")).startswith("unguided")]
+        rng.shuffle(raises_unguided)
+        raises_guided.sort(
+            key=lambda r: (0 if not r["include_aids"] else 1, -float(r["weight"]), rng.random())
+        )
+        discrete_total = sum(len(poker_by_act[a]) for a in ("call", "check", "fold"))
+        target_raises = min(len(poker_by_act["raise_to"]), max(350, int(round(0.695 * discrete_total))))
+        raises_selected = (raises_unguided + raises_guided)[:target_raises]
+        poker_selected = list(raises_selected)
+        for act in ("call", "check", "fold"):
+            poker_selected.extend(poker_by_act[act])
 
     # 2. Load v2.1 standalone raw-card scan examples
     raw_scan_rows: list[dict[str, Any]] = []

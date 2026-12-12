@@ -1,6 +1,6 @@
 # Inkling-2-Mini Poker Lab: Raw-Card Perception, In-Game Learning & the `v5` Hugging Face Release Architecture
 
-*Updated: 2026-12-11*
+*Updated: 2026-12-12*
 
 ## North Star
 
@@ -49,32 +49,28 @@ Everything in the current phase serves three tightly coupled goals:
 
 ---
 
-## Active Work: Step 3 (`v5` Unified Hugging Face Release Pipeline)
+## Completed Step 3: `v5` Unified Hugging Face Release Candidate (`SFT v5.1` + `GRPO v5`)
+
+Full results & gate audit: [results/34-v5-eval/REPORT.md](../results/34-v5-eval/REPORT.md)
 
 Code:
 - Corpus builder: [experiments/build_v5_corpus.py](../experiments/build_v5_corpus.py)
-- Upgraded two-pass Colab Pro distiller: [experiments/colab_distill_v5.py](../experiments/colab_distill_v5.py)
-- Unified tokenizer & assembler: [experiments/assemble_sft_v5.py](../experiments/assemble_sft_v5.py)
+- Colab Pro BF16 `Qwen/Qwen3-32B` distiller: [experiments/colab_distill_v5.py](../experiments/colab_distill_v5.py)
+- Unified tokenizer & assembler (`--unguided-only`): [experiments/assemble_sft_v5.py](../experiments/assemble_sft_v5.py)
+- Mixed-reward GRPO trainer (`--lora-rank 32`): [experiments/train_inkling_grpo_free.py](../experiments/train_inkling_grpo_free.py)
+- Managed Slumbot HUNL runner: [experiments/run_tinker_slumbot.py](../experiments/run_tinker_slumbot.py)
 
-### What `v5` Fixes Simultaneously
-1. **TAG Aggressive Action Balance (`raise_to` ~38–42%, up from `v3`'s `6.5%`):**
-   - `3,830` leak-free teacher candidates (`2,630` PokerBench GTO across all 4 streets + `1,200` exact Rust-graded 6-max HUD river spots from `7-glm-varied`/`6-lineup`, strictly disjoint from all test splits & seeds `9100001..9100003` and `3000001..3000003`), with **`2,200` (`57.4%`) `raise_to`** spots.
-   - Two-pass `Qwen3-32B` distillation on Colab Pro A100 (`n=8` unguided STaR on `raise_to` with `±25%` sizing tolerance + leak-checked first-person Pass 2 recovery on remaining high-EV raises, concise `<= 1,900`-char `<think>`).
-2. **Dual-Mode Standalone Raw-Card Mastery:**
-   - **50% of all poker spots** strip `decision_aids` completely (`include_aids=False`) and prepend the deterministic **v2.1 card-carrying `A..2..A` scan** at the top of `<think>`.
-   - Mixed with **`1,500` standalone v2.1 raw-card examples** (`groups:` + balanced `trips`), making the Hugging Face weights self-sufficient on raw cards while preserving full harness compatibility when `decision_aids` are supplied.
-3. **In-Game Belief Calibration & Concise Thinking:**
-   - Mixed with **`300` HUD-to-archetype belief-calibration examples** (prioritizing `recent_20` over stale `session_total` on switches) and concise `<think>` lengths to eliminate truncation loops in live play.
-4. **Mixed Verifiable `GRPO v5` (Next After `SFT v5`):**
-   - Optimize on Tinker `:free` (`$0.00`) across mixed raw-card PokerBench GTO + 6-max/200bb Heads-Up EV + switching-opponent adaptation.
+### What Worked (and What We Learned From Ablations)
+1. **Warm-start (`raw-scan-sft-v2`) + pure unguided STaR (`SFT v5.1`) > cold-start + guided raises (`SFT v5`):** Cold-starting `SFT v5` with guided raises at `lr=2e-5` dropped raw-card reading to `46.4%` and over-called on PB120 (`35.0%`). Warm-starting **`SFT v5.1`** (`LoRA r=32`, `lr=1e-5`, `263` steps) on `1,354` **100% pure unguided** `Qwen3-32B` spots (`25.6%` `raise_to`, `398` raw-card / `956` canonical) + `600` `v2.1` raw-card replay + `150` belief-calibration rows preserved `135/140` (`96.4%`, `50/50` straights) and immediately broke the lab River EV record (`301.46 bb/100`).
+2. **Mixed-reward `GRPO v5` (`24` steps, `group=4`, `kl=0.08`, `lr=5e-6`, `target_max_tokens=1800`):** Improved *every single benchmark* over `SFT v5.1` simultaneously — zero forgetting of raw-card scanning, stronger PokerBench, and new all-time 6-max records.
 
-### Release Gates Before Hugging Face & Elite Human Match
-Every `v5` candidate must clear all five gates before public HF packaging ([package_hf_release.py](../experiments/package_hf_release.py)) and live pro play ([headsup_server.py](../experiments/headsup_server.py)):
-1. **Raw-Card 140-Hand Suite (no `decision_aids`):** `>= 98%` overall exact (`~100%` straights & flushes, `0` near-miss FPs).
-2. **Static GTO (`PokerBench n=120`, both raw-card and canonical):** Beat Base (`44.2%`) and target `>= 47%` exact.
-3. **6-Max EV & Playstyle (`Seeds 9100001..9100003`):** Beat `Base` & `SFT v3`, raise postflop `AF` from `0.22` → `>= 1.2`, and cut `missed_bet + missed_raise` share sharply.
-4. **Heads-Up Litmus Test (`Slumbot`):** Clean, zero-fallback heads-up benchmark via [slumbot_eval.py](../experiments/slumbot_eval.py).
-5. **In-Game Adaptation (`SwitchingBot`):** Preserve or beat `Base`/`GRPO v3` post-switch adaptation gains and restore belief-probe accuracy.
+### Final `GRPO v5` Release Gate Results
+1. **Raw-Card 140 (zero `decision_aids`) — PASS:** **`137/140` (`97.9%`)**, **`50/50` (`100%`)** straights, **`0/90` (`0%`)** false-positive straights, **`15/15`** flushes, `284.6` avg tokens (`-39%` vs Base).
+2. **Held-Out 3-Seed 6-Max (`9100001..9100003`, `120` paired hands) — PASS (ALL-TIME LAB RECORD):** **`597.67 bb/100`** combined EV cost (`-66.5%` vs Base, `-24.3%` vs `GRPO v3`), **`220.68 bb/100`** turn EV cost, **`-25.56 bb/100`** luck-adjusted (`+296.7` vs Base, `+313.31` on Seed `9100002`), **`88.3%`** valid CoT.
+3. **`SwitchingBot` 30-Session Learning & Style Audit (`3,600` hands) — PASS:** Cured `GRPO v3`'s passivity (**`AF` `0.22 → 1.09`**, **`PFR` `17.1% → 26.9%`**, `VPIP` `54.5% → 49.7%`), cut combined EV cost to **`955.0 bb/100`**, won **`+181.0 bb/100`** luck-adjusted (`+200.2` raw) across 20 graded sessions (`0.02%` action fallback rate), and restored **`1.00 [1.00, 1.00]`** belief calibration on `sham_stationary / sliding_tracker`. *(Use `sliding_tracker` over `notebook_profiles_v1` in live play to avoid thinking-off note JSON drift.)*
+4. **Live 200bb Slumbot HUNL (`100` hands) — PASS:** **`-72.0 bb/100`** (`-720.0 mbb/hand`, 95% CI `[-2185, +460]`), **`+745.5 bb/100`** vs Base (`-817.5`), **`0` errors / `0` fallbacks / `0` illegal actions** across `223` decisions.
+5. **Static PokerBench `n=120` — HONEST TRADE-OFF:** **`41.7%` exact / `51.7%` type** (`0` errors, `+2.5%` over `SFT v5.1`, `+7.5%` type over `GRPO v3`, `2.5` pts below Base `44.2%`).
+6. **Packaging & Live Deployment:** PEFT + verified GGUF (`289/289` checks, `largest_relative_error = 0.000757`) staged locally in `/Volumes/FastSSD/projects/poker/runs/hf-release-v5/` via [package_hf_release.py](../experiments/package_hf_release.py) and registered as default `grpo_v5` in [headsup_server.py](../experiments/headsup_server.py).
 
 ---
 

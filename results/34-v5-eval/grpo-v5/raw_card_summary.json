@@ -1,0 +1,240 @@
+{
+  "grpo_v5_direct": {
+    "overall": {
+      "n": 140,
+      "parsed": 140,
+      "category_ok": 138,
+      "cards_optimal": 138,
+      "both_ok": 137,
+      "category_acc": 0.9857,
+      "both_acc": 0.9786,
+      "truncated": 0,
+      "avg_tokens": 284.6
+    },
+    "straights": {
+      "n": 50,
+      "parsed": 50,
+      "category_ok": 50,
+      "cards_optimal": 50,
+      "both_ok": 50,
+      "category_acc": 1.0,
+      "both_acc": 1.0,
+      "truncated": 0,
+      "avg_tokens": 276.1
+    },
+    "near_misses": {
+      "n": 40,
+      "parsed": 40,
+      "category_ok": 40,
+      "cards_optimal": 40,
+      "both_ok": 40,
+      "category_acc": 1.0,
+      "both_acc": 1.0,
+      "truncated": 0,
+      "avg_tokens": 273.7,
+      "false_positive_straight": 0
+    },
+    "false_positive_straight_all_non_straights": 0,
+    "by_bucket": {
+      "bf40_near_miss": {
+        "n": 20,
+        "parsed": 20,
+        "category_ok": 20,
+        "cards_optimal": 20,
+        "both_ok": 20,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 275.6
+      },
+      "bf40_straight": {
+        "n": 20,
+        "parsed": 20,
+        "category_ok": 20,
+        "cards_optimal": 20,
+        "both_ok": 20,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 275.1
+      },
+      "board_plays_other": {
+        "n": 6,
+        "parsed": 6,
+        "category_ok": 6,
+        "cards_optimal": 6,
+        "both_ok": 6,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 258.8
+      },
+      "board_plays_straight": {
+        "n": 5,
+        "parsed": 5,
+        "category_ok": 5,
+        "cards_optimal": 5,
+        "both_ok": 5,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 272.0
+      },
+      "broken_wheel": {
+        "n": 5,
+        "parsed": 5,
+        "category_ok": 5,
+        "cards_optimal": 5,
+        "both_ok": 5,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 281.4
+      },
+      "flush_over_straight": {
+        "n": 5,
+        "parsed": 5,
+        "category_ok": 5,
+        "cards_optimal": 5,
+        "both_ok": 5,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 371.2
+      },
+      "flush_pure": {
+        "n": 10,
+        "parsed": 10,
+        "category_ok": 10,
+        "cards_optimal": 10,
+        "both_ok": 10,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 349.6
+      },
+      "four_flush_miss": {
+        "n": 5,
+        "parsed": 5,
+        "category_ok": 5,
+        "cards_optimal": 5,
+        "both_ok": 5,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 269.8
+      },
+      "full_house": {
+        "n": 6,
+        "parsed": 6,
+        "category_ok": 5,
+        "cards_optimal": 4,
+        "both_ok": 4,
+        "category_acc": 0.8333,
+        "both_acc": 0.6667,
+        "truncated": 0,
+        "avg_tokens": 264.0
+      },
+      "near_miss_1gap": {
+        "n": 15,
+        "parsed": 15,
+        "category_ok": 15,
+        "cards_optimal": 15,
+        "both_ok": 15,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 268.5
+      },
+      "pair_kicker": {
+        "n": 3,
+        "parsed": 3,
+        "category_ok": 3,
+        "cards_optimal": 3,
+        "both_ok": 3,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 264.3
+      },
+      "quads": {
+        "n": 4,
+        "parsed": 4,
+        "category_ok": 4,
+        "cards_optimal": 4,
+        "both_ok": 4,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 258.5
+      },
+      "straight_flush": {
+        "n": 4,
+        "parsed": 4,
+        "category_ok": 4,
+        "cards_optimal": 4,
+        "both_ok": 4,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 398.0
+      },
+      "straight_no_pair": {
+        "n": 10,
+        "parsed": 10,
+        "category_ok": 10,
+        "cards_optimal": 10,
+        "both_ok": 10,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 278.6
+      },
+      "straight_with_pair": {
+        "n": 10,
+        "parsed": 10,
+        "category_ok": 10,
+        "cards_optimal": 10,
+        "both_ok": 10,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 277.4
+      },
+      "trips": {
+        "n": 3,
+        "parsed": 3,
+        "category_ok": 2,
+        "cards_optimal": 3,
+        "both_ok": 2,
+        "category_acc": 0.6667,
+        "both_acc": 0.6667,
+        "truncated": 0,
+        "avg_tokens": 263.0
+      },
+      "two_pair": {
+        "n": 4,
+        "parsed": 4,
+        "category_ok": 4,
+        "cards_optimal": 4,
+        "both_ok": 4,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 260.2
+      },
+      "wheel_straight": {
+        "n": 5,
+        "parsed": 5,
+        "category_ok": 5,
+        "cards_optimal": 5,
+        "both_ok": 5,
+        "category_acc": 1.0,
+        "both_acc": 1.0,
+        "truncated": 0,
+        "avg_tokens": 276.4
+      }
+    },
+    "elapsed_sec": 116.6
+  }
+}
